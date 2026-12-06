@@ -159,16 +159,25 @@ That operation preserves hash evidence and quarantines invalid control bytes bef
 
 The daemon validates imports, stores them on persistent Android `/data`, and never retains the original host path. Changes apply on the next camera open. `up` republishes saved state and runs the ordinary-app Camera2 self-test; a source-free fallback is a ready state.
 
-## Input and automation
+## Web Console, screenshots, input, snapshots, and automation
 
 ```bash
+./xenoid console --bind 127.0.0.1 --port 8765 --open-browser
+./xenoid screenshot --out /tmp/screen.png --max-size 1080
+./xenoid ui dump
 ./xenoid input tap 540 1800
 ./xenoid input swipe 540 1600 540 400 500
+./xenoid input longpress 540 1600 800
+./xenoid input key home
+./xenoid input text "hello"
 ./xenoid automation plan examples/automation/ordered-task.js
-./xenoid automation run examples/automation/ordered-task.js
+./xenoid automation job start examples/automation/ordered-task.js
+./xenoid snapshot create clean-baseline
+./xenoid --instance phone-b init --from default --clone-data
+./xenoid fleet status --all --concurrency 4
 ```
 
-Automation scripts should use the Xenoid task API. `templates/automation-script.js` is the local template.
+Automation scripts should use the Xenoid task API (`templates/automation-script.js`). `ui dump`/`ui find` inspect hierarchy on demand without registering an `AccessibilityService`.
 
 ## Root boundary
 
@@ -181,18 +190,25 @@ Privileged Android operations pass through the daemon and loopback-only token-ga
 
 The only durable credential is app-private. The host may hold it only in a container-ID-bound memory buffer and passes it to rootd through stdin; it never persists a host token file/cache or exposes it in argv, results, progress, or logs. Missing/malformed credentials, failed root proof, and unowned listeners fail closed. Do not create `su` paths or bypass this boundary.
 
-## Frida
+## Developer debugging, PCAP capture, CA, and Frida inspection
 
-Frida is explicit and is not active after normal production startup:
+Frida and system CA overlays are explicit inspection capabilities and are never active after normal production startup:
 
 ```bash
+./xenoid app list --third-party
+./xenoid logcat --package com.example.app --lines 200
+./xenoid port forward 8080 tcp:8080
+./xenoid network profile lte-poor
+./xenoid capture start --bpf "tcp port 443"
+./xenoid capture stop --out /tmp/trace.pcap
+./xenoid inspect ca-install /path/to/ca.pem
 ./xenoid frida install
-./xenoid frida start
+./xenoid frida start --random-port
 ./xenoid frida load-script com.example.app frida/scripts/xenoid-default.js --spawn
-./xenoid frida stop
+./xenoid inspect cleanup
 ```
 
-Run `up` again to restore the complete production state after an analysis session.
+Run `inspect cleanup` (or `up` after stopping inspection) so Frida payloads and CA overlays are removed, the runtime restarts cleanly when `restartRequired` is set, and `LiveAcceptance` verifies `inspectionClean=true`.
 
 ## MCP
 

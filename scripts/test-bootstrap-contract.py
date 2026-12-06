@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import json
 import re
@@ -214,6 +215,130 @@ def daemon_manifest_component_boundaries() -> None:
     require(activity is not None and service_node is not None, "components missing")
     require(activity.get(ANDROID_NS + "launchMode") == "singleTop", "not singleTop")
     require(service_node.get(ANDROID_NS + "exported") == "false", "service exported")
+
+
+class TokenReaderProbe(daemon_client.DaemonClient):
+    def __init__(self) -> None:
+        self._clear_token()
+        self.base = "http://127.0.0.1:1"
+        self.timeout = 2.0
+        self.container = "1" * 64
+        self.secret = TOKEN
+        self.inspections = 0
+        self.buffers: list[bytearray] = []
+
+    def _container_id(self, timeout: float = 5.0) -> str | None:
+        require(timeout > 0, "expired token read inspected the engine")
+        self.inspections += 1
+        return self.container
+
+    def _token_metadata(self, container_id: str, path: str, **_: Any) -> tuple[int, ...]:
+        require(container_id == self.container, "credential read crossed containers")
+        if path == daemon_client.DAEMON_APP_DATA_PATH:
+            return (1, 2, 10123, stat.S_IFDIR | 0o700, 1, 4096)
+        return (1, 3, 10123, stat.S_IFREG | 0o600, 1, 32)
+
+    def _read_token_secret(self, container_id: str, **_: Any) -> bytearray:
+        require(container_id == self.container, "secret read crossed containers")
+        value = bytearray(self.secret.encode("ascii"))
+        self.buffers.append(value)
+        return value
+
+
+@contract_case("tokenCacheExpiresAtTwoSecondsWithoutSlidingOnHits")
+def token_cache_expires_at_two_seconds_without_sliding_on_hits() -> None:
+    clock = FakeClock()
+    clock.now = 100.0
+    client = TokenReaderProbe()
+    with mock.patch.object(daemon_client.time, "monotonic", side_effect=lambda: clock.now):
+        require(client.read_private_token() == TOKEN, "initial credential read failed")
+        require(client.inspections == 2, "initial read did not prove both container boundaries")
+        for delta in (0.0, 0.5, 1.999):
+            clock.now = 100.0 + delta
+            require(client.read_private_token() == TOKEN, "fresh token cache failed")
+        require(client.inspections == 2, "TTL hits spawned engine inspection")
+        clock.now = 102.0
+        require(client.read_private_token() == TOKEN, "expiry failed to revalidate")
+        require(client.inspections == 3 and len(client.buffers) == 1,
+                "expiry did not revalidate exactly once or unnecessarily reread secret")
+        require(client.read_private_token(timeout=0) is None, "zero budget used cached token")
+        require(client.inspections == 3, "zero budget ran engine inspection")
+
+
+@contract_case("tokenForceReplacementAndMissingContainerZeroizeCache")
+def token_force_replacement_and_missing_container_zeroize_cache() -> None:
+    clock = FakeClock()
+    clock.now = 100.0
+    client = TokenReaderProbe()
+    with mock.patch.object(daemon_client.time, "monotonic", side_effect=lambda: clock.now):
+        require(client.read_private_token() == TOKEN, "initial credential read failed")
+        old = client.buffers[-1]
+        client.container = "2" * 64
+        client.secret = "ef" * 16
+        clock.advance(0.1)
+        require(client.read_private_token(force=True) == client.secret,
+                "forced read reused the former container credential")
+        require(old == bytearray(32), "replaced credential was not zeroized")
+        replacement = client.buffers[-1]
+        clock.advance(2.0)
+        client.container = None
+        require(client.read_private_token() is None, "missing container retained authorization")
+        require(replacement == bytearray(32), "missing container left token bytes resident")
+        require(client._token_container_id is None and client._token_verified_monotonic == 0,
+                "cache identity survived invalidation")
+
+
+@contract_case("tokenRequestUnauthorizedAndTransportErrorsInvalidateImmediately")
+def token_request_unauthorized_and_transport_errors_invalidate_immediately() -> None:
+    clock = FakeClock()
+    clock.now = 100.0
+    client = TokenReaderProbe()
+
+    def unauthorized() -> Any:
+        return daemon_client.urllib.error.HTTPError(
+            client.base, 401, "Unauthorized", {}, io.BytesIO(b'{"ok":false}')
+        )
+
+    with mock.patch.object(daemon_client.time, "monotonic", side_effect=lambda: clock.now):
+        for request_method in (client.request, client._proxy_request):
+            require(client.read_private_token() == TOKEN, "initial credential read failed")
+            old = client.buffers[-1]
+            buffer_count = len(client.buffers)
+            with mock.patch.object(daemon_client.urllib.request, "urlopen", side_effect=[
+                unauthorized(), FakeResponse(200, {"ok": True}),
+            ]) as request:
+                require(request_method("GET", "/root/status")["ok"], "401 reauthentication failed")
+                require(request.call_count == 2, "401 retry count changed")
+            require(old == bytearray(32) and len(client.buffers) == buffer_count + 1,
+                    "401 did not force a fresh secret despite a valid TTL")
+            with mock.patch.object(daemon_client.urllib.request, "urlopen", side_effect=[
+                unauthorized(), unauthorized(),
+            ]):
+                result = request_method("GET", "/root/status")
+            require(result.get("httpStatus") == 401 and client._token is None,
+                    "terminal 401 left a usable token cache")
+            require(all(value == bytearray(32) for value in client.buffers), "401 left secret bytes")
+            require(client.read_private_token() == TOKEN, "token recovery failed")
+            with mock.patch.object(daemon_client.urllib.request, "urlopen",
+                                   side_effect=daemon_client.urllib.error.URLError("offline")):
+                result = request_method("GET", "/root/status")
+            require(result.get("code") == "daemon_unreachable" and client._token is None,
+                    "transport loss did not invalidate immediately")
+            require(client.buffers[-1] == bytearray(32), "transport loss left secret bytes")
+
+
+@contract_case("daemonBusyPreservesStatusAndDoesNotRetryMutations")
+def daemon_busy_preserves_status_and_does_not_retry_mutations() -> None:
+    client = TokenReaderProbe()
+    error = daemon_client.urllib.error.HTTPError(
+        client.base, 503, "Service Unavailable", {"Retry-After": "1"},
+        io.BytesIO(b'{"ok":false,"error":"daemon_busy"}'),
+    )
+    with mock.patch.object(daemon_client.urllib.request, "urlopen", side_effect=error) as request:
+        result = client.request("POST", "/input/tap", {"x": 1, "y": 2})
+    require(result.get("ok") is False and result.get("code") == "daemon_busy"
+            and result.get("httpStatus") == 503, "busy response lost its safe status")
+    require(request.call_count == 1, "busy mutating request was retried")
 
 
 @contract_case("clientGenerationComponentsAndAggregateHealth")

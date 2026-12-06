@@ -16,6 +16,7 @@ source = r'''
 #include <dlfcn.h>
 #include <sys/utsname.h>
 #ifdef __linux__
+#include <sys/sysinfo.h>
 #include <sys/vfs.h>
 #endif
 typedef int (*open_probe_t)(const char*,int);
@@ -74,15 +75,23 @@ int main(void) {
   dump_file("cpu4min", "/sys/devices/system/cpu/cpu4/cpufreq/cpuinfo_min_freq");
   dump_file("cpu6max", "/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq");
   dump_file("policy4", "/sys/devices/system/cpu/cpufreq/policy4/affected_cpus");
-#ifdef _SC_AVPHYS_PAGES
-  printf("pages=%ld available=%ld\n", xsysconf(_SC_PHYS_PAGES), xsysconf(_SC_AVPHYS_PAGES));
-#else
-  printf("pages=%ld available=unsupported\n", xsysconf(_SC_PHYS_PAGES));
+#ifdef __linux__
+  struct sysinfo native = {0};
+  if (sysinfo(&native) != 0) return 4;
+  long unit = getpagesize();
+  printf("sysconf_pages_consistent=%d\n", xsysconf(_SC_PHYS_PAGES) ==
+         (long)((unsigned long long)native.totalram * native.mem_unit / unit) &&
+         llabs(xsysconf(_SC_AVPHYS_PAGES) -
+               (long long)((unsigned long long)native.freeram * native.mem_unit / unit)) < 4096);
 #endif
   char crypto_state[96]={0}, crypto_type[96]={0};
   int crypto_state_len=xprop("ro.crypto.state",crypto_state);
   int crypto_type_len=xprop("ro.crypto.type",crypto_type);
   printf("crypto=%d:%s,%d:%s\n",crypto_state_len,crypto_state,crypto_type_len,crypto_type);
+  char adb[96]={0}, board[96]={0};
+  xprop("service.adb.tcp.port",adb);
+  xprop("ro.product.board",board);
+  printf("policy_board=%s adb=%s\n", board, adb);
   errno=0; printf("access_frida=%d:%d\n", xaccess("/tmp/frida-marker", F_OK), errno);
   errno=0; int open2_fd=xopen2("/dev/null",O_RDONLY); printf("open2=%d:%d\n",open2_fd>=0?0:-1,errno); if(open2_fd>=0) close(open2_fd);
   DIR *d = opendir("/tmp/xenoid-shim-dir");
@@ -108,9 +117,6 @@ with tempfile.TemporaryDirectory() as td:
     (prof/'cpu_0_maximumFrequencyKhz').write_text('1800000\n')
     (prof/'cpu_4_minimumFrequencyKhz').write_text('400000\n')
     (prof/'cpu_6_maximumFrequencyKhz').write_text('2802000\n')
-    (prof/'memory_totalBytes').write_text(str(12 * 1024**3) + '\n')
-    (prof/'memory_totalKiB').write_text(str(12 * 1024**2) + '\n')
-    (prof/'memory_swapBytes').write_text('0\n')
     (t/'real_boot').write_text('real-boot-id\n')
     (t/'tcp').write_text('  sl  local_address rem_address st\n   0: 00000000:15B3 00000000:0000 0A\n   1: 00000000:1234 00000000:0000 0A\n')
     (t/'maps').write_text('1000-2000 r-xp /data/local/tmp/frida-server\n3000-4000 r-xp /system/lib64/libc.so\n')
@@ -124,7 +130,7 @@ with tempfile.TemporaryDirectory() as td:
     (hidden_dir/'normal').write_text('x')
     marker.write_text('x')
     shim = t/'libxenoid_shim-host.so'
-    build = subprocess.run([CC, '-shared', '-fPIC', '-O2', '-Wall', '-Wextra', '-DXENOID_HOST_TEST', '-DXENOID_ENABLE_PROPERTY_GET', '-o', str(shim), str(ROOT/'native/xenoid-shim/xenoid_shim.c'), '-ldl'], text=True, capture_output=True)
+    build = subprocess.run([CC, '-shared', '-fPIC', '-O2', '-Wall', '-Wextra', '-DXENOID_HOST_TEST', '-DXENOID_ENABLE_PROPERTY_GET', '-o', str(shim), str(ROOT/'native/xenoid-shim/xenoid_shim.c'), str(ROOT/'native/xenoid-hide/xenoid_policy.c'), '-ldl', '-pthread'], text=True, capture_output=True)
     if build.returncode != 0:
         print(json.dumps({'ok': False, 'stage': 'build-host-shim', 'stderr': build.stderr})); sys.exit(1)
     exe = t/'probe'
@@ -166,7 +172,7 @@ with tempfile.TemporaryDirectory() as td:
         'cpu4_profile_min': 'cpu4min=400000|' in out,
         'cpu6_policy_max': 'cpu6max=2802000|' in out,
         'cpu_policy_members': 'policy4=4 5|' in out,
-        'memory_pages': 'pages=3145728 available=' in out,
+        'memory_pages_from_kernel': sys.platform != 'linux' or 'sysconf_pages_consistent=1' in out,
         'data_magic': sys.platform != 'linux' or 'data_magic=0xf2f52010' in out.lower(),
     }
     privileged_env = env.copy()
@@ -177,6 +183,21 @@ with tempfile.TemporaryDirectory() as td:
     privileged_checks = {
         'privileged_crypto_unmodified': 'crypto=0:,0:' in privileged_run.stdout,
     }
+    fixture = t/'policy.json'
+    fixture.write_text(json.dumps({
+        'schema': 'dev.xenoid.hide/v1', 'hideRoot': False, 'hideFrida': False,
+        'hideHookFrameworks': False, 'hideAdb': False,
+        'propertyOverrides': {'ro.product.board': 'example-board'},
+        'packageDenylist': [], 'processNameDenylist': [],
+        'tcpPortDenylist': [4660],
+    }))
+    policy_run = subprocess.run([str(exe)], text=True, capture_output=True,
+                                env={**env, 'XENOID_TEST_POLICY_PATH': str(fixture)}, timeout=10)
+    policy_tcp = next((line for line in policy_run.stdout.splitlines() if line.startswith('tcp=')), '')
+    checks['loaded_policy_controls_tcp_lines'] = (
+        policy_run.returncode == 0 and ':15B3' in policy_tcp and ':1234' not in policy_tcp
+    )
+    checks['loaded_policy_controls_properties'] = 'policy_board=example-board adb=\n' in policy_run.stdout
     zygote_env = env.copy()
     zygote_env.pop('XENOID_TEST_FORCE_APP_UID', None)
     zygote_env['ANDROID_SOCKET_zygote'] = '7'

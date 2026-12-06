@@ -26,6 +26,7 @@
 #endif
 
 #include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,69 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "xenoid_touch_impulse.h"
+#include <math.h>
+#ifndef KEY_POWER
+#define KEY_POWER 116
+#endif
+#ifndef KEY_VOLUMEUP
+#define KEY_VOLUMEUP 115
+#endif
+#ifndef KEY_VOLUMEDOWN
+#define KEY_VOLUMEDOWN 114
+#endif
+#ifndef KEY_BACK
+#define KEY_BACK 158
+#endif
+#ifndef KEY_HOMEPAGE
+#define KEY_HOMEPAGE 172
+#endif
+#ifndef KEY_APPSELECT
+#define KEY_APPSELECT 580
+#endif
+#ifndef KEY_ENTER
+#define KEY_ENTER 28
+#endif
+#ifndef KEY_BACKSPACE
+#define KEY_BACKSPACE 14
+#endif
+#define MAX_TOUCH_SLOTS 10
+
+struct touch_slot {
+    int active;
+    int tracking_id;
+    int x;
+    int y;
+    int pressure;
+};
+
+static struct touch_slot g_slots[MAX_TOUCH_SLOTS];
+static int g_next_tracking = 1;
+static char g_key_event_node[PATH_MAX];
+
+static const int g_supported_keys[] = {
+    KEY_POWER, KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_BACK,
+    KEY_HOMEPAGE, KEY_APPSELECT, KEY_ENTER, KEY_BACKSPACE,
+};
+
+static int supported_keycode(int code) {
+    for (size_t i = 0; i < sizeof(g_supported_keys) / sizeof(g_supported_keys[0]); i++) {
+        if (g_supported_keys[i] == code) return 1;
+    }
+    return 0;
+}
+
+static int active_slot_count(void) {
+    int count = 0;
+    for (int i = 0; i < MAX_TOUCH_SLOTS; i++) if (g_slots[i].active) count++;
+    return count;
+}
+
+static void reset_slots(void) {
+    memset(g_slots, 0, sizeof(g_slots));
+    for (int i = 0; i < MAX_TOUCH_SLOTS; i++) g_slots[i].tracking_id = -1;
+}
+
 
 static void profile_json_path(char *out, size_t n) {
     const char *a = "/data/local/tmp/";
@@ -320,6 +384,7 @@ static void load_profile(void) {
 #define MAX_GESTURE_DURATION_MS 15000
 
 static int g_emit_failed;
+static struct xenoid_touch_impulse *g_touch_impulse;
 
 static int emit_event(int fd, int type, int code, int value) {
     struct input_event ev;
@@ -433,11 +498,43 @@ static int create_device(void) {
     usleep(200000);
     return fd;
 }
+
+static int create_key_device(void) {
+    int fd = open("/dev/uinput", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        perror("open /dev/uinput for gpio-keys");
+        return -1;
+    }
+    if (enable_bit(fd, UI_SET_EVBIT, EV_SYN) || enable_bit(fd, UI_SET_EVBIT, EV_KEY)) {
+        close(fd);
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof(g_supported_keys) / sizeof(g_supported_keys[0]); i++) {
+        if (enable_bit(fd, UI_SET_KEYBIT, g_supported_keys[i])) {
+            close(fd);
+            return -1;
+        }
+    }
+    struct uinput_setup usetup;
+    memset(&usetup, 0, sizeof(usetup));
+    usetup.id.bustype = BUS_HOST;
+    usetup.id.vendor = 0x0001;
+    usetup.id.product = 0x0001;
+    usetup.id.version = 0x0100;
+    snprintf(usetup.name, sizeof(usetup.name), "gpio-keys");
+    if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+        perror("create gpio-keys device");
+        close(fd);
+        return -1;
+    }
+    usleep(100000);
+    return fd;
+}
 #define INPUT_GROUP_ID 1004
 
 static char g_event_node[PATH_MAX];
 
-static int publish_event_node(int fd) {
+static int publish_event_node_to(int fd, char *node_out, size_t node_size) {
     char sysname[64];
     memset(sysname, 0, sizeof(sysname));
     if (ioctl(fd, UI_GET_SYSNAME(sizeof(sysname)), sysname) < 0) {
@@ -494,33 +591,56 @@ static int publish_event_node(int fd) {
         return -1;
     }
 
-    snprintf(g_event_node, sizeof(g_event_node), "/dev/input/%s", event_name);
+    snprintf(node_out, node_size, "/dev/input/%s", event_name);
     dev_t device_number = makedev(major_number, minor_number);
-    if (lstat(g_event_node, &st) < 0) {
-        if (errno != ENOENT || mknod(g_event_node, S_IFCHR | 0660, device_number) < 0) {
+    if (lstat(node_out, &st) < 0) {
+        if (errno != ENOENT) {
+            perror("stat input event node");
+            node_out[0] = 0;
+            return -1;
+        }
+        /* Create with gid=input and mode=0660 atomically before EventHub's
+           inotify IN_CREATE triggers open() as system:input. */
+        gid_t saved_egid = getegid();
+        mode_t saved_umask = umask(0007);
+        int egid_changed = (setegid(INPUT_GROUP_ID) == 0);
+        int created = mknod(node_out, S_IFCHR | 0660, device_number);
+        int saved_errno = errno;
+        if (egid_changed) (void)setegid(saved_egid);
+        umask(saved_umask);
+        if (created < 0) {
+            errno = saved_errno;
             perror("create input event node");
-            g_event_node[0] = 0;
+            node_out[0] = 0;
             return -1;
         }
     } else if (!S_ISCHR(st.st_mode) || st.st_rdev != device_number) {
         fprintf(stderr, "input event node collision\n");
-        g_event_node[0] = 0;
+        node_out[0] = 0;
         return -1;
     }
-    if (chown(g_event_node, 0, INPUT_GROUP_ID) < 0 || chmod(g_event_node, 0660) < 0) {
+    if (chown(node_out, 0, INPUT_GROUP_ID) < 0 || chmod(node_out, 0660) < 0) {
         perror("configure input event node");
-        unlink(g_event_node);
-        g_event_node[0] = 0;
+        unlink(node_out);
+        node_out[0] = 0;
         return -1;
     }
     return 0;
 }
 
-static void unpublish_event_node(void) {
-    if (g_event_node[0]) {
-        unlink(g_event_node);
-        g_event_node[0] = 0;
+static int publish_event_node(int fd) {
+    return publish_event_node_to(fd, g_event_node, sizeof(g_event_node));
+}
+
+static void unpublish_event_node_path(char *node_path) {
+    if (node_path[0]) {
+        unlink(node_path);
+        node_path[0] = 0;
     }
+}
+
+static void unpublish_event_node(void) {
+    unpublish_event_node_path(g_event_node);
 }
 
 static void destroy_device(int fd) {
@@ -656,6 +776,30 @@ static void sync_frame(int fd) {
     emit_event(fd, EV_SYN, SYN_REPORT, 0);
 }
 
+static void map_touch_impulse(void) {
+    if (g_touch_impulse) return;
+    int fd = xenoid_touch_open(XENOID_PROFILE_DIR, O_RDWR | O_CREAT);
+    if (fd < 0) return;
+    void *mapped = mmap(NULL, sizeof(*g_touch_impulse), PROT_READ | PROT_WRITE,
+                        MAP_SHARED, fd, 0);
+    close(fd);
+    if (mapped != MAP_FAILED) g_touch_impulse = mapped;
+}
+
+static void publish_contact_impulse(int x, int y, float amplitude) {
+    struct timespec now;
+    if (g_emit_failed) return;
+    map_touch_impulse();
+    if (!g_touch_impulse || clock_gettime(CLOCK_BOOTTIME, &now)) return;
+    struct xenoid_touch_sample sample = {
+        .boot_ns = (int64_t)now.tv_sec * INT64_C(1000000000) + now.tv_nsec,
+        .x_norm = (float)(x - g_profile.x_min) / (g_profile.x_max - g_profile.x_min + 1.0f) - 0.5f,
+        .y_norm = (float)(y - g_profile.y_min) / (g_profile.y_max - g_profile.y_min + 1.0f) - 0.5f,
+        .amplitude = amplitude,
+    };
+    xenoid_touch_publish(g_touch_impulse, sample);
+}
+
 static void begin_contact(int fd, int tracking_id) {
     emit_event(fd, EV_ABS, ABS_MT_SLOT, 0);
     emit_event(fd, EV_ABS, ABS_MT_TRACKING_ID, tracking_id);
@@ -705,6 +849,7 @@ static int tap(int fd, FILE *out, int x, int y) {
             fd, down_pressure, peak_pressure, peak_touch_major, peak_touch_minor,
             width_major, width_minor, orientation);
     sync_frame(fd);
+    publish_contact_impulse(x, y, XENOID_TAP_IMPULSE);
 
     sleep_until_ns(start_ns + UINT64_C(20000000));
     px = clamp_int(x + random_jitter(1), g_profile.x_min, g_profile.x_max);
@@ -836,6 +981,7 @@ static int swipe(int fd, FILE *out, int x1, int y1, int x2, int y2, int duration
                 fd, pressure, peak_pressure, peak_touch_major, peak_touch_minor,
                 width_major, width_minor, orientation + random_jitter(2));
         sync_frame(fd);
+        if (i == 0) publish_contact_impulse(x1, y1, XENOID_SWIPE_IMPULSE);
     }
 
     sleep_until_ns(start_ns + (uint64_t)duration_ms * UINT64_C(1000000));
@@ -855,6 +1001,251 @@ static int swipe(int fd, FILE *out, int x1, int y1, int x2, int y2, int duration
         fprintf(out, "{\"ok\":false,\"error\":\"uinput event write failed\"}\n");
     }
     return result;
+}
+
+static int next_tracking_id(void) {
+    int span = g_profile.tracking_max - g_profile.tracking_min + 1;
+    if (span <= 0) span = 32;
+    int value = g_profile.tracking_min + (g_next_tracking++ % span);
+    if (value < 0) value = 0;
+    return value;
+}
+
+static int slot_down(int fd, FILE *out, int slot, int x, int y, int pressure) {
+    if (slot < 0 || slot >= MAX_TOUCH_SLOTS || !valid_point(x, y)) {
+        fprintf(out, "{\"ok\":false,\"error\":\"invalid slot or coordinates\"}\n");
+        return 64;
+    }
+    int p = pressure > 0 ? clamp_int(pressure, g_profile.pressure_min, g_profile.pressure_max)
+                         : pressure_percent(38);
+    g_emit_failed = 0;
+    int was_empty = active_slot_count() == 0;
+    int newly_active = !g_slots[slot].active;
+    if (newly_active) g_slots[slot].tracking_id = next_tracking_id();
+    g_slots[slot].active = 1;
+    g_slots[slot].x = x;
+    g_slots[slot].y = y;
+    g_slots[slot].pressure = p;
+    emit_event(fd, EV_ABS, ABS_MT_SLOT, slot);
+    if (newly_active) emit_event(fd, EV_ABS, ABS_MT_TRACKING_ID, g_slots[slot].tracking_id);
+    emit_event(fd, EV_ABS, ABS_MT_POSITION_X, x);
+    emit_event(fd, EV_ABS, ABS_MT_POSITION_Y, y);
+    emit_event(fd, EV_ABS, ABS_MT_PRESSURE, p);
+    emit_event(fd, EV_ABS, ABS_MT_TOUCH_MAJOR, 12);
+    emit_event(fd, EV_ABS, ABS_MT_TOUCH_MINOR, 10);
+    if (was_empty) {
+        emit_event(fd, EV_KEY, BTN_TOOL_FINGER, 1);
+        emit_event(fd, EV_KEY, BTN_TOUCH, 1);
+    }
+    if (slot == 0 || was_empty) {
+        emit_event(fd, EV_ABS, ABS_X, x);
+        emit_event(fd, EV_ABS, ABS_Y, y);
+        emit_event(fd, EV_ABS, ABS_PRESSURE, p);
+    }
+    sync_frame(fd);
+    if (newly_active) publish_contact_impulse(x, y, XENOID_TAP_IMPULSE);
+    if (g_emit_failed) {
+        fprintf(out, "{\"ok\":false,\"error\":\"uinput event write failed\"}\n");
+        return 3;
+    }
+    fprintf(out, "{\"ok\":true,\"schema\":\"dev.input-action/v2\",\"kind\":\"down\",\"slot\":%d,\"x\":%d,\"y\":%d,\"pressure\":%d}\n",
+            slot, x, y, p);
+    return 0;
+}
+
+static int slot_move(int fd, FILE *out, int slot, int x, int y, int pressure) {
+    if (slot < 0 || slot >= MAX_TOUCH_SLOTS || !valid_point(x, y)) {
+        fprintf(out, "{\"ok\":false,\"error\":\"invalid slot or coordinates\"}\n");
+        return 64;
+    }
+    if (!g_slots[slot].active) return slot_down(fd, out, slot, x, y, pressure);
+    int p = pressure > 0 ? clamp_int(pressure, g_profile.pressure_min, g_profile.pressure_max)
+                         : g_slots[slot].pressure;
+    g_emit_failed = 0;
+    g_slots[slot].x = x;
+    g_slots[slot].y = y;
+    g_slots[slot].pressure = p;
+    emit_event(fd, EV_ABS, ABS_MT_SLOT, slot);
+    emit_event(fd, EV_ABS, ABS_MT_POSITION_X, x);
+    emit_event(fd, EV_ABS, ABS_MT_POSITION_Y, y);
+    emit_event(fd, EV_ABS, ABS_MT_PRESSURE, p);
+    if (slot == 0) {
+        emit_event(fd, EV_ABS, ABS_X, x);
+        emit_event(fd, EV_ABS, ABS_Y, y);
+        emit_event(fd, EV_ABS, ABS_PRESSURE, p);
+    }
+    sync_frame(fd);
+    if (g_emit_failed) {
+        fprintf(out, "{\"ok\":false,\"error\":\"uinput event write failed\"}\n");
+        return 3;
+    }
+    fprintf(out, "{\"ok\":true,\"schema\":\"dev.input-action/v2\",\"kind\":\"move\",\"slot\":%d,\"x\":%d,\"y\":%d,\"pressure\":%d}\n",
+            slot, x, y, p);
+    return 0;
+}
+
+static int slot_up(int fd, FILE *out, int slot) {
+    if (slot < 0 || slot >= MAX_TOUCH_SLOTS) {
+        fprintf(out, "{\"ok\":false,\"error\":\"invalid slot\"}\n");
+        return 64;
+    }
+    if (!g_slots[slot].active) {
+        fprintf(out, "{\"ok\":true,\"schema\":\"dev.input-action/v2\",\"kind\":\"up\",\"slot\":%d,\"alreadyUp\":true}\n", slot);
+        return 0;
+    }
+    g_emit_failed = 0;
+    g_slots[slot].active = 0;
+    g_slots[slot].tracking_id = -1;
+    int remaining = active_slot_count();
+    emit_event(fd, EV_ABS, ABS_MT_SLOT, slot);
+    emit_event(fd, EV_ABS, ABS_MT_PRESSURE, 0);
+    emit_event(fd, EV_ABS, ABS_MT_TOUCH_MAJOR, 0);
+    emit_event(fd, EV_ABS, ABS_MT_TOUCH_MINOR, 0);
+    emit_event(fd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    if (remaining == 0) {
+        emit_event(fd, EV_ABS, ABS_PRESSURE, 0);
+        emit_event(fd, EV_KEY, BTN_TOUCH, 0);
+        emit_event(fd, EV_KEY, BTN_TOOL_FINGER, 0);
+    }
+    sync_frame(fd);
+    if (g_emit_failed) {
+        fprintf(out, "{\"ok\":false,\"error\":\"uinput event write failed\"}\n");
+        return 3;
+    }
+    fprintf(out, "{\"ok\":true,\"schema\":\"dev.input-action/v2\",\"kind\":\"up\",\"slot\":%d,\"activeSlots\":%d}\n",
+            slot, remaining);
+    return 0;
+}
+
+static int longpress(int fd, FILE *out, int x, int y, int duration_ms) {
+    if (!valid_point(x, y)) {
+        fprintf(out, "{\"ok\":false,\"error\":\"longpress coordinates outside display\"}\n");
+        return 64;
+    }
+    if (duration_ms < 200 || duration_ms > MAX_GESTURE_DURATION_MS) {
+        fprintf(out, "{\"ok\":false,\"error\":\"longpress duration outside range\",\"minimumMs\":200,\"maximumMs\":%d}\n",
+                MAX_GESTURE_DURATION_MS);
+        return 64;
+    }
+    g_emit_failed = 0;
+    int tracking = next_tracking_id();
+    int peak_pressure = pressure_percent(random_between(38, 52));
+    int peak_major = random_between(11, 16);
+    int peak_minor = peak_major - random_between(2, 4);
+    int width_major = clamp_int(peak_major + random_between(6, 9), 1, CONTACT_AXIS_MAX);
+    int width_minor = clamp_int(peak_minor + random_between(5, 8), 1, width_major);
+    uint64_t start_ns = monotonic_ns();
+    begin_contact(fd, tracking);
+    emit_position(fd, x, y);
+    emit_shaped_contact(fd, peak_pressure, peak_pressure, peak_major, peak_minor, width_major, width_minor, 0);
+    sync_frame(fd);
+    publish_contact_impulse(x, y, XENOID_TAP_IMPULSE);
+    int frames = 1;
+    for (int elapsed = 120; elapsed < duration_ms - 30; elapsed += 120) {
+        sleep_until_ns(start_ns + (uint64_t)elapsed * UINT64_C(1000000));
+        int jx = clamp_int(x + random_jitter(1), g_profile.x_min, g_profile.x_max);
+        int jy = clamp_int(y + random_jitter(1), g_profile.y_min, g_profile.y_max);
+        emit_position(fd, jx, jy);
+        emit_shaped_contact(fd, peak_pressure, peak_pressure, peak_major, peak_minor, width_major, width_minor, random_jitter(2));
+        sync_frame(fd);
+        frames++;
+    }
+    sleep_until_ns(start_ns + (uint64_t)duration_ms * UINT64_C(1000000));
+    end_contact(fd);
+    if (g_emit_failed) {
+        fprintf(out, "{\"ok\":false,\"error\":\"uinput event write failed\"}\n");
+        return 3;
+    }
+    fprintf(out, "{\"ok\":true,\"schema\":\"dev.input-action/v2\",\"kind\":\"longpress\",\"driverLayer\":true,\"contactDurationMs\":%d,\"frames\":%d}\n",
+            duration_ms, frames + 1);
+    return 0;
+}
+
+static int pinch(int fd, FILE *out, int cx, int cy, int start_radius, int end_radius, int duration_ms) {
+    if (!valid_point(cx, cy) || start_radius < 10 || end_radius < 10
+            || start_radius > 2000 || end_radius > 2000 || start_radius == end_radius
+            || duration_ms < 50 || duration_ms > MAX_GESTURE_DURATION_MS) {
+        fprintf(out, "{\"ok\":false,\"error\":\"invalid pinch parameters\"}\n");
+        return 64;
+    }
+    g_emit_failed = 0;
+    int frames = duration_ms / 10;
+    if (frames < 5) frames = 5;
+    int t0 = next_tracking_id();
+    int t1 = next_tracking_id();
+    int pressure = pressure_percent(40);
+    uint64_t start_ns = monotonic_ns();
+    for (int i = 0; i < frames; i++) {
+        uint64_t frame_ns = start_ns + (uint64_t)duration_ms * UINT64_C(1000000) * (uint64_t)i / (uint64_t)frames;
+        sleep_until_ns(frame_ns);
+        double frac = (double)i / (double)(frames - 1);
+        double smooth = frac * frac * (3.0 - 2.0 * frac);
+        double radius = start_radius + (end_radius - start_radius) * smooth;
+        int dx = (int)(radius * 0.70710678 + 0.5);
+        int dy = dx;
+        int x0 = clamp_int(cx - dx, g_profile.x_min, g_profile.x_max);
+        int y0 = clamp_int(cy - dy, g_profile.y_min, g_profile.y_max);
+        int x1 = clamp_int(cx + dx, g_profile.x_min, g_profile.x_max);
+        int y1 = clamp_int(cy + dy, g_profile.y_min, g_profile.y_max);
+        emit_event(fd, EV_ABS, ABS_MT_SLOT, 0);
+        if (i == 0) emit_event(fd, EV_ABS, ABS_MT_TRACKING_ID, t0);
+        emit_event(fd, EV_ABS, ABS_MT_POSITION_X, x0);
+        emit_event(fd, EV_ABS, ABS_MT_POSITION_Y, y0);
+        emit_event(fd, EV_ABS, ABS_MT_PRESSURE, pressure);
+        emit_event(fd, EV_ABS, ABS_MT_TOUCH_MAJOR, 12);
+        emit_event(fd, EV_ABS, ABS_MT_SLOT, 1);
+        if (i == 0) emit_event(fd, EV_ABS, ABS_MT_TRACKING_ID, t1);
+        emit_event(fd, EV_ABS, ABS_MT_POSITION_X, x1);
+        emit_event(fd, EV_ABS, ABS_MT_POSITION_Y, y1);
+        emit_event(fd, EV_ABS, ABS_MT_PRESSURE, pressure);
+        emit_event(fd, EV_ABS, ABS_MT_TOUCH_MAJOR, 12);
+        if (i == 0) {
+            emit_event(fd, EV_KEY, BTN_TOOL_FINGER, 1);
+            emit_event(fd, EV_KEY, BTN_TOUCH, 1);
+        }
+        emit_event(fd, EV_ABS, ABS_X, x0);
+        emit_event(fd, EV_ABS, ABS_Y, y0);
+        sync_frame(fd);
+        if (i == 0) publish_contact_impulse(cx, cy, XENOID_SWIPE_IMPULSE);
+    }
+    sleep_until_ns(start_ns + (uint64_t)duration_ms * UINT64_C(1000000));
+    emit_event(fd, EV_ABS, ABS_MT_SLOT, 0);
+    emit_event(fd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    emit_event(fd, EV_ABS, ABS_MT_SLOT, 1);
+    emit_event(fd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    emit_event(fd, EV_KEY, BTN_TOUCH, 0);
+    emit_event(fd, EV_KEY, BTN_TOOL_FINGER, 0);
+    sync_frame(fd);
+    if (g_emit_failed) {
+        fprintf(out, "{\"ok\":false,\"error\":\"uinput event write failed\"}\n");
+        return 3;
+    }
+    fprintf(out, "{\"ok\":true,\"schema\":\"dev.input-action/v2\",\"kind\":\"pinch\",\"driverLayer\":true,\"contactDurationMs\":%d,\"frames\":%d}\n",
+            duration_ms, frames + 1);
+    return 0;
+}
+
+static int emit_key(int key_fd, FILE *out, int keycode) {
+    if (key_fd < 0) {
+        fprintf(out, "{\"ok\":false,\"error\":\"key input driver unavailable\"}\n");
+        return 2;
+    }
+    if (!supported_keycode(keycode)) {
+        fprintf(out, "{\"ok\":false,\"error\":\"unsupported keycode\",\"keycode\":%d}\n", keycode);
+        return 64;
+    }
+    g_emit_failed = 0;
+    emit_event(key_fd, EV_KEY, keycode, 1);
+    sync_frame(key_fd);
+    usleep(35000);
+    emit_event(key_fd, EV_KEY, keycode, 0);
+    sync_frame(key_fd);
+    if (g_emit_failed) {
+        fprintf(out, "{\"ok\":false,\"error\":\"uinput key write failed\"}\n");
+        return 3;
+    }
+    fprintf(out, "{\"ok\":true,\"schema\":\"dev.input-action/v2\",\"kind\":\"key\",\"driverLayer\":true,\"keycode\":%d}\n", keycode);
+    return 0;
 }
 
 static int status(FILE *out) {
@@ -915,11 +1306,16 @@ static void stop_service(int signal_number) {
 }
 
 static int reload_input_device(int *input_fd, FILE *out) {
+    struct input_profile previous = g_profile;
+    reset_profile();
+    load_profile();
+    if (*input_fd >= 0 && g_event_node[0] && memcmp(&previous, &g_profile, sizeof(previous)) == 0) {
+        return status(out);
+    }
+
     unpublish_event_node();
     destroy_device(*input_fd);
     *input_fd = -1;
-    reset_profile();
-    load_profile();
 
     int replacement = create_device();
     if (replacement < 0 || publish_event_node(replacement) < 0) {
@@ -931,7 +1327,7 @@ static int reload_input_device(int *input_fd, FILE *out) {
     return status(out);
 }
 
-static int handle_command(int *input_fd, FILE *out, char *line) {
+static int handle_command(int *input_fd, int *key_fd, FILE *out, char *line) {
     char *tokens[8];
     int count = 0;
     char *save = NULL;
@@ -942,7 +1338,10 @@ static int handle_command(int *input_fd, FILE *out, char *line) {
     }
 
     if (count == 1 && !strcmp(tokens[0], "status")) return status(out);
-    if (count == 1 && !strcmp(tokens[0], "reload")) return reload_input_device(input_fd, out);
+    if (count == 1 && !strcmp(tokens[0], "reload")) {
+        reset_slots();
+        return reload_input_device(input_fd, out);
+    }
     if (*input_fd < 0) {
         fprintf(out, "{\"ok\":false,\"error\":\"input driver unavailable\"}\n");
         return 2;
@@ -963,6 +1362,52 @@ static int handle_command(int *input_fd, FILE *out, char *line) {
             return swipe(*input_fd, out, x1, y1, x2, y2, duration_ms);
         }
     }
+    if ((count == 4 || count == 5) && !strcmp(tokens[0], "down")) {
+        int slot, x, y, pressure = 0;
+        if (!parse_int_arg(tokens[1], &slot)
+                && !parse_int_arg(tokens[2], &x)
+                && !parse_int_arg(tokens[3], &y)
+                && (count == 4 || !parse_int_arg(tokens[4], &pressure))) {
+            return slot_down(*input_fd, out, slot, x, y, pressure);
+        }
+    }
+    if ((count == 4 || count == 5) && !strcmp(tokens[0], "move")) {
+        int slot, x, y, pressure = 0;
+        if (!parse_int_arg(tokens[1], &slot)
+                && !parse_int_arg(tokens[2], &x)
+                && !parse_int_arg(tokens[3], &y)
+                && (count == 4 || !parse_int_arg(tokens[4], &pressure))) {
+            return slot_move(*input_fd, out, slot, x, y, pressure);
+        }
+    }
+    if (count == 2 && !strcmp(tokens[0], "up")) {
+        int slot;
+        if (!parse_int_arg(tokens[1], &slot)) return slot_up(*input_fd, out, slot);
+    }
+    if (count == 4 && !strcmp(tokens[0], "longpress")) {
+        int x, y, duration_ms;
+        if (!parse_int_arg(tokens[1], &x)
+                && !parse_int_arg(tokens[2], &y)
+                && !parse_int_arg(tokens[3], &duration_ms)) {
+            return longpress(*input_fd, out, x, y, duration_ms);
+        }
+    }
+    if (count == 6 && !strcmp(tokens[0], "pinch")) {
+        int cx, cy, start_r, end_r, duration_ms;
+        if (!parse_int_arg(tokens[1], &cx)
+                && !parse_int_arg(tokens[2], &cy)
+                && !parse_int_arg(tokens[3], &start_r)
+                && !parse_int_arg(tokens[4], &end_r)
+                && !parse_int_arg(tokens[5], &duration_ms)) {
+            return pinch(*input_fd, out, cx, cy, start_r, end_r, duration_ms);
+        }
+    }
+    if (count == 2 && !strcmp(tokens[0], "key")) {
+        int keycode;
+        if (!parse_int_arg(tokens[1], &keycode)) {
+            return emit_key(key_fd ? *key_fd : -1, out, keycode);
+        }
+    }
     fprintf(out, "{\"ok\":false,\"error\":\"invalid input command\"}\n");
     return 64;
 }
@@ -977,6 +1422,12 @@ static int run_service(void) {
     if (publish_event_node(input_fd) < 0) {
         destroy_device(input_fd);
         return 2;
+    }
+    reset_slots();
+    int key_fd = create_key_device();
+    if (key_fd >= 0 && publish_event_node_to(key_fd, g_key_event_node, sizeof(g_key_event_node)) < 0) {
+        destroy_device(key_fd);
+        key_fd = -1;
     }
 
     struct stat st;
@@ -1006,7 +1457,8 @@ static int run_service(void) {
     address.sun_family = AF_UNIX;
     snprintf(address.sun_path, sizeof(address.sun_path), "%s", INPUT_SOCKET_PATH);
     if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0
-            || chmod(INPUT_SOCKET_PATH, 0600) < 0
+            || chown(INPUT_SOCKET_PATH, 0, 1000) < 0
+            || chmod(INPUT_SOCKET_PATH, 0660) < 0
             || listen(server_fd, 4) < 0) {
         perror("start input service socket");
         close(server_fd);
@@ -1024,29 +1476,137 @@ static int run_service(void) {
     sigaction(SIGINT, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
 
+    map_touch_impulse();
+    if (g_touch_impulse)
+        xenoid_touch_publish(g_touch_impulse, (struct xenoid_touch_sample){0});
+
+    /* Multiplex persistent broker connections alongside one-shot CLI clients
+       so an idle persistent session never blocks status/reload probes. */
+    enum { MAX_CLIENTS = 8 };
+    struct client_state {
+        int fd;
+        FILE *out;
+        char buf[512];
+        size_t len;
+    } clients[MAX_CLIENTS];
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        clients[i].fd = -1;
+        clients[i].out = NULL;
+        clients[i].len = 0;
+    }
+    fcntl(server_fd, F_SETFL, fcntl(server_fd, F_GETFL, 0) | O_NONBLOCK);
+
     while (!g_stop_service) {
-        int client_fd = accept(server_fd, NULL, NULL);
-        if (client_fd < 0) {
+        struct pollfd fds[1 + MAX_CLIENTS];
+        int map[MAX_CLIENTS];
+        nfds_t nfds = 0;
+        fds[nfds].fd = server_fd;
+        fds[nfds].events = POLLIN;
+        fds[nfds].revents = 0;
+        nfds++;
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i].fd >= 0) {
+                map[nfds - 1] = i;
+                fds[nfds].fd = clients[i].fd;
+                fds[nfds].events = POLLIN;
+                fds[nfds].revents = 0;
+                nfds++;
+            }
+        }
+        int ready = poll(fds, nfds, 1000);
+        if (ready < 0) {
             if (errno == EINTR) continue;
-            perror("accept input command");
+            perror("poll input server");
             break;
         }
-        fcntl(client_fd, F_SETFD, FD_CLOEXEC);
-        FILE *client = fdopen(client_fd, "r+");
-        if (!client) {
-            close(client_fd);
-            continue;
+        if (ready == 0) continue;
+        if (fds[0].revents & POLLIN) {
+            for (;;) {
+                int client_fd = accept(server_fd, NULL, NULL);
+                if (client_fd < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+                    perror("accept input command");
+                    g_stop_service = 1;
+                    break;
+                }
+                fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+                int slot = -1;
+                for (int i = 0; i < MAX_CLIENTS; i++) {
+                    if (clients[i].fd < 0) { slot = i; break; }
+                }
+                if (slot < 0) {
+                    close(client_fd);
+                    continue;
+                }
+                int dup_fd = fcntl(client_fd, F_DUPFD_CLOEXEC, 0);
+                FILE *out = dup_fd >= 0 ? fdopen(dup_fd, "w") : NULL;
+                if (!out) {
+                    if (dup_fd >= 0) close(dup_fd);
+                    close(client_fd);
+                    continue;
+                }
+                fcntl(client_fd, F_SETFL, fcntl(client_fd, F_GETFL, 0) | O_NONBLOCK);
+                setvbuf(out, NULL, _IOLBF, 0);
+                clients[slot].fd = client_fd;
+                clients[slot].out = out;
+                clients[slot].len = 0;
+            }
         }
-        setvbuf(client, NULL, _IOLBF, 0);
-        char command[512];
-        if (fgets(command, sizeof(command), client)) handle_command(&input_fd, client, command);
-        fflush(client);
-        fclose(client);
+        for (nfds_t p = 1; p < nfds; p++) {
+            if (!(fds[p].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            int idx = map[p - 1];
+            struct client_state *c = &clients[idx];
+            int drop = 0;
+            for (;;) {
+                if (c->len >= sizeof(c->buf) - 1) {
+                    drop = 1;
+                    break;
+                }
+                ssize_t n = read(c->fd, c->buf + c->len, sizeof(c->buf) - 1 - c->len);
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    drop = 1;
+                    break;
+                }
+                if (n == 0) {
+                    drop = 1;
+                    break;
+                }
+                c->len += (size_t)n;
+                char *nl;
+                while ((nl = memchr(c->buf, '\n', c->len)) != NULL) {
+                    size_t line_len = (size_t)(nl - c->buf);
+                    char line[512];
+                    memcpy(line, c->buf, line_len);
+                    line[line_len] = '\0';
+                    size_t remaining = c->len - (line_len + 1);
+                    memmove(c->buf, nl + 1, remaining);
+                    c->len = remaining;
+                    handle_command(&input_fd, &key_fd, c->out, line);
+                    fflush(c->out);
+                }
+            }
+            if (drop) {
+                if (c->out) fclose(c->out);
+                if (c->fd >= 0) close(c->fd);
+                c->fd = -1;
+                c->out = NULL;
+                c->len = 0;
+            }
+        }
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].out) fclose(clients[i].out);
+        if (clients[i].fd >= 0) close(clients[i].fd);
     }
 
+    if (g_touch_impulse) munmap(g_touch_impulse, sizeof(*g_touch_impulse));
     close(server_fd);
     unlink(INPUT_SOCKET_PATH);
     unpublish_event_node();
+    unpublish_event_node_path(g_key_event_node);
+    destroy_device(key_fd);
     destroy_device(input_fd);
     return g_stop_service ? 0 : 2;
 }
@@ -1092,6 +1652,6 @@ static int run_client(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "serve")) return run_service();
     if (argc >= 2) return run_client(argc, argv);
-    fprintf(stderr, "usage: %s status | tap x y | swipe x1 y1 x2 y2 duration_ms\n", argv[0]);
+    fprintf(stderr, "usage: %s status | tap x y | swipe x1 y1 x2 y2 ms | down slot x y [p] | move slot x y [p] | up slot | longpress x y ms | pinch cx cy r1 r2 ms | key code\n", argv[0]);
     return 64;
 }

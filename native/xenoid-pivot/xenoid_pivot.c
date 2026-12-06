@@ -163,9 +163,9 @@ int main(int argc, char **argv) {
     }
 
     /* 6. tmpfs staging for the proc overlay helper (keeps host paths out of mountinfo) */
-    xmkdir("/xenoid");
-    if (mount("tmpfs", "/xenoid", "tmpfs", 0, "mode=755") < 0)
-        fprintf(stderr, "warn: tmpfs /xenoid: %s\n", strerror(errno));
+    xmkdir_p("/mnt/vendor/persist_staging");
+    if (mount("tmpfs", "/mnt/vendor/persist_staging", "tmpfs", 0, "mode=0700,uid=0,gid=0") < 0)
+        fprintf(stderr, "warn: tmpfs /mnt/vendor/persist_staging: %s\n", strerror(errno));
 
     /* 7. detach the old overlay root entirely (volume mounts under it disappear) */
     umount2("/oldroot", MNT_DETACH);

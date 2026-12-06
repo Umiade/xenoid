@@ -1,9 +1,11 @@
-// Xenoid JS automation task template
-// Available API: xenoid.tap, xenoid.swipe, xenoid.sleep, xenoid.launch, xenoid.install, xenoid.uninstall, xenoid.shell
+// Xenoid JS automation task template. Await each action in order.
+// A selector may combine text, textContains, id, desc, and className; index is zero-based.
+// Plan mode runs the code without a device: lookups return null, and exists returns false.
 
-export default async function task(xenoid) {
+export default async function task(xenoid, {ui, device} = xenoid) {
   await xenoid.launch('com.android.settings/.Settings');
-  await xenoid.sleep(1000);
-  await xenoid.tap(540, 1800);
+  const network = {textContains: 'Network & internet'};
+  if (await ui.waitFor(network, 5000)) await ui.tap(network);
+  await device.home();
   return { ok: true };
 }

@@ -31,6 +31,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "display_profile.h"
 #include "gr.h"
 #include "gralloc_priv.h"
 
@@ -38,22 +39,8 @@
 #define USE_PAN_DISPLAY 0
 #endif
 
-
-#define XENOID_PROFILE_DIR "/data/local/tmp/xenoid-profile"
-
-static int readProfileInt(const char* name, int fallback, int minimum, int maximum) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", XENOID_PROFILE_DIR, name);
-    FILE* file = fopen(path, "re");
-    if (file == nullptr) return fallback;
-    long value = 0;
-    const int parsed = fscanf(file, "%ld", &value);
-    fclose(file);
-    if (parsed != 1 || value < minimum || value > maximum) return fallback;
-    return static_cast<int>(value);
-}
 #ifndef NUM_BUFFERS
-#define NUM_BUFFERS 2
+#define NUM_BUFFERS 3
 #endif
 
 enum {
@@ -144,12 +131,6 @@ int mapFrameBufferLocked(struct private_module_t* module, int format) {
     }
 
     struct fb_fix_screeninfo fixedInfo;
-    if (ioctl(fd, FBIOGET_FSCREENINFO, &fixedInfo) == -1) {
-        const int error = errno;
-        close(fd);
-        return -error;
-    }
-
     struct fb_var_screeninfo variableInfo;
     if (ioctl(fd, FBIOGET_VSCREENINFO, &variableInfo) == -1) {
         const int error = errno;
@@ -163,7 +144,6 @@ int mapFrameBufferLocked(struct private_module_t* module, int format) {
     variableInfo.xoffset = 0;
     variableInfo.yoffset = 0;
     variableInfo.activate = FB_ACTIVATE_NOW;
-    variableInfo.yres_virtual = variableInfo.yres * NUM_BUFFERS;
 
     switch (format) {
         case HAL_PIXEL_FORMAT_RGBA_8888:
@@ -180,34 +160,46 @@ int mapFrameBufferLocked(struct private_module_t* module, int format) {
             break;
     }
 
-    uint32_t flags = PAGE_FLIP;
+    const struct fb_var_screeninfo requested = variableInfo;
+    bool pageFlip = false;
+    for (unsigned buffers = NUM_BUFFERS; buffers >= 2; --buffers) {
+        if (requested.yres > UINT32_MAX / buffers) continue;
+        variableInfo = requested;
+        variableInfo.yres_virtual = requested.yres * buffers;
 #if USE_PAN_DISPLAY
-    if (ioctl(fd, FBIOPAN_DISPLAY, &variableInfo) == -1) {
-        ALOGW("FBIOPAN_DISPLAY failed, page flipping not supported");
+        pageFlip = ioctl(fd, FBIOPAN_DISPLAY, &variableInfo) == 0;
 #else
-    if (ioctl(fd, FBIOPUT_VSCREENINFO, &variableInfo) == -1) {
-        ALOGW("FBIOPUT_VSCREENINFO failed, page flipping not supported");
+        pageFlip = ioctl(fd, FBIOPUT_VSCREENINFO, &variableInfo) == 0;
 #endif
-        variableInfo.yres_virtual = variableInfo.yres;
-        flags &= ~PAGE_FLIP;
+        if (pageFlip) break;
     }
 
-    if (variableInfo.yres_virtual < variableInfo.yres * 2U) {
-        variableInfo.yres_virtual = variableInfo.yres;
-        flags &= ~PAGE_FLIP;
-        ALOGW("page flipping not supported (yres_virtual=%u, requested=%u)",
-              variableInfo.yres_virtual, variableInfo.yres * 2U);
-    }
-
-    if (ioctl(fd, FBIOGET_VSCREENINFO, &variableInfo) == -1) {
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &variableInfo) == -1 ||
+        ioctl(fd, FBIOGET_FSCREENINFO, &fixedInfo) == -1) {
         const int error = errno;
         close(fd);
         return -error;
     }
 
-    int refreshRate = readProfileInt(
-            "display_defaultRefreshRateHz", 120, 1, 240) * 1000;
-    const int physicalPpi = readProfileInt("display_physicalPpi", 512, 1, 2000);
+    const size_t frameSize = static_cast<size_t>(fixedInfo.line_length) * variableInfo.yres;
+    if (frameSize == 0 || frameSize > fixedInfo.smem_len ||
+        variableInfo.yres_virtual < variableInfo.yres) {
+        close(fd);
+        return -EINVAL;
+    }
+    uint32_t numBuffers = 1;
+    if (pageFlip) {
+        numBuffers = variableInfo.yres_virtual / variableInfo.yres;
+        const size_t backedBuffers = fixedInfo.smem_len / frameSize;
+        if (numBuffers > backedBuffers) numBuffers = static_cast<uint32_t>(backedBuffers);
+        if (numBuffers > NUM_BUFFERS) numBuffers = NUM_BUFFERS;
+    }
+    if (numBuffers < NUM_BUFFERS) {
+        ALOGW("framebuffer provides %u of %u requested pages", numBuffers, NUM_BUFFERS);
+    }
+    variableInfo.yres_virtual = variableInfo.yres * numBuffers;
+
+    const int physicalPpi = raven_profile_int("display_physicalPpi", 512, 1, 2000);
     variableInfo.width = static_cast<uint32_t>(
             (variableInfo.xres * 25.4f) / physicalPpi + 0.5f);
     variableInfo.height = static_cast<uint32_t>(
@@ -216,7 +208,7 @@ int mapFrameBufferLocked(struct private_module_t* module, int format) {
     if (variableInfo.height == 0) variableInfo.height = 1;
     const float xdpi = static_cast<float>(physicalPpi);
     const float ydpi = static_cast<float>(physicalPpi);
-    const float fps = refreshRate / 1000.0f;
+    const float fps = static_cast<float>(raven_initial_refresh_hz());
 
     ALOGI("using framebuffer fd=%d, id=%s, %ux%u, virtual=%ux%u, bpp=%u",
           fd, fixedInfo.id, variableInfo.xres, variableInfo.yres,
@@ -225,18 +217,7 @@ int mapFrameBufferLocked(struct private_module_t* module, int format) {
     ALOGI("framebuffer dimensions=%ux%u mm, dpi=%f,%f, refresh=%.2f Hz",
           variableInfo.width, variableInfo.height, xdpi, ydpi, fps);
 
-    if (ioctl(fd, FBIOGET_FSCREENINFO, &fixedInfo) == -1) {
-        const int error = errno;
-        close(fd);
-        return -error;
-    }
-    if (fixedInfo.smem_len == 0) {
-        close(fd);
-        return -EINVAL;
-    }
-
-    const size_t framebufferSize = roundUpToPageSize(
-            static_cast<size_t>(fixedInfo.line_length) * variableInfo.yres_virtual);
+    const size_t framebufferSize = roundUpToPageSize(frameSize * numBuffers);
     if (framebufferSize == 0 || framebufferSize > INT_MAX) {
         close(fd);
         return -EOVERFLOW;
@@ -268,16 +249,16 @@ int mapFrameBufferLocked(struct private_module_t* module, int format) {
     }
 
     framebuffer->base = reinterpret_cast<intptr_t>(address);
-    memset(address, 0, framebufferSize);
+    memset(address, 0, frameSize * numBuffers);
 
-    module->flags = flags;
+    module->flags = numBuffers >= 2 ? PAGE_FLIP : 0;
     module->info = variableInfo;
     module->finfo = fixedInfo;
     module->xdpi = xdpi;
     module->ydpi = ydpi;
     module->fps = fps;
     module->framebuffer = framebuffer;
-    module->numBuffers = variableInfo.yres_virtual / variableInfo.yres;
+    module->numBuffers = numBuffers;
     module->bufferMask = 0;
     return 0;
 }

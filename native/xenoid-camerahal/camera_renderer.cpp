@@ -656,7 +656,7 @@ CameraRenderer::SceneState CameraRenderer::makeSceneState(
 }
 
 CameraRenderer::NaturalState CameraRenderer::makeNaturalState(
-        const FrameTiming& timing, int64_t frameNumber) const {
+        const RequestSettings& settings, const FrameTiming& timing, int64_t frameNumber) {
     const uint64_t timestamp = timing.timestampNs > 0
             ? static_cast<uint64_t>(timing.timestampNs)
             : 0U;
@@ -675,9 +675,15 @@ CameraRenderer::NaturalState CameraRenderer::makeNaturalState(
     state.noiseBlend = static_cast<uint16_t>((frameTick % 4U) * 64U);
     state.motionX = smoothTriangle(phaseA, 5101U, 24576);
     state.motionY = smoothTriangle(phaseB, 7297U, 24576);
-    state.exposureGain = 4096 + smoothTriangle(phaseC, 7919U, 20);
-    state.redGain = 4096 + smoothTriangle(phaseA, 9349U, 9);
-    state.blueGain = 4096 + smoothTriangle(phaseB, 10613U, 9);
+    const bool automatic = settings.controlMode != 0;
+    const auto gains = gainLocks_.apply({
+            automatic ? 4096 + smoothTriangle(phaseC, 7919U, 20) : 4096,
+            automatic ? 4096 + smoothTriangle(phaseA, 9349U, 9) : 4096,
+            automatic ? 4096 + smoothTriangle(phaseB, 10613U, 9) : 4096},
+            automatic && settings.aeLock, automatic && settings.awbLock);
+    state.exposureGain = gains.exposure;
+    state.redGain = gains.red;
+    state.blueGain = gains.blue;
     return state;
 }
 
@@ -1041,7 +1047,7 @@ bool CameraRenderer::renderScratch(
         NaturalState naturalState{};
         const NaturalState* naturalStatePointer = nullptr;
         if (mode == SourceMode::Naturalized) {
-            naturalState = makeNaturalState(timing, frameNumber);
+            naturalState = makeNaturalState(settings, timing, frameNumber);
             naturalStatePointer = &naturalState;
         }
         rendered = renderSourceScratch(source, naturalStatePointer,

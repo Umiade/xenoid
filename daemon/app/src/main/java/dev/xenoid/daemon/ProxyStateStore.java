@@ -80,13 +80,14 @@ final class ProxyStateStore {
     private static final int MAX_EVIDENCE_DIGESTS = 64;
     private static final String V1_AAD_PREFIX = "XENOID-PROXY-STATE-V1\n";
     private static final String V2_AAD_PREFIX = "XENOID-PROXY-STATE-V2\n";
+    private static final String CLONE_OPERATION = "adopt";
 
     private static final Pattern UUID_V4 = Pattern.compile(
             "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
     private static final Pattern HEX_32 = Pattern.compile("[0-9a-f]{32}");
     private static final Pattern HEX_64 = Pattern.compile("[0-9a-f]{64}");
     private static final Set<String> OPERATIONS = immutableSet(
-            "initialize", "update", "migrate", "recover", "clear");
+            "initialize", "update", "migrate", "recover", "clear", CLONE_OPERATION);
     private static final List<String> PHASES = Collections.unmodifiableList(Arrays.asList(
             "prepared", "objects_materialized", "pointer_activated",
             "evidence_recorded", "cleaned"));
@@ -134,10 +135,7 @@ final class ProxyStateStore {
         try {
             ensureLayout();
             validateRootEntries();
-            if (exists(pendingFile)) {
-                Pending pending = readPending();
-                resume(pending);
-            }
+            if (exists(pendingFile)) return resume(readPending());
             if (exists(activeFile)) {
                 ActiveRecord active = readActive();
                 try {
@@ -213,6 +211,96 @@ final class ProxyStateStore {
             throw failure;
         } catch (Throwable failure) {
             throw commitFailure();
+        }
+    }
+
+    /** Rebinds only under the exact root-validated clone operation; never does recovery import. */
+    synchronized LoadedState adoptClone(CloneAdoptionManager.Marker marker)
+            throws StateException {
+        try {
+            ensureLayout();
+            validateRootEntries();
+            if (exists(pendingFile)) {
+                Pending pending = readPending();
+                if (CLONE_OPERATION.equals(pending.operation)) {
+                    return resume(pending, marker);
+                }
+                if (!marker.sourceInstanceId.equals(pending.instanceId)) {
+                    throw invalid();
+                }
+                if ("migrate".equals(pending.operation)) validateLegacyDirectory();
+                // Finish the source's own already-prepared transaction first.
+                resume(pending);
+            }
+
+            File receipt = new File(evidenceDirectory, marker.operationId + ".json");
+            if (exists(activeFile)) {
+                ActiveRecord active = readActive();
+                try {
+                    if (marker.destinationInstanceId.equals(active.loaded.instanceId)) {
+                        verifyCloneReceipt(marker, active, receipt);
+                        // A prior process may have unlinked pending.json without syncing its parent.
+                        filesystem.syncDirectory(rootDirectory);
+                        return active.loaded;
+                    }
+                    if (!marker.sourceInstanceId.equals(active.loaded.instanceId)
+                            || exists(receipt)) throw invalid();
+                    byte[] key = newRandomKey();
+                    try {
+                        String previousKeyId = sha256Hex(active.keyMaterial);
+                        if (previousKeyId.equals(sha256Hex(key))) throw commitFailure();
+                        return commit(createCloneTransaction(marker,
+                                increment(active.loaded.generation), active.loaded.enabled,
+                                active.loaded.source, active.pointerBytes, key,
+                                Collections.singletonList("keyObject:" + previousKeyId)), marker);
+                    } finally {
+                        wipe(key);
+                    }
+                } finally {
+                    wipe(active.keyMaterial);
+                }
+            }
+
+            if (!v2ObjectDirectoriesEmpty()) throw invalid();
+            if (validateLegacyDirectory()) {
+                if (exists(legacyStateFile)) {
+                    try (LegacyRecord legacy = readLegacy()) {
+                        if (legacy.instanceId != null
+                                && !marker.sourceInstanceId.equals(legacy.instanceId)) throw invalid();
+                        return adoptWithoutPointer(marker, increment(legacy.generation), legacy.enabled,
+                                legacy.source, Arrays.asList(
+                                        "legacyState:" + sha256Hex(legacy.rawBytes), "legacyAlias"));
+                    }
+                }
+            }
+            return adoptWithoutPointer(marker, 0, false, null, Collections.emptyList());
+        } catch (StateException failure) {
+            throw failure;
+        } catch (Throwable failure) {
+            throw commitFailure();
+        }
+    }
+
+    private boolean validateLegacyDirectory() throws Exception {
+        if (legacyStateFile == null) return false;
+        File directory = legacyStateFile.getParentFile();
+        if (!exists(directory)) return false;
+        Metadata parent = filesystem.lstat(directory.getParentFile());
+        if (!parent.exists || !parent.directory || parent.symbolic
+                || parent.uid != filesystem.ownerUid()
+                || (parent.mode != DIRECTORY_MODE && parent.mode != 0771)) throw invalid();
+        ensureDirectory(directory, false);
+        return true;
+    }
+
+    private LoadedState adoptWithoutPointer(CloneAdoptionManager.Marker marker, long generation,
+            boolean enabled, Source source, List<String> deleteEntries) throws StateException {
+        byte[] key = newRandomKey();
+        try {
+            return commit(createCloneTransaction(marker, generation,
+                    enabled, source, null, key, deleteEntries), marker);
+        } finally {
+            wipe(key);
         }
     }
 
@@ -362,8 +450,24 @@ final class ProxyStateStore {
             byte[] currentOrNewKey,
             List<String> evidenceDigests,
             List<String> deleteEntries) throws StateException {
+        return createTransaction(operation, instanceId, generation, enabled, source,
+                previousPointerBytes, currentOrNewKey, evidenceDigests, deleteEntries, null);
+    }
+
+    private Transaction createCloneTransaction(CloneAdoptionManager.Marker clone, long generation,
+            boolean enabled, Source source, byte[] previousPointerBytes, byte[] key,
+            List<String> deleteEntries) throws StateException {
+        return createTransaction(CLONE_OPERATION, clone.destinationInstanceId, generation, enabled,
+                source, previousPointerBytes, key, Collections.emptyList(), deleteEntries, clone);
+    }
+
+    private Transaction createTransaction(String operation, String instanceId, long generation,
+            boolean enabled, Source source, byte[] previousPointerBytes, byte[] currentOrNewKey,
+            List<String> evidenceDigests, List<String> deleteEntries, CloneAdoptionManager.Marker clone)
+            throws StateException {
         validateSourceState(enabled, source);
-        if (!OPERATIONS.contains(operation) || generation < 0) throw invalid();
+        if (!OPERATIONS.contains(operation) || generation < 0
+                || (clone != null) != CLONE_OPERATION.equals(operation)) throw invalid();
         byte[] key = currentOrNewKey;
         if (key == null || key.length != KEY_BYTES) throw keyMismatch();
         String keyId = sha256Hex(key);
@@ -378,12 +482,13 @@ final class ProxyStateStore {
                 "stateId", stateId,
                 "keyId", keyId);
 
-        boolean newKey = previousPointerBytes == null || "clear".equals(operation);
+        boolean newKey = previousPointerBytes == null || "clear".equals(operation) || clone != null;
         String targetKeyMaterial = newKey ? Base64.getEncoder().encodeToString(key) : null;
         String previousDigest = previousPointerBytes == null
                 ? null : sha256Hex(previousPointerBytes);
-        String transactionId = randomHex(16);
-        List<String> sortedEvidence = sortedUniqueDigests(evidenceDigests);
+        String transactionId = clone == null ? randomHex(16) : clone.operationId;
+        List<String> sortedEvidence = clone == null ? sortedUniqueDigests(evidenceDigests)
+                : cloneDigests(clone, canonicalBytes(pointer));
         List<String> deletions = validateDeleteEntries(deleteEntries);
 
         Pending pending = new Pending(
@@ -394,6 +499,11 @@ final class ProxyStateStore {
     }
 
     private LoadedState commit(Transaction transaction) throws StateException {
+        return commit(transaction, null);
+    }
+
+    private LoadedState commit(Transaction transaction, CloneAdoptionManager.Marker clone)
+            throws StateException {
         try {
             if (exists(pendingFile)) throw invalid();
             writeNewCanonical(pendingFile, transaction.pending.toMap(), MAX_PENDING_BYTES);
@@ -407,13 +517,7 @@ final class ProxyStateStore {
             } finally {
                 wipe(key);
             }
-            resume(first);
-            ActiveRecord active = readActive();
-            try {
-                return active.loaded;
-            } finally {
-                wipe(active.keyMaterial);
-            }
+            return resume(first, clone);
         } catch (StateException failure) {
             throw failure;
         } catch (Throwable failure) {
@@ -421,12 +525,28 @@ final class ProxyStateStore {
         }
     }
 
-    private void resume(Pending initial) throws StateException {
+    private LoadedState resume(Pending initial) throws StateException {
+        return resume(initial, null);
+    }
+
+    private LoadedState resume(Pending initial, CloneAdoptionManager.Marker clone)
+            throws StateException {
         Pending pending = initial;
         try {
+            if (CLONE_OPERATION.equals(pending.operation)) {
+                if (clone == null) throw new StateException("clone_adoption_required");
+                if (!clone.operationId.equals(pending.transactionId)
+                        || !clone.destinationInstanceId.equals(pending.instanceId)
+                        || !cloneDigests(clone, canonicalBytes(pending.targetActive))
+                                .equals(pending.evidenceDigests)) throw invalid();
+            }
+            if (clone != null) {
+                // Pin an interrupted prepared rename before materializing objects.
+                filesystem.syncDirectory(rootDirectory);
+            }
             ActiveDisposition disposition = activeDisposition(pending);
             if (disposition == ActiveDisposition.THIRD) throw invalid();
-            validatePreviousTransition(pending, disposition);
+            validatePreviousTransition(pending, disposition, clone);
 
             materializeObjects(pending);
             if (phaseIndex(pending.phase) < phaseIndex("objects_materialized")) {
@@ -437,6 +557,9 @@ final class ProxyStateStore {
             if (disposition == ActiveDisposition.THIRD) throw invalid();
             if (disposition == ActiveDisposition.PREVIOUS) {
                 replaceCanonical(activeFile, pending.targetActive, MAX_STATE_BYTES);
+            } else if (clone != null) {
+                // Do not discard the old key behind a visible but unsynced pointer.
+                filesystem.syncDirectory(rootDirectory);
             }
             // A target pointer is accepted only after a full pointer/key/state/decrypt reload.
             ActiveRecord activated = readActive();
@@ -467,6 +590,7 @@ final class ProxyStateStore {
             } finally {
                 wipe(exactPending);
             }
+            return activated.loaded;
         } catch (StateException failure) {
             throw failure;
         } catch (Throwable failure) {
@@ -483,7 +607,9 @@ final class ProxyStateStore {
             if (!keyId.equals(sha256Hex(key)) || !stateId.equals(sha256Hex(stateBytes))) {
                 throw keyMismatch();
             }
-            writeImmutable(new File(keyDirectory, keyId + ".key"), key, KEY_BYTES);
+            if (pending.targetKeyMaterial != null) {
+                writeImmutable(new File(keyDirectory, keyId + ".key"), key, KEY_BYTES);
+            }
             writeImmutable(new File(stateDirectory, stateId + ".json"), stateBytes,
                     MAX_STATE_BYTES);
             decodeTarget(pending, key);
@@ -560,6 +686,26 @@ final class ProxyStateStore {
         writeImmutable(target, bytes, MAX_EVIDENCE_BYTES);
     }
 
+    private static List<String> cloneDigests(CloneAdoptionManager.Marker clone, byte[] pointer)
+            throws StateException {
+        String binding = CloneAdoptionManager.SCHEMA + "\n" + clone.sourceInstanceId + "\n"
+                + clone.destinationInstanceId + "\n" + clone.operationId;
+        return sortedUniqueDigests(Arrays.asList(
+                sha256Hex(binding.getBytes(StandardCharsets.US_ASCII)), sha256Hex(pointer)));
+    }
+
+    private void verifyCloneReceipt(CloneAdoptionManager.Marker clone, ActiveRecord active, File receipt)
+            throws Exception {
+        Map<String, Object> record = parseCanonicalObject(
+                readStrictFile(receipt, 1, MAX_EVIDENCE_BYTES), MAX_EVIDENCE_BYTES);
+        requireExactKeys(record, "schemaVersion", "instanceId", "transactionId", "operation", "digests");
+        requireLong(record, "schemaVersion", SCHEMA_VERSION, SCHEMA_VERSION);
+        if (!clone.destinationInstanceId.equals(record.get("instanceId"))
+                || !clone.operationId.equals(record.get("transactionId"))
+                || !CLONE_OPERATION.equals(record.get("operation"))
+                || !cloneDigests(clone, active.pointerBytes).equals(record.get("digests"))) throw invalid();
+    }
+
     private void performCleanup(Pending pending) throws Exception {
         for (String entry : pending.deleteEntries) {
             if (entry.startsWith("legacyState:")) {
@@ -574,6 +720,8 @@ final class ProxyStateStore {
                     } finally {
                         wipe(bytes);
                     }
+                } else {
+                    filesystem.syncDirectory(legacyStateFile.getParentFile());
                 }
             } else if (entry.startsWith("keyObject:")) {
                 String keyId = entry.substring("keyObject:".length());
@@ -590,6 +738,8 @@ final class ProxyStateStore {
                     } finally {
                         wipe(bytes);
                     }
+                } else {
+                    filesystem.syncDirectory(keyDirectory);
                 }
             } else if ("legacyAlias".equals(entry)) {
                 keys.deleteLegacyAlias();
@@ -774,7 +924,7 @@ final class ProxyStateStore {
                 || "migrate".equals(pending.operation)
                 || "recover".equals(pending.operation)) {
             if (hasPrevious || !hasNewKey) throw invalid();
-        } else if ("clear".equals(pending.operation)) {
+        } else if ("clear".equals(pending.operation) || CLONE_OPERATION.equals(pending.operation)) {
             if (!hasNewKey) throw invalid();
         }
         long targetGeneration = requireLong(
@@ -805,6 +955,18 @@ final class ProxyStateStore {
                     || pending.deleteEntries.size() != 1) {
                 throw invalid();
             }
+        } else if (CLONE_OPERATION.equals(pending.operation)) {
+            if (pending.evidenceDigests.size() != 2) throw invalid();
+            if (hasPrevious) {
+                if (keyDeletes != 1 || pending.deleteEntries.size() != 1
+                        || pending.deleteEntries.contains("keyObject:" + keyId)) throw invalid();
+            } else if (pending.deleteEntries.isEmpty()) {
+                if (targetGeneration != 0 || requireBoolean(pending.targetStateEnvelope, "enabled")
+                        || pending.targetStateEnvelope.get("sourceIv") != null
+                        || pending.targetStateEnvelope.get("sourceCiphertext") != null) throw invalid();
+            } else if (legacyDeletes != 1 || !deletesAlias || pending.deleteEntries.size() != 2) {
+                throw invalid();
+            }
         }
     }
 
@@ -815,9 +977,29 @@ final class ProxyStateStore {
     }
 
     private void validatePreviousTransition(
-            Pending pending, ActiveDisposition disposition) throws Exception {
+            Pending pending, ActiveDisposition disposition, CloneAdoptionManager.Marker clone)
+            throws Exception {
         if (disposition != ActiveDisposition.PREVIOUS
                 || pending.previousActiveSha256 == null) {
+            return;
+        }
+        if (clone != null) {
+            // The durable prepared record seals the authenticated source under the new key.
+            // Recheck the old pointer and key identity on resume, not the old plaintext.
+            byte[] bytes = readStrictFile(activeFile, 1, MAX_STATE_BYTES);
+            try {
+                Map<String, Object> previous = parseCanonicalObject(bytes, MAX_STATE_BYTES);
+                requireExactKeys(previous, "schemaVersion", "instanceId", "stateId", "keyId");
+                requireLong(previous, "schemaVersion", SCHEMA_VERSION, SCHEMA_VERSION);
+                requireHex64(previous, "stateId");
+                if (!pending.previousActiveSha256.equals(sha256Hex(bytes))
+                        || !clone.sourceInstanceId.equals(previous.get("instanceId"))
+                        || !pending.deleteEntries.contains("keyObject:" + requireHex64(previous, "keyId"))) {
+                    throw invalid();
+                }
+            } finally {
+                wipe(bytes);
+            }
             return;
         }
         ActiveRecord previous = readActive();
@@ -1217,16 +1399,9 @@ final class ProxyStateStore {
         sweepStaleTemporaries();
     }
 
-    // replace() writes a randomly named ".<name>.<24hex>.tmp" sibling then
-    // renames it; writeNew() deliberately keeps a content-synced temp if the
-    // directory fsync fails. A crash or fsync failure can therefore orphan a
-    // temp file, and the strict root whitelist (validateRootEntries) plus the
-    // empty-object-dir check (v2ObjectDirectoriesEmpty) would then reject every
-    // load forever. Because load and all mutations are synchronized on this
-    // store, no temp can belong to an in-flight operation here, so any temp
-    // present is a crash orphan and is safe to remove. Only owned, regular,
-    // non-symlink files matching the exact temp shape are swept; anything else
-    // is left for the strict validators to fail closed on.
+    // Atomic publication may orphan a ".<name>.<24hex>.tmp" sibling before
+    // rename. No other transaction can own it while a store method runs.
+    // Remove only a strictly owned temporary; invalid paths still fail closed.
     private static final java.util.regex.Pattern STALE_TEMP =
             java.util.regex.Pattern.compile("^\\..+\\.[0-9a-f]{24}\\.tmp$");
 
@@ -1240,7 +1415,8 @@ final class ProxyStateStore {
                 File candidate = new File(directory, name);
                 Metadata metadata = filesystem.lstat(candidate);
                 if (metadata.exists && metadata.regular && !metadata.symbolic
-                        && metadata.uid == filesystem.ownerUid()) {
+                        && metadata.uid == filesystem.ownerUid() && metadata.mode == FILE_MODE
+                        && metadata.linkCount == 1) {
                     filesystem.delete(candidate);
                 }
             }
@@ -1293,6 +1469,9 @@ final class ProxyStateStore {
             } finally {
                 wipe(current);
             }
+            // A crash after rename but before its directory sync leaves a complete
+            // object that must be made durable before advancing the journal.
+            filesystem.syncDirectory(target.getParentFile());
             return;
         }
         filesystem.writeNew(target, bytes, FILE_MODE);
@@ -2184,15 +2363,29 @@ final class ProxyStateStore {
 
         @Override
         public void writeNew(File file, byte[] bytes, int mode) throws Exception {
+            putAtomically(file, bytes, mode, false);
+        }
+
+        @Override
+        public void replace(File file, byte[] bytes, int mode) throws Exception {
+            putAtomically(file, bytes, mode, true);
+        }
+
+        private void putAtomically(File file, byte[] bytes, int mode, boolean replace)
+                throws Exception {
+            byte[] suffix = new byte[12];
+            random.nextBytes(suffix);
+            File temporary = new File(file.getParentFile(),
+                    "." + file.getName() + "." + hex(suffix) + ".tmp");
+            wipe(suffix);
             FileDescriptor descriptor = null;
-            boolean created = false;
-            boolean contentSynced = false;
+            boolean staged = false;
             try {
-                descriptor = Os.open(file.getAbsolutePath(),
+                descriptor = Os.open(temporary.getAbsolutePath(),
                         OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_EXCL
                                 | OsConstants.O_CLOEXEC | OsConstants.O_NOFOLLOW,
                         mode);
-                created = true;
+                staged = true;
                 Os.fchmod(descriptor, mode);
                 try (FileOutputStream output = new FileOutputStream(descriptor)) {
                     descriptor = null;
@@ -2200,35 +2393,13 @@ final class ProxyStateStore {
                     output.flush();
                     output.getFD().sync();
                 }
-                contentSynced = true;
-                syncDirectory(file.getParentFile());
-            } catch (Throwable failure) {
-                if (descriptor != null) try { Os.close(descriptor); } catch (Throwable ignored) { }
-                // Once the content is fsynced it is a valid idempotent transaction artifact.
-                // Keep it if the subsequent directory fsync fails; retry verifies exact bytes.
-                if (created && !contentSynced) {
-                    try { Os.remove(file.getAbsolutePath()); } catch (Throwable ignored) { }
-                }
-                throw failure;
-            }
-        }
-
-        @Override
-        public void replace(File file, byte[] bytes, int mode) throws Exception {
-            byte[] suffix = new byte[12];
-            random.nextBytes(suffix);
-            File temporary = new File(file.getParentFile(),
-                    "." + file.getName() + "." + hex(suffix) + ".tmp");
-            wipe(suffix);
-            boolean written = false;
-            try {
-                writeNew(temporary, bytes, mode);
-                written = true;
+                if (!replace && lstat(file).exists) throw invalid();
                 Os.rename(temporary.getAbsolutePath(), file.getAbsolutePath());
-                written = false;
+                staged = false;
                 syncDirectory(file.getParentFile());
             } finally {
-                if (written) try { Os.remove(temporary.getAbsolutePath()); } catch (Throwable ignored) { }
+                if (descriptor != null) try { Os.close(descriptor); } catch (Throwable ignored) { }
+                if (staged) try { Os.remove(temporary.getAbsolutePath()); } catch (Throwable ignored) { }
             }
         }
 
@@ -2260,7 +2431,7 @@ final class ProxyStateStore {
                     OsConstants.S_ISDIR(stat.st_mode),
                     OsConstants.S_ISLNK(stat.st_mode),
                     stat.st_uid,
-                    stat.st_mode & 0777,
+                    stat.st_mode & 07777,
                     stat.st_nlink,
                     stat.st_size,
                     stat.st_dev,

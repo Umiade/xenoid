@@ -21,7 +21,7 @@ from xenoid.cellular import (PROFILE_SCHEMA, CellularError, carrier_pin, dataset
                              masked_profile_summary, validate_profile)
 from xenoid.location import (DEFAULT_COUNTRY, LOCATION_SCHEMA, LocationError, LocationStateStore,
                              convergence_action, location_runtime_epoch, normalize_country,
-                             public_summary, supported_countries)
+                             public_summary, supported_countries, gnss_digest, default_gnss)
 
 INSTANCE = "123e4567-e89b-42d3-a456-426614174000"
 EPOCH_1 = location_runtime_epoch("a" * 64)
@@ -51,7 +51,8 @@ def expect(code: str, action) -> None:
 
 
 def android(state, digest, phase="active", epoch=EPOCH_1):
-    return {"ok": True, "profileDigest": digest, "state": phase, "runtimeEpoch": epoch}
+    return {"ok": True, "profileDigest": digest, "state": phase, "runtimeEpoch": epoch,
+            "gnssDigest": gnss_digest(state["gnss"]["coordinates"])}
 
 
 def test_supported_countries_and_normalization() -> None:
@@ -61,6 +62,12 @@ def test_supported_countries_and_normalization() -> None:
         require(entry["callingCode"].startswith("+"))
         require("/" in entry["timezone"])
         require(entry["locales"] and entry["carriers"])
+        coordinates = default_gnss(entry["countryCode"])
+        require(-90 <= coordinates["latitude"] <= 90)
+        require(-180 <= coordinates["longitude"] <= 180)
+        require(coordinates["latitude"] == entry["defaultLatitude"])
+        require(coordinates["longitude"] == entry["defaultLongitude"])
+        require(coordinates["altitudeM"] == entry["defaultAltitudeM"])
     require(normalize_country("sg") == "SG" and normalize_country(" Us ") == "US")
     expect("location_country_invalid", lambda: normalize_country("USA"))
     expect("location_country_invalid", lambda: normalize_country("1S"))

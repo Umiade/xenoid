@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import threading
 import time
@@ -15,6 +16,68 @@ _UUID_V4 = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 )
 _RUNTIME_EPOCH = re.compile(r"[0-9a-f]{64}")
+
+
+_CONTROL_REQUESTS = {
+    "/root/status": ("GET", {}),
+    "/root/exec": ("POST", {"command": "string"}),
+    "/profile/helper/status": ("GET", {}),
+    "/profile/helper/env": ("GET", {}),
+    "/profile/helper/dump": ("GET", {}),
+    "/fingerprint/collect": ("GET", {}),
+    "/fingerprint/apply": ("POST", {"profile": "object", "regenerateUnique": "boolean"}),
+    "/fingerprint/set": ("POST", {"field": "string", "value": "scalar"}),
+    "/automation/run": ("POST", {"name": "string", "language": "string", "script": "string"}),
+    "/frida/start": ("POST", {"port": "integer"}),
+    "/frida/stop": ("POST", {}),
+    "/frida/status": ("GET", {}),
+    "/input/tap": ("POST", {"x": "integer", "y": "integer"}),
+    "/input/swipe": ("POST", {"x1": "integer", "y1": "integer", "x2": "integer",
+                                 "y2": "integer", "durationMs": "integer"}),
+    "/app/install": ("POST", {"path": "string"}),
+    "/app/uninstall": ("POST", {"package": "string"}),
+    "/app/launch": ("POST", {"component": "string"}),
+    "/hide/status": ("GET", {}),
+    "/hide/apply": ("POST", {"policy": "object"}),
+    "/ota/check": ("GET", {}),
+    "/ota/apply": ("POST", {"channel": "string"}),
+}
+
+
+def _strict_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _valid_control_request(path: str, method: str, body: Any, raw: str) -> bool:
+    expected_method, fields = _CONTROL_REQUESTS[path]
+    if method != expected_method or not isinstance(body, dict) or set(body) != set(fields):
+        return False
+    if not fields:
+        return not raw
+    for name, kind in fields.items():
+        value = body[name]
+        if kind == "integer" and (type(value) is not int or not -(1 << 31) <= value < (1 << 31)):
+            return False
+        if kind == "string" and (not isinstance(value, str) or not value.strip() or "\0" in value):
+            return False
+        if kind == "boolean" and type(value) is not bool:
+            return False
+        if kind == "object" and not isinstance(value, dict):
+            return False
+        if kind == "scalar" and (not isinstance(value, (str, int, float, bool))
+                                 or isinstance(value, float) and not math.isfinite(value)
+                                 or isinstance(value, str) and "\0" in value):
+            return False
+    if path == "/frida/start" and not 1 <= body["port"] <= 65535:
+        return False
+    if path == "/automation/run" and body["language"] != "js":
+        return False
+    return True
 
 def _pending_camera(facing: str, state: str) -> dict[str, Any]:
     return {"facing": facing, "state": state, "ok": False}
@@ -799,16 +862,21 @@ class Handler(BaseHTTPRequestHandler):
         unavailable_route = self.path in {"/proxy/agent-bootstrap", "/proxy/agent"}
         keybox_route = self.path in _KEYBOX_METHODS
         keybox_method = _KEYBOX_METHODS.get(self.path)
+        control_route = self.path in _CONTROL_REQUESTS
+        status = 200
         result = None
         try:
-            body = json.loads(raw) if raw else {}
+            body = json.loads(raw, object_pairs_hook=_strict_pairs) if raw else {}
         except Exception:
+            if control_route:
+                body = None
             if keybox_route and self.command == keybox_method:
                 result = _keybox_error("invalid_request")
             elif proxy_route and self.command == required_method and not unavailable_route:
                 result = _proxy_error("invalid_request_body")
             else:
-                body = {"raw": raw}
+                if not control_route:
+                    body = {"raw": raw}
         if (
             result is None
             and proxy_route
@@ -826,10 +894,13 @@ class Handler(BaseHTTPRequestHandler):
             and not raw
         ):
             result = _keybox_error("invalid_request")
+        if control_route and not _valid_control_request(self.path, self.command, body, raw):
+            result = {"ok": False, "error": "invalid_request"}
+            status = 400
         if result is None:
             result = response(self.path, self.command, body)
         data = json.dumps(result, ensure_ascii=False).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -843,12 +914,45 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None: return
 
 
+class MockHTTPServer(ThreadingHTTPServer):
+    """Bound the mock's connections so overload is testable through real sockets."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._slots = threading.BoundedSemaphore(80)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        request.settimeout(5)
+        if not self._slots.acquire(blocking=False):
+            data = b'{"ok":false,"error":"daemon_busy"}'
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\n"
+                    b"Content-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                    + str(len(data)).encode("ascii") + b"\r\n\r\n" + data
+                )
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18765)
     args = ap.parse_args(argv)
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv = MockHTTPServer((args.host, args.port), Handler)
     print(json.dumps({"ok": True, "mockDaemon": f"http://{args.host}:{args.port}"}), flush=True)
     srv.serve_forever()
     return 0

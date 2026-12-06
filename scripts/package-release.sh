@@ -381,6 +381,16 @@ for name in ("xenoid", "xenoid-mcp", "xenoid-service"):
 
 aliases = {
     "artifacts/xenoid-daemon.apk": "daemon/app/build/outputs/apk/debug/app-debug.apk",
+    "artifacts/xenoid-streamer.jar": "native/xenoid-streamer/xenoid-streamer.jar",
+    "artifacts/audio.primary.raven.so": "native/xenoid-audiohal/audio.primary.raven.so",
+    "artifacts/audio_policy_configuration.xml": "runtime/redroid/audio_policy_configuration.xml",
+    "artifacts/media_codecs_raven.xml": "runtime/redroid/media_codecs_raven.xml",
+    "artifacts/android.hardware.gnss-service.raven": "native/xenoid-gnsshal/android.hardware.gnss-service.raven",
+    "artifacts/android.hardware.gnss.IGnss.xml": "native/xenoid-gnsshal/android.hardware.gnss.IGnss.xml",
+    "artifacts/android.hardware.gnss-service.raven.rc": "native/xenoid-gnsshal/android.hardware.gnss-service.raven.rc",
+    "artifacts/android.hardware.biometrics.fingerprint-service.raven": "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven",
+    "artifacts/android.hardware.biometrics.fingerprint.IFingerprint.xml": "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint.IFingerprint.xml",
+    "artifacts/android.hardware.biometrics.fingerprint-service.raven.rc": "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven.rc",
     "artifacts/xenoid-input": "native/xenoid-input/xenoid-input",
     "artifacts/xenoid-hide-helper": "native/xenoid-hide/xenoid-hide",
     "artifacts/xenoid-profile-helper": "native/xenoid-profile/xenoid-profile",

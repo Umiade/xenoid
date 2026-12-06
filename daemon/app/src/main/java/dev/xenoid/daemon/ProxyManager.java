@@ -101,17 +101,25 @@ public final class ProxyManager {
     private Map<String, Object> lastProbe;
 
     public ProxyManager(Context context) throws InitializationException {
+        this(openStateStore(context), null);
+    }
+
+    ProxyManager(ProxyStateStore store, ProxyStateStore.LoadedState adopted) {
+        stateStore = store;
         try {
-            stateStore = ProxyStateStore.open(context.getApplicationContext());
-        } catch (Throwable ignored) {
-            throw new InitializationException();
-        }
-        try {
-            installLoadedState(stateStore.load());
+            installLoadedState(adopted == null ? stateStore.load() : adopted);
         } catch (ProxyStateStore.StateException failure) {
             markUnreadable(failure.code);
         } catch (Throwable ignored) {
             markUnreadable("proxy_state_invalid");
+        }
+    }
+
+    private static ProxyStateStore openStateStore(Context context) throws InitializationException {
+        try {
+            return ProxyStateStore.open(context);
+        } catch (Throwable ignored) {
+            throw new InitializationException();
         }
     }
 
@@ -177,8 +185,10 @@ public final class ProxyManager {
         return state == null ? safeStateError() : null;
     }
 
-    synchronized String bootstrapInstanceId() {
-        return state == null ? null : state.instanceId;
+    synchronized boolean expectBootstrapIdentity(String instanceId) {
+        if (recoveryInstanceId != null && !recoveryInstanceId.equals(instanceId)) return false;
+        recoveryInstanceId = instanceId;
+        return true;
     }
 
     synchronized BootstrapCoordinator.ComponentStatus reconcileBootstrap(
@@ -945,7 +955,8 @@ public final class ProxyManager {
     private static String safeStateCode(String code) {
         if ("proxy_state_key_unusable".equals(code)
                 || "proxy_state_key_mismatch".equals(code)
-                || "state_commit_failed".equals(code)) {
+                || "state_commit_failed".equals(code)
+                || "clone_adoption_required".equals(code)) {
             return code;
         }
         return "proxy_state_invalid";
@@ -1084,7 +1095,11 @@ public final class ProxyManager {
         if (body == null || body.isEmpty()) throw new ProxyException("invalid_request_body");
         int length = utf8Length(body);
         if (length < 0 || length > maximumUtf8Bytes) throw new ProxyException("invalid_request_body");
-        return new StrictJsonParser(body).parseObject();
+        try {
+            return JsonRequest.parseObject(body, false);
+        } catch (JsonRequest.InvalidRequest invalid) {
+            throw new ProxyException("invalid_request_body");
+        }
     }
 
     static void requireEmptyBody(String body) throws ProxyException {
@@ -1333,182 +1348,4 @@ public final class ProxyManager {
         }
     }
 
-    /** Strict JSON parser: duplicate keys, floats, invalid Unicode and excess nesting are rejected. */
-    private static final class StrictJsonParser {
-        private static final int MAX_DEPTH = 8;
-        private static final int MAX_VALUES = 2048;
-        private final String text;
-        private int offset;
-        private int values;
-
-        StrictJsonParser(String text) {
-            this.text = text;
-        }
-
-        Map<String, Object> parseObject() throws ProxyException {
-            skipWhitespace();
-            Object value = parseValue(0);
-            skipWhitespace();
-            if (!(value instanceof Map) || offset != text.length()) failBody();
-            @SuppressWarnings("unchecked")
-            Map<String, Object> object = (Map<String, Object>) value;
-            return object;
-        }
-
-        private Object parseValue(int depth) throws ProxyException {
-            if (depth > MAX_DEPTH || ++values > MAX_VALUES || offset >= text.length()) failBody();
-            char next = text.charAt(offset);
-            if (next == '{') return parseMap(depth + 1);
-            if (next == '[') return parseList(depth + 1);
-            if (next == '"') return parseString();
-            if (next == 't' && consume("true")) return Boolean.TRUE;
-            if (next == 'f' && consume("false")) return Boolean.FALSE;
-            if (next == 'n' && consume("null")) return null;
-            if (next == '-' || (next >= '0' && next <= '9')) return parseLong();
-            failBody();
-            return null;
-        }
-
-        private Map<String, Object> parseMap(int depth) throws ProxyException {
-            offset++;
-            LinkedHashMap<String, Object> result = new LinkedHashMap<>();
-            skipWhitespace();
-            if (take('}')) return result;
-            while (true) {
-                skipWhitespace();
-                if (offset >= text.length() || text.charAt(offset) != '"') failBody();
-                String key = parseString();
-                if (result.containsKey(key)) failBody();
-                skipWhitespace();
-                if (!take(':')) failBody();
-                skipWhitespace();
-                result.put(key, parseValue(depth));
-                skipWhitespace();
-                if (take('}')) return result;
-                if (!take(',')) failBody();
-            }
-        }
-
-        private List<Object> parseList(int depth) throws ProxyException {
-            offset++;
-            ArrayList<Object> result = new ArrayList<>();
-            skipWhitespace();
-            if (take(']')) return result;
-            while (true) {
-                skipWhitespace();
-                result.add(parseValue(depth));
-                skipWhitespace();
-                if (take(']')) return result;
-                if (!take(',')) failBody();
-            }
-        }
-
-        private String parseString() throws ProxyException {
-            offset++;
-            StringBuilder output = new StringBuilder();
-            while (offset < text.length()) {
-                char value = text.charAt(offset++);
-                if (value == '"') {
-                    validateSurrogates(output);
-                    return output.toString();
-                }
-                if (value < 0x20) failBody();
-                if (value != '\\') {
-                    output.append(value);
-                    continue;
-                }
-                if (offset >= text.length()) failBody();
-                char escaped = text.charAt(offset++);
-                switch (escaped) {
-                    case '"': output.append('"'); break;
-                    case '\\': output.append('\\'); break;
-                    case '/': output.append('/'); break;
-                    case 'b': output.append('\b'); break;
-                    case 'f': output.append('\f'); break;
-                    case 'n': output.append('\n'); break;
-                    case 'r': output.append('\r'); break;
-                    case 't': output.append('\t'); break;
-                    case 'u': output.append(parseUnicode()); break;
-                    default: failBody();
-                }
-            }
-            failBody();
-            return "";
-        }
-
-        private char parseUnicode() throws ProxyException {
-            if (offset + 4 > text.length()) failBody();
-            int value = 0;
-            for (int count = 0; count < 4; count++) {
-                int digit = Character.digit(text.charAt(offset++), 16);
-                if (digit < 0) failBody();
-                value = (value << 4) | digit;
-            }
-            return (char) value;
-        }
-
-        private long parseLong() throws ProxyException {
-            int start = offset;
-            if (take('-') && offset >= text.length()) failBody();
-            if (take('0')) {
-                if (offset < text.length() && Character.isDigit(text.charAt(offset))) failBody();
-            } else {
-                int digits = 0;
-                while (offset < text.length() && Character.isDigit(text.charAt(offset))) {
-                    offset++;
-                    digits++;
-                }
-                if (digits == 0) failBody();
-            }
-            if (offset < text.length()) {
-                char suffix = text.charAt(offset);
-                if (suffix == '.' || suffix == 'e' || suffix == 'E' || suffix == '+') failBody();
-            }
-            try {
-                return Long.parseLong(text.substring(start, offset));
-            } catch (NumberFormatException ignored) {
-                failBody();
-                return 0;
-            }
-        }
-
-        private boolean consume(String value) {
-            if (!text.regionMatches(offset, value, 0, value.length())) return false;
-            offset += value.length();
-            return true;
-        }
-
-        private boolean take(char expected) {
-            if (offset < text.length() && text.charAt(offset) == expected) {
-                offset++;
-                return true;
-            }
-            return false;
-        }
-
-        private void skipWhitespace() {
-            while (offset < text.length()) {
-                char value = text.charAt(offset);
-                if (value != ' ' && value != '\t' && value != '\r' && value != '\n') return;
-                offset++;
-            }
-        }
-
-        private static void validateSurrogates(CharSequence value) throws ProxyException {
-            for (int index = 0; index < value.length(); index++) {
-                char item = value.charAt(index);
-                if (Character.isHighSurrogate(item)) {
-                    if (++index >= value.length() || !Character.isLowSurrogate(value.charAt(index))) {
-                        failBody();
-                    }
-                } else if (Character.isLowSurrogate(item)) {
-                    failBody();
-                }
-            }
-        }
-
-        private static void failBody() throws ProxyException {
-            throw new ProxyException("invalid_request_body");
-        }
-    }
 }

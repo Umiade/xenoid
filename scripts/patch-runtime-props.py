@@ -113,6 +113,7 @@ def generated_partition_lines(build: dict[str, Any]) -> dict[str, list[str]]:
         # Present in every stock raven build.prop; redroid's build system
         # does not emit it, and its absence is itself a platform anomaly.
         "ro.build.selinux=1",
+        "persist.sys.display.refresh=120",
     ]
     generated["vendor_build.prop"] += [
         f"ro.hardware={build['hardware']}",
@@ -127,7 +128,9 @@ def generated_partition_lines(build: dict[str, Any]) -> dict[str, list[str]]:
         f"ro.vendor.build.security_patch={build['security_patch']}",
         f"ro.bionic.arch={build['bionic_arch']}",
         "ro.radio.noril=no",
-        "vendor.rild.libpath=/vendor/lib64/libxenoid-ril.so",
+        "vendor.rild.libpath=/vendor/lib64/libril-gs101.so",
+        "ro.kernel.version=5.10.107-android13-4-00001-g6f2c7c7f0f0e-ab9012097",
+        "ro.opengles.version=196610",
     ]
     return generated
 

@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Xenoid Cloud Phone Console</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main id="auth-gate" class="auth-gate" aria-label="Operator Authentication">
+    <section class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark" aria-hidden="true">X</span>
+        <h1>Xenoid Cloud Phone Console</h1>
+      </div>
+      <p class="auth-subtitle">
+        Authenticate with a scoped operator token issued by xenoid-service.
+      </p>
+      <div id="auth-error" class="error-banner" role="alert" hidden></div>
+      <form id="auth-form" autocomplete="off">
+        <div class="form-field">
+          <label for="auth-token-input">Operator Access Token</label>
+          <input
+            id="auth-token-input"
+            type="password"
+            placeholder="Paste operator token"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          >
+        </div>
+        <button id="auth-submit-btn" type="submit" class="btn-primary">Sign In</button>
+      </form>
+      <p class="auth-note">
+        Tokens are stored in browser sessionStorage only and sent via Authorization or WebSocket subprotocol headers.
+      </p>
+    </section>
+  </main>
+
+  <div id="app-shell" class="app-shell" hidden>
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mark" aria-hidden="true">X</span>
+        <span class="topbar-title">Xenoid Console</span>
+        <nav class="nav-pills" aria-label="Console Views">
+          <button id="nav-fleet-btn" type="button" class="nav-pill is-active">Fleet Matrix</button>
+          <button id="nav-workbench-btn" type="button" class="nav-pill">Workbench</button>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <div id="scope-badges" class="scope-list" aria-label="Granted Scopes"></div>
+        <button id="create-instance-btn" type="button" class="btn-sm" data-require-scope="admin">New Instance</button>
+        <button id="sign-out-btn" type="button" class="btn-sm">Sign Out</button>
+      </div>
+    </header>
+
+    <!-- Fleet Matrix Wall View -->
+    <section id="view-fleet" class="view-section" aria-label="Fleet Matrix Wall">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <input
+            id="fleet-search-input"
+            class="search-input"
+            type="text"
+            placeholder="Filter by instance, country, or app"
+          >
+          <select id="fleet-density-select" class="density-select" aria-label="Instances per page">
+            <option value="4">4 / page</option>
+            <option value="9" selected>9 / page</option>
+            <option value="16">16 / page</option>
+            <option value="32">32 / page</option>
+          </select>
+          <button id="fleet-prev-btn" type="button" class="btn-sm">Prev</button>
+          <span id="fleet-page-label" class="badge">Page 1 / 1</span>
+          <button id="fleet-next-btn" type="button" class="btn-sm">Next</button>
+        </div>
+        <div class="toolbar-group">
+          <button
+            id="sync-master-toggle"
+            type="button"
+            class="btn-sm"
+            data-require-scope="control"
+          >Sync Master Control: Off</button>
+          <span id="sync-master-label" class="badge badge-warn" hidden>Master: none</span>
+          <button id="fleet-select-page-btn" type="button" class="btn-sm" data-require-scope="control">Select Page</button>
+          <button id="fleet-clear-sel-btn" type="button" class="btn-sm" data-require-scope="control">Clear Selection</button>
+          <button id="fleet-refresh-btn" type="button" class="btn-sm">Refresh</button>
+        </div>
+      </div>
+
+      <div id="fleet-batch-bar" class="batch-bar" data-require-scope="control" hidden>
+        <div class="toolbar-group">
+          <strong id="fleet-selected-count">0 selected</strong>
+          <button id="batch-start-btn" type="button" class="btn-sm btn-primary">Start</button>
+          <button id="batch-stop-btn" type="button" class="btn-sm btn-danger">Stop</button>
+          <button id="batch-apk-btn" type="button" class="btn-sm">Install APK</button>
+          <input id="batch-apk-file" type="file" accept=".apk" hidden>
+          <select id="batch-country-select" class="batch-country-select" aria-label="Batch switch country"></select>
+          <button id="batch-location-btn" type="button" class="btn-sm">Switch Country</button>
+          <button id="batch-run-btn" type="button" class="btn-sm">Run Task</button>
+          <button id="batch-snapshot-btn" type="button" class="btn-sm">Snapshot</button>
+        </div>
+        <div class="toolbar-group">
+          <span id="batch-status-badge" class="badge">Ready</span>
+        </div>
+      </div>
+
+      <div id="fleet-batch-results" class="batch-results-panel" hidden>
+        <div class="batch-results-header">
+          <strong id="fleet-batch-results-title">Batch Operation Results</strong>
+          <button id="fleet-batch-results-close" type="button" class="btn-sm">Close</button>
+        </div>
+        <div id="fleet-batch-results-list" class="batch-results-list"></div>
+      </div>
+
+      <div id="fleet-grid" class="matrix-grid matrix-grid--9"></div>
+      <div id="fleet-empty" class="empty-state" hidden>
+        No authorized instances match the current filter.
+      </div>
+    </section>
+
+    <!-- Interactive Device Workbench View -->
+    <section id="view-workbench" class="view-section" aria-label="Interactive Device Workbench" hidden>
+      <div class="workbench-layout">
+        <div class="stage-card">
+          <div class="stage-header">
+            <div class="toolbar-group">
+              <button id="wb-back-btn" type="button" class="btn-sm">Fleet Wall</button>
+              <select id="wb-instance-select" class="stage-select" aria-label="Active Instance"></select>
+            </div>
+            <div class="toolbar-group">
+              <select id="wb-quality-select" class="density-select" aria-label="Stream Quality">
+                <option value="480">480p</option>
+                <option value="720" selected>720p</option>
+                <option value="1080">1080p</option>
+                <option value="1440">1440p</option>
+              </select>
+              <button id="wb-audio-btn" type="button" class="btn-sm">Audio: Off</button>
+              <button id="wb-idr-btn" type="button" class="btn-sm">Refresh Frame</button>
+              <button id="wb-screenshot-btn" type="button" class="btn-sm">Screenshot</button>
+            </div>
+          </div>
+
+          <div class="stage-telemetry">
+            <span id="wb-stream-badge" class="badge">Disconnected</span>
+            <span id="wb-resolution-label" class="mono">0x0</span>
+            <span id="wb-fps-label" class="mono">0 fps</span>
+          </div>
+
+          <div class="stage-canvas-frame">
+            <canvas id="wb-screen-canvas" class="stage-canvas" tabindex="0"></canvas>
+            <canvas id="wb-overlay-canvas" class="stage-overlay-canvas"></canvas>
+          </div>
+
+          <div class="text-input-bar" data-require-scope="control">
+            <input id="wb-text-input" type="text" placeholder="Type text to send to device">
+            <button id="wb-text-send-btn" type="button" class="btn-sm btn-primary">Send</button>
+            <button id="wb-paste-send-btn" type="button" class="btn-sm">Paste</button>
+          </div>
+
+          <div class="bezel-grid" data-require-scope="control">
+            <button type="button" class="btn-sm" data-hw-key="158" data-hw-name="KEY_BACK">Back</button>
+            <button type="button" class="btn-sm" data-hw-key="172" data-hw-name="KEY_HOMEPAGE">Home</button>
+            <button type="button" class="btn-sm" data-hw-key="580" data-hw-name="KEY_APPSELECT">Recents</button>
+            <button type="button" class="btn-sm" data-hw-key="114" data-hw-name="KEY_VOLUMEDOWN">Vol -</button>
+            <button type="button" class="btn-sm" data-hw-key="115" data-hw-name="KEY_VOLUMEUP">Vol +</button>
+            <button type="button" class="btn-sm" data-hw-key="116" data-hw-name="KEY_POWER">Power</button>
+            <button id="wb-pinch-in-btn" type="button" class="btn-sm">Pinch In</button>
+            <button id="wb-pinch-out-btn" type="button" class="btn-sm">Pinch Out</button>
+            <button id="wb-up-btn" type="button" class="btn-sm">Converge Up</button>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="tab-bar" role="tablist">
+            <button type="button" class="tab-btn is-active" data-tab="apps" role="tab">Apps</button>
+            <button type="button" class="tab-btn" data-tab="identity" role="tab">Identity &amp; Network</button>
+            <button type="button" class="tab-btn" data-tab="camera" role="tab">Camera</button>
+            <button type="button" class="tab-btn" data-tab="automation" role="tab" data-require-scope="control">Automation</button>
+            <button type="button" class="tab-btn" data-tab="snapshots" role="tab">Snapshots</button>
+            <button type="button" class="tab-btn" data-tab="inspect" role="tab" data-require-any-scope="inspect,root">Dev &amp; Inspect</button>
+          </div>
+
+          <!-- Apps Tab -->
+          <div id="tab-apps" class="tab-body">
+            <div class="sub-card" data-require-scope="control">
+              <h3>Install APK</h3>
+              <div id="apk-dropzone" class="dropzone">
+                <p>Drag and drop an .apk file here, or choose from disk</p>
+                <button id="apk-choose-btn" type="button" class="btn-sm btn-primary">Choose APK</button>
+                <input id="apk-file-input" type="file" accept=".apk" hidden>
+              </div>
+              <progress id="apk-upload-progress" max="100" value="0" hidden></progress>
+              <span id="apk-upload-status" class="badge">Idle</span>
+            </div>
+
+            <div class="sub-card">
+              <div class="stage-header">
+                <h3>Installed Packages</h3>
+                <div class="toolbar-group">
+                  <select id="apps-filter-select" class="density-select" aria-label="Package filter">
+                    <option value="third-party" selected>Third-Party</option>
+                    <option value="all">All</option>
+                    <option value="system">System</option>
+                  </select>
+                  <input id="apps-search-input" class="search-input" type="text" placeholder="Search package">
+                  <button id="apps-refresh-btn" type="button" class="btn-sm">Refresh</button>
+                </div>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Package</th>
+                      <th>Version</th>
+                      <th>UID</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="apps-table-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Identity & Network Tab -->
+          <div id="tab-identity" class="tab-body" hidden>
+            <div class="sub-card">
+              <div class="stage-header">
+                <h3>Country &amp; Carrier Profile</h3>
+                <button id="location-refresh-btn" type="button" class="btn-sm">Refresh</button>
+              </div>
+              <div id="location-summary" class="toolbar-group"></div>
+              <div id="country-cards-grid" class="country-grid"></div>
+            </div>
+
+            <div class="sub-card">
+              <div class="stage-header">
+                <h3>Proxy &amp; Egress</h3>
+                <div class="toolbar-group">
+                  <span id="proxy-status-badge" class="badge">Unknown</span>
+                  <button id="proxy-check-btn" type="button" class="btn-sm" data-require-scope="control">Check Egress</button>
+                  <button id="proxy-on-btn" type="button" class="btn-sm" data-require-scope="control">Enable</button>
+                  <button id="proxy-off-btn" type="button" class="btn-sm" data-require-scope="control">Disable</button>
+                  <button id="proxy-clear-btn" type="button" class="btn-sm btn-danger" data-require-scope="control">Clear</button>
+                </div>
+              </div>
+              <div class="form-row" data-require-scope="control">
+                <select id="proxy-node-select" aria-label="Proxy node"></select>
+                <button id="proxy-select-btn" type="button" class="btn-sm">Select Node</button>
+              </div>
+              <div class="form-field" data-require-scope="control">
+                <label for="proxy-source-input">Import Proxy Source (URI, subscription, or config)</label>
+                <textarea id="proxy-source-input" rows="3" placeholder="Paste proxy URI or profile text"></textarea>
+                <div class="form-row">
+                  <button id="proxy-import-btn" type="button" class="btn-sm btn-primary">Import Source</button>
+                  <button id="proxy-file-btn" type="button" class="btn-sm">Load File</button>
+                  <input id="proxy-file-input" type="file" hidden>
+                </div>
+              </div>
+            </div>
+
+            <div class="sub-card" data-require-scope="control">
+              <h3>GPS Coordinates</h3>
+              <div class="form-grid-2">
+                <div class="form-field">
+                  <label for="gps-lat-input">Latitude (-90 to 90)</label>
+                  <input id="gps-lat-input" type="number" step="0.0001" value="1.3521">
+                </div>
+                <div class="form-field">
+                  <label for="gps-lon-input">Longitude (-180 to 180)</label>
+                  <input id="gps-lon-input" type="number" step="0.0001" value="103.8198">
+                </div>
+                <div class="form-field">
+                  <label for="gps-alt-input">Altitude (m)</label>
+                  <input id="gps-alt-input" type="number" step="0.1" value="15">
+                </div>
+                <div class="form-field">
+                  <label for="gps-acc-input">Accuracy (m)</label>
+                  <input id="gps-acc-input" type="number" step="0.5" value="5">
+                </div>
+              </div>
+              <div class="toolbar-group">
+                <button id="gps-apply-btn" type="button" class="btn-sm btn-primary">Set GPS Coordinates</button>
+              </div>
+            </div>
+
+            <div class="sub-card" data-require-scope="control">
+              <h3>Regenerate Device Identity</h3>
+              <pre id="device-identity-summary" class="log-pre">Loading device identity...</pre>
+              <div class="radio-group">
+                <label class="radio-label">
+                  <input type="radio" name="google-id-mode" value="offline-seeded" checked>
+                  <span>offline-seeded</span>
+                </label>
+                <label class="radio-label">
+                  <input type="radio" name="google-id-mode" value="online-checkin">
+                  <span>online-checkin (live GSF check-in)</span>
+                </label>
+              </div>
+              <label class="radio-label">
+                <input id="regen-confirm-checkbox" type="checkbox">
+                <span>Confirm full device, SIM, and Google identity regeneration</span>
+              </label>
+              <div class="toolbar-group">
+                <button id="regen-execute-btn" type="button" class="btn-sm btn-danger" disabled>Regenerate Identity</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Camera Tab -->
+          <div id="tab-camera" class="tab-body" hidden>
+            <div class="sub-card">
+              <div class="stage-header">
+                <h3>Camera Mode &amp; Self-Test</h3>
+                <div class="toolbar-group">
+                  <span id="camera-status-badge" class="badge">Unknown</span>
+                  <button id="camera-refresh-btn" type="button" class="btn-sm">Refresh</button>
+                </div>
+              </div>
+              <div class="toolbar-group" data-require-scope="control">
+                <button id="camera-mode-naturalized" type="button" class="btn-sm">Naturalized</button>
+                <button id="camera-mode-faithful" type="button" class="btn-sm">Faithful</button>
+                <button id="camera-selftest-btn" type="button" class="btn-sm btn-primary">Run Self-Test</button>
+              </div>
+              <pre id="camera-status-output" class="log-pre">Loading camera state...</pre>
+            </div>
+
+            <div class="form-grid-2" data-require-scope="control">
+              <div class="sub-card">
+                <h3>Photo Source</h3>
+                <div id="camera-photo-dropzone" class="dropzone">
+                  <p>Drop JPEG/PNG photo here</p>
+                  <button id="camera-photo-btn" type="button" class="btn-sm">Choose Photo</button>
+                  <button id="camera-photo-clear-btn" type="button" class="btn-sm btn-danger">Clear</button>
+                  <input id="camera-photo-input" type="file" accept="image/*" hidden>
+                </div>
+                <progress id="camera-photo-progress" max="100" value="0" hidden></progress>
+              </div>
+
+              <div class="sub-card">
+                <h3>Video Source</h3>
+                <div id="camera-video-dropzone" class="dropzone">
+                  <p>Drop MP4/H.264 video here</p>
+                  <button id="camera-video-btn" type="button" class="btn-sm">Choose Video</button>
+                  <button id="camera-video-clear-btn" type="button" class="btn-sm btn-danger">Clear</button>
+                  <input id="camera-video-input" type="file" accept="video/*" hidden>
+                </div>
+                <progress id="camera-video-progress" max="100" value="0" hidden></progress>
+              </div>
+            </div>
+          </div>
+
+          <!-- Automation Tab -->
+          <div id="tab-automation" class="tab-body" hidden>
+            <div class="sub-card">
+              <div class="stage-header">
+                <h3>Action Recorder &amp; Step Editor</h3>
+                <div class="toolbar-group">
+                  <button id="auto-record-btn" type="button" class="btn-sm">Record Actions</button>
+                  <button id="auto-add-sleep-btn" type="button" class="btn-sm">+ Sleep 1s</button>
+                  <button id="auto-clear-steps-btn" type="button" class="btn-sm">Clear Steps</button>
+                </div>
+              </div>
+              <div id="auto-steps-list" class="step-list"></div>
+            </div>
+
+            <div class="sub-card">
+              <h3>Automation Script</h3>
+              <div class="form-grid-2">
+                <div class="form-field">
+                  <label for="auto-job-name">Job Name</label>
+                  <input id="auto-job-name" type="text" value="console-task.js">
+                </div>
+                <div class="form-field">
+                  <label for="auto-job-timeout">Timeout (ms)</label>
+                  <input id="auto-job-timeout" type="number" min="1000" max="1800000" value="60000">
+                </div>
+              </div>
+              <textarea id="auto-script-editor" class="code-editor" spellcheck="false"></textarea>
+              <div class="toolbar-group">
+                <button id="auto-run-job-btn" type="button" class="btn-sm btn-primary">Run Async Job</button>
+                <button id="auto-cancel-job-btn" type="button" class="btn-sm btn-danger" disabled>Cancel Job</button>
+                <button id="auto-run-fleet-btn" type="button" class="btn-sm">Run on Selected Fleet</button>
+                <span id="auto-job-badge" class="badge">Idle</span>
+              </div>
+              <pre id="auto-job-log" class="log-pre">No active automation job.</pre>
+            </div>
+          </div>
+
+          <!-- Snapshots Tab -->
+          <div id="tab-snapshots" class="tab-body" hidden>
+            <div class="sub-card" data-require-scope="control">
+              <h3>Save Checkpoint</h3>
+              <div class="form-grid-2">
+                <div class="form-field">
+                  <label for="snap-name-input">Snapshot Name</label>
+                  <input id="snap-name-input" type="text" placeholder="clean-login">
+                </div>
+                <div class="form-field">
+                  <label for="snap-desc-input">Description</label>
+                  <input id="snap-desc-input" type="text" placeholder="Post-login baseline">
+                </div>
+              </div>
+              <div class="toolbar-group">
+                <button id="snap-create-btn" type="button" class="btn-sm btn-primary">Save Checkpoint</button>
+                <button id="snap-refresh-btn" type="button" class="btn-sm">Refresh List</button>
+              </div>
+            </div>
+
+            <div class="sub-card">
+              <h3>Committed Snapshots</h3>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Created</th>
+                      <th>Size</th>
+                      <th>Country</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="snap-table-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Dev & Inspect Tab -->
+          <div id="tab-inspect" class="tab-body" hidden>
+            <div class="sub-card">
+              <div class="stage-header">
+                <h3>Live UI Hierarchy Inspector</h3>
+                <div class="toolbar-group">
+                  <button id="ui-dump-btn" type="button" class="btn-sm btn-primary">Refresh Hierarchy</button>
+                  <button id="ui-overlay-toggle" type="button" class="btn-sm">Hover Overlay: Off</button>
+                  <button id="ui-copy-selector-btn" type="button" class="btn-sm" disabled>Copy Selector</button>
+                  <button id="ui-insert-auto-btn" type="button" class="btn-sm" disabled>Add to Automation</button>
+                </div>
+              </div>
+              <div id="ui-selected-info" class="mono">Hover over screen or select a node to inspect bounds and selector.</div>
+              <div id="ui-tree-container" class="ui-tree-box">No hierarchy loaded.</div>
+            </div>
+
+            <div class="sub-card">
+              <div class="stage-header">
+                <h3>Logcat Viewer</h3>
+                <div class="toolbar-group">
+                  <button id="logcat-fetch-btn" type="button" class="btn-sm btn-primary">Fetch</button>
+                  <button id="logcat-poll-btn" type="button" class="btn-sm">Auto-Refresh: Off</button>
+                  <button id="logcat-clear-btn" type="button" class="btn-sm">Clear</button>
+                </div>
+              </div>
+              <div class="form-grid-2">
+                <input id="logcat-pkg-input" type="text" placeholder="Filter package (optional)">
+                <input id="logcat-tag-input" type="text" placeholder="Filter tag (optional)">
+                <select id="logcat-level-select" aria-label="Logcat level">
+                  <option value="V">Verbose (V)</option>
+                  <option value="D" selected>Debug (D)</option>
+                  <option value="I">Info (I)</option>
+                  <option value="W">Warn (W)</option>
+                  <option value="E">Error (E)</option>
+                  <option value="F">Fatal (F)</option>
+                </select>
+                <input id="logcat-lines-input" type="number" min="10" max="2000" value="200">
+              </div>
+              <pre id="logcat-output" class="log-pre">No logs fetched yet.</pre>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="sub-card">
+                <h3>Frida &amp; Inspection Session</h3>
+                <div class="toolbar-group">
+                  <span id="frida-status-badge" class="badge">Unknown</span>
+                  <button id="frida-refresh-btn" type="button" class="btn-sm">Status</button>
+                </div>
+                <div class="form-row">
+                  <input id="frida-port-input" type="number" min="1024" max="65535" placeholder="Port (default 27042)">
+                  <button id="frida-start-btn" type="button" class="btn-sm btn-primary">Start Frida</button>
+                  <button id="frida-stop-btn" type="button" class="btn-sm btn-danger">Stop Frida</button>
+                </div>
+                <button id="inspect-cleanup-btn" type="button" class="btn-sm btn-danger">Full Inspection Cleanup</button>
+              </div>
+
+              <div class="sub-card">
+                <h3>Zero-Footprint PCAP Capture</h3>
+                <div class="toolbar-group">
+                  <span id="pcap-status-badge" class="badge">Idle</span>
+                  <button id="pcap-status-btn" type="button" class="btn-sm">Status</button>
+                </div>
+                <div class="form-field">
+                  <input id="pcap-filter-input" type="text" placeholder="BPF filter (e.g. tcp port 443)">
+                </div>
+                <div class="toolbar-group">
+                  <button id="pcap-start-btn" type="button" class="btn-sm btn-primary">Start Capture</button>
+                  <button id="pcap-stop-download-btn" type="button" class="btn-sm">Stop &amp; Download PCAP</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Reusable Dialog Modal -->
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-header">
+        <h3 id="modal-title">Dialog</h3>
+        <button id="modal-close-btn" type="button" class="btn-sm">Close</button>
+      </div>
+      <div id="modal-body"></div>
+      <div class="modal-actions">
+        <button id="modal-cancel-btn" type="button" class="btn-sm">Cancel</button>
+        <button id="modal-confirm-btn" type="button" class="btn-sm btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+</body>
+</html>

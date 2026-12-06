@@ -139,7 +139,7 @@ def _py(
 
 def _smoke(name: str, script: str, *, mutating: bool = False) -> GateSpec:
     extra_tools: tuple[str, ...] = ()
-    if script in {"smoke-rootd-auth.py", "smoke-power-supply-overlay.py", "smoke-native-shim.py"}:
+    if script in {"smoke-rootd-auth.py", "smoke-power-supply-overlay.py", "smoke-native-shim.py", "smoke-memory-proc-overlay.py"}:
         extra_tools = ("cc",)
     elif script == "smoke-hook-surfaces.py":
         extra_tools = ("c++",)
@@ -215,6 +215,8 @@ _CONTRACTS = (
         tools=("python3", "gradle", "java", "javac"),
         timeout=600,
     ),
+    _py("hide-policy-contract", "scripts/test-hide-policy.py", tools=("python3", "cc")),
+    _py("camera-controls-contract", "scripts/test-camera-controls.py", tools=("python3", "c++")),
     _py("instance-storage-contract", "scripts/test-instance-storage.py", timeout=300),
     _py("cellular-profile-contract", "scripts/test-cellular-profile.py"),
     _py("ril-source-contract", "scripts/test-ril-source.py"),
@@ -224,6 +226,32 @@ _CONTRACTS = (
     _py("remote-service-contract", "scripts/test-remote-service.py", timeout=300),
     _py("mcp-contract", "scripts/test-mcp-contract.py", timeout=300),
     _py("build-graph-contract", "scripts/test-build-contract.py", timeout=300),
+    _py("ota-contract", "scripts/test-ota-contract.py", tools=("python3", "bash")),
+    _py("snapshot-and-fleet-contract", "scripts/test-snapshots-and-fleet.py", timeout=300),
+    _py("stealth-coherence-contract", "scripts/test-stealth-coherence.py", tools=("python3", "cc", "c++"), timeout=300),
+    _py("web-console-and-stream-contract", "scripts/test-web-console.py", timeout=300),
+    _py(
+        "streamer-contract",
+        "scripts/test-streamer-contract.py",
+        tools=("python3", "bash", "java", "javac"),
+        timeout=300,
+    ),
+    _py("runtime-resources-contract", "scripts/test-runtime-resources.py"),
+    _py("process-output-contract", "scripts/test-process-output.py"),
+    _py("instrumentation-contract", "scripts/test-instrumentation.py"),
+    _py("research-core-contract", "scripts/test-research-core.py", tools=("python3", "sh")),
+    _py(
+        "automation-plan-contract",
+        "scripts/test-automation-plan.py",
+        inputs=(
+            "scripts/test-automation-plan.py",
+            "scripts/automation-plan.py",
+            "scripts/xenoid-js-runner.mjs",
+        ),
+        tools=("python3", "node"),
+    ),
+    _py("m23-public-api-contract", "scripts/test-m23-public-api.py", timeout=300),
+    _py("m4-public-api-contract", "scripts/test-m4-public-api.py", timeout=300),
     _py("runtime-image-contract", "scripts/test-runtime-image.py", timeout=300),
     _py("convergence-contract", "scripts/test-convergence.py", timeout=300),
     _py(
@@ -242,6 +270,7 @@ _CONTRACTS = (
             "native/xenoid-ebpf/*.c",
             "native/xenoid-kmod/Makefile",
             "native/xenoid-kmod/xenoid_kmod.c",
+            "native/xenoid-kmod/*.h",
         ),
         timeout=300,
     ),
@@ -446,6 +475,24 @@ GATE_CATALOG: tuple[GateSpec, ...] = (
         privileged=True,
     ),
     GateSpec(
+        name="stealth-runtime",
+        command=("scripts/smoke-stealth-runtime.sh",),
+        inputs=_RUNTIME_INPUTS + (
+            "scripts/smoke-stealth-runtime.sh",
+            "tests/stealth-runtime-probe/**/*",
+            "native/xenoid-zygote/xenoid_gles_vk.c",
+            "scripts/make-runtime-context.sh",
+        ),
+        dependencies=("google-runtime",),
+        timeout_seconds=1200,
+        cacheable=False,
+        runtime_free=False,
+        mutating=True,
+        tools=("bash", "adb", "javac", "keytool", "zip"),
+        category="live",
+        privileged=True,
+    ),
+    GateSpec(
         name="google-provider-cutover-contract",
         command=("{python}", "scripts/test-google-provider-cutover.py"),
         inputs=(
@@ -510,7 +557,7 @@ GATE_CATALOG: tuple[GateSpec, ...] = (
     ),
     GateSpec(
         name="ci-full",
-        dependencies=("ci-runtime", "cellular-runtime", "camera-runtime", "drm-runtime", "google-runtime"),
+        dependencies=("ci-runtime", "cellular-runtime", "camera-runtime", "drm-runtime", "google-runtime", "stealth-runtime"),
         cacheable=False,
         runtime_free=False,
         mutating=True,

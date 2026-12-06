@@ -9,9 +9,12 @@ import json
 import os
 import re
 import secrets
+import shlex
 import stat
+import subprocess
 import sys
 import time
+import webbrowser
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Mapping, Optional
@@ -24,6 +27,7 @@ from .artifacts import ALL_TARGETS, TARGETS, ArtifactBuilder, ArtifactError
 from .cellular import CellularError, encode_profile_v1
 from .config import (
     InstanceError,
+    RUNTIME_RESOURCE_FIELDS,
     delete_instance_record,
     initialize_instance,
     list_instances,
@@ -40,8 +44,18 @@ from .daemon_client import (
     DaemonClient,
 )
 from .doctor import build_doctor_report
+from .fleet import DEFAULT_CONCURRENCY, MAX_INLINE_SCRIPT_BYTES, FleetError, FleetOrchestrator
+from .ota import DEFAULT_MIN_RUNTIME_SCHEMA, DEFAULT_OTA_CHANNEL
+from .instrumentation import (
+    INSTRUMENTATION_SCHEMA,
+    InstrumentationError,
+    InstrumentationRunner,
+)
 from .device_identity import (
     REGENERATION_PHASES,
+    GOOGLE_IDENTITY_MODE_OFFLINE,
+    GOOGLE_IDENTITY_MODE_ONLINE,
+    GOOGLE_IDENTITY_MODES,
     DeviceIdentityStore,
     IdentityError,
     RegenerationJournal,
@@ -71,7 +85,7 @@ from .google_services import (
     registry_public,
     resolve_google_runtime_spec,
 )
-from .process import run_bounded
+from .process import Redactor, run_bounded
 from .location import (
     DEFAULT_COUNTRY,
     LocationError,
@@ -91,6 +105,29 @@ from .operation_lock import (
     operation_lock_is_held,
 )
 from .proxy_controller import ProxyController
+from .research import (
+    APP_SCHEMA,
+    CAPTURE_SCHEMA,
+    FRIDA_SESSION_SCHEMA,
+    INSPECTION_CLEANUP_SCHEMA,
+    JDWP_SCHEMA,
+    LOGCAT_SCHEMA,
+    MAX_CAPTURE_DURATION_SECONDS,
+    MAX_CAPTURE_MB,
+    NETWORK_PROFILES,
+    NETWORK_SHAPING_SCHEMA,
+    PORT_FORWARD_SCHEMA,
+    PROTECTED_CONTROL_PACKAGE,
+    SYSTEM_CA_SCHEMA,
+    ResearchController,
+    ResearchError,
+    _LOGCAT_LEVELS,
+    _LOGCAT_TAG_RE,
+    _parse_logcat_line,
+    validate_package_name,
+)
+from .sensitive import scan_sensitive_bytes
+from .snapshots import SnapshotStore
 from .storage import (
     StorageError,
     StorageStateStore,
@@ -102,6 +139,7 @@ from .util import (
     read_json_file,
     validate_release_version,
     write_json_file,
+    which,
 )
 
 
@@ -236,6 +274,400 @@ def daemon(
     )
 
 
+_MAX_LOGCAT_READ_LINES = 2000
+_MAX_LOGCAT_FOLLOW_LINE_BYTES = 65536
+_LOGCAT_LEVEL_RANK = {level: index for index, level in enumerate(_LOGCAT_LEVELS)}
+_LOGCAT_LEVEL_RANK["A"] = len(_LOGCAT_LEVELS)
+_NETWORK_PROFILE_CHOICES = tuple(NETWORK_PROFILES.keys()) + ("custom",)
+
+_RESEARCH_PRIVATE_KEYS = frozenset({
+    "accesskey",
+    "apikey",
+    "authorization",
+    "command",
+    "cookie",
+    "credential",
+    "credentials",
+    "enginepath",
+    "guestartifacts",
+    "hostgeneratedfiles",
+    "hostpath",
+    "localpath",
+    "password",
+    "privatekey",
+    "remotepath",
+    "secret",
+    "stagingpath",
+    "token",
+})
+_RESEARCH_GUEST_PATH_KEYS = frozenset({"apkpaths", "codepath", "datadir", "targetdir"})
+_RESEARCH_GUEST_PATH_PREFIXES = (
+    "/system/",
+    "/product/",
+    "/system_ext/",
+    "/vendor/",
+    "/odm/",
+    "/apex/",
+    "/data/app/",
+    "/data/user/",
+    "/data/user_de/",
+    "/data/misc/",
+)
+_RESEARCH_INLINE_SECRET_RE = re.compile(
+    r"(?:X-Xenoid-Token\s*:\s*\S+|Bearer\s+\S+|xnd_[A-Za-z0-9_-]{8,}|"
+    r"/var/run/xenoid(?:/[^\s\"']*)?|"
+    r"/data/local/tmp/\.[A-Za-z0-9._-]+|"
+    r"/data/system/\.core(?:/[^\s\"']*)?)",
+    re.IGNORECASE,
+)
+_RESEARCH_HOST_PATH_RE = re.compile(
+    r"(?:^|(?<=[\s\"'=:(]))(?:/(?:Users|home|private/tmp|private/var|tmp|var/folders)/[^\s\"')]+)"
+)
+
+
+def _redact_research_text(
+    text: str,
+    *,
+    project_root: Optional[Path] = None,
+    state_root: Optional[Path] = None,
+) -> str:
+    known: list[str] = []
+    if state_root is not None:
+        known.append(str(state_root))
+        try:
+            known.append(str(state_root.resolve()))
+        except OSError:
+            pass
+    redactor = Redactor(project_root=project_root, known_values=known)
+    cleaned = redactor(text)
+    cleaned = _RESEARCH_INLINE_SECRET_RE.sub("[REDACTED]", cleaned)
+    cleaned = _RESEARCH_HOST_PATH_RE.sub("[REDACTED]", cleaned)
+    if scan_sensitive_bytes(cleaned.encode("utf-8", errors="replace")):
+        return "[REDACTED]"
+    return cleaned
+
+
+def _safe_guest_path(value: str, private_roots: tuple[str, ...]) -> Optional[str]:
+    if (
+        value.startswith(_RESEARCH_GUEST_PATH_PREFIXES)
+        and ".." not in value.split("/")
+        and not any(root and root in value for root in private_roots)
+    ):
+        return value
+    return None
+
+
+def _sanitize_research_result(
+    value: Any,
+    *,
+    project_root: Optional[Path] = None,
+    state_root: Optional[Path] = None,
+) -> Any:
+    roots: list[str] = []
+    for candidate in (project_root, state_root):
+        if candidate is None:
+            continue
+        roots.append(str(candidate))
+        try:
+            roots.append(str(candidate.resolve()))
+        except OSError:
+            pass
+    private_roots = tuple(r for r in dict.fromkeys(roots) if r)
+
+    def clean(node: Any) -> Any:
+        if isinstance(node, Mapping):
+            sanitized: dict[str, Any] = {}
+            for raw_key, item in node.items():
+                key = str(raw_key)
+                normalized = "".join(ch for ch in key.lower() if ch.isalnum())
+                if (
+                    normalized in _RESEARCH_PRIVATE_KEYS
+                    or normalized.endswith("password")
+                    or normalized.endswith("secret")
+                    or normalized.endswith("token")
+                ):
+                    continue
+                if normalized in _RESEARCH_GUEST_PATH_KEYS:
+                    if isinstance(item, str):
+                        safe = _safe_guest_path(item, private_roots)
+                        if safe is not None:
+                            sanitized[key] = safe
+                        elif item == "":
+                            sanitized[key] = ""
+                    elif isinstance(item, list):
+                        sanitized[key] = [
+                            safe
+                            for entry in item
+                            if isinstance(entry, str)
+                            and (safe := _safe_guest_path(entry, private_roots)) is not None
+                        ]
+                    continue
+                if normalized.endswith("path"):
+                    continue
+                if key == "packages" and isinstance(item, list):
+                    filtered = [
+                        clean(entry)
+                        for entry in item
+                        if not (
+                            isinstance(entry, Mapping)
+                            and entry.get("package") == PROTECTED_CONTROL_PACKAGE
+                        )
+                    ]
+                    sanitized[key] = filtered
+                    continue
+                sanitized[key] = clean(item)
+            return sanitized
+        if isinstance(node, (list, tuple)):
+            return [clean(item) for item in node]
+        if isinstance(node, str):
+            return _redact_research_text(
+                node,
+                project_root=project_root,
+                state_root=state_root,
+            )
+        return node
+
+    return clean(value)
+
+
+def _research(
+    args: argparse.Namespace,
+    *,
+    mutate: bool = True,
+    manager: Optional[RuntimeManager] = None,
+) -> ResearchController:
+    mgr = manager or runtime(args)
+    client: Optional[DaemonClient] = None
+
+    def daemon_factory(timeout: float = 15.0) -> DaemonClient:
+        nonlocal client
+        if client is None:
+            client = bootstrap_client(args) if mutate else transport_client(args)
+        if type(client) is DaemonClient and timeout > client.timeout:
+            client.timeout = float(timeout)
+        return client
+
+    return ResearchController(mgr, daemon_factory=daemon_factory)
+
+
+def _emit_research_result(args: argparse.Namespace, result: Mapping[str, Any]) -> int:
+    context = getattr(args, "context", None)
+    sanitized = _sanitize_research_result(
+        result,
+        project_root=getattr(context, "project_root", None),
+        state_root=getattr(context, "state_root", None),
+    )
+    print_json(sanitized)
+    return 0 if isinstance(sanitized, Mapping) and sanitized.get("ok") is True else 1
+
+
+def _check_not_protected_app_target(target: str) -> Optional[dict[str, Any]]:
+    pkg = target.split("/", 1)[0] if "/" in target else target
+    if pkg == PROTECTED_CONTROL_PACKAGE:
+        return ResearchError(
+            "protected_package",
+            "control-plane daemon package cannot be accessed through public app commands",
+            schema=APP_SCHEMA,
+        ).as_dict()
+    return None
+
+
+def _inspect_status(controller: Any) -> dict[str, Any]:
+    frida_stat = controller.frida_session_status()
+    if not isinstance(frida_stat, Mapping) or frida_stat.get("ok") is not True:
+        if isinstance(frida_stat, Mapping):
+            return dict(frida_stat)
+        return ResearchError(
+            "inspection_status_unavailable",
+            "unable to query inspection status",
+            schema="dev.xenoid.inspection-status/v1",
+        ).as_dict()
+    ca_stat = controller.ca_list()
+    if not isinstance(ca_stat, Mapping) or ca_stat.get("ok") is not True:
+        if isinstance(ca_stat, Mapping):
+            return dict(ca_stat)
+        return ResearchError(
+            "ca_status_unavailable",
+            "unable to query CA overlay status",
+            schema=SYSTEM_CA_SCHEMA,
+        ).as_dict()
+    inspection = frida_stat.get("inspection")
+    insp_ok = isinstance(inspection, Mapping) and inspection.get("ok") is True
+    processes_active = bool(insp_ok and inspection.get("processesActive") is True)
+    artifacts_present = bool(insp_ok and inspection.get("artifactsPresent") is True)
+    ca_overlay_present = bool(
+        (insp_ok and inspection.get("caOverlayPresent") is True)
+        or ca_stat.get("overlayMounted") is True
+    )
+    session = frida_stat.get("session")
+    restart_required = bool(
+        (insp_ok and inspection.get("restartRequired") is True)
+        or ca_stat.get("restartRequired") is True
+        or (isinstance(session, Mapping) and session.get("cleanupRequired") is True)
+    )
+    inspection_clean = bool(
+        insp_ok
+        and inspection.get("inspectionClean") is True
+        and not (processes_active or artifacts_present or ca_overlay_present or restart_required)
+    )
+    payload: dict[str, Any] = {
+        "ok": insp_ok,
+        "schema": "dev.xenoid.inspection-status/v1",
+        "inspectionClean": inspection_clean,
+        "processesActive": processes_active,
+        "artifactsPresent": artifacts_present,
+        "caOverlayPresent": ca_overlay_present,
+        "restartRequired": restart_required,
+        "active": not inspection_clean,
+        "frida": {
+            "active": bool(frida_stat.get("active")),
+            "liveFridaRunning": bool(frida_stat.get("liveFridaRunning")),
+            "session": session,
+        },
+        "ca": {
+            "overlayMounted": bool(ca_stat.get("overlayMounted")),
+            "targetDir": ca_stat.get("targetDir") or "",
+            "installedCerts": list(ca_stat.get("installedCerts") or []),
+            "stockCertCount": int(ca_stat.get("stockCertCount") or 0),
+            "restartRequired": bool(ca_stat.get("restartRequired")),
+        },
+        "inspection": dict(inspection) if isinstance(inspection, Mapping) else {"ok": False},
+    }
+    if not insp_ok:
+        err = str(
+            (inspection.get("error") if isinstance(inspection, Mapping) else "")
+            or "inspection_status_unavailable"
+        )
+        payload["error"] = err
+        payload["errorCode"] = err
+    return payload
+
+
+def _inspect_cleanup(controller: Any) -> dict[str, Any]:
+    cleaned = controller.cleanup_all_research_state(restart_runtime=True)
+    if not isinstance(cleaned, Mapping):
+        return ResearchError(
+            "research_cleanup_incomplete",
+            "inspection cleanup returned an invalid response",
+            schema=INSPECTION_CLEANUP_SCHEMA,
+            detail={"inspectionClean": False},
+        ).as_dict()
+    result = dict(cleaned)
+    if result.get("ok") is not True:
+        result.setdefault("inspectionClean", False)
+        return result
+    reconciled = controller.reconcile_inspection_host(verify_guest_clean=True)
+    if not isinstance(reconciled, Mapping) or reconciled.get("ok") is not True:
+        err = (
+            str(reconciled.get("errorCode") or reconciled.get("error") or "inspection_cleanup_incomplete")
+            if isinstance(reconciled, Mapping)
+            else "inspection_cleanup_incomplete"
+        )
+        return {
+            "ok": False,
+            "schema": INSPECTION_CLEANUP_SCHEMA,
+            "inspectionClean": False,
+            "error": err,
+            "errorCode": err,
+            "steps": result.get("steps", {}),
+            "hostReconciled": dict(reconciled) if isinstance(reconciled, Mapping) else {"ok": False},
+        }
+    steps = result.get("steps") if isinstance(result.get("steps"), Mapping) else {}
+    frida_step = steps.get("fridaAndRestart") if isinstance(steps.get("fridaAndRestart"), Mapping) else {}
+    if "inspectionClean" in frida_step:
+        inspection_clean = bool(frida_step.get("inspectionClean") is True)
+    elif "inspectionClean" in result:
+        inspection_clean = bool(result.get("inspectionClean") is True)
+    else:
+        status = _inspect_status(controller)
+        inspection_clean = bool(status.get("ok") is True and status.get("inspectionClean") is True)
+    if not inspection_clean:
+        return {
+            "ok": False,
+            "schema": INSPECTION_CLEANUP_SCHEMA,
+            "inspectionClean": False,
+            "error": "inspection_not_clean_after_cleanup",
+            "errorCode": "inspection_not_clean_after_cleanup",
+            "steps": result.get("steps", {}),
+            "hostReconciled": dict(reconciled),
+        }
+    result["inspectionClean"] = True
+    result["hostReconciled"] = dict(reconciled)
+    return result
+
+
+def _frida_stop_with_research(
+    controller: ResearchController,
+    *,
+    restart: bool = False,
+) -> dict[str, Any]:
+    if restart:
+        return controller.frida_session_cleanup_and_restart()
+    session_path = controller.research_state_dir / "frida-session.json"
+    record: Optional[dict[str, Any]] = None
+    if os.path.lexists(session_path):
+        try:
+            info = os.lstat(session_path)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                return ResearchError(
+                    "state_file_mode_invalid",
+                    "frida session state file permissions are invalid",
+                    schema=FRIDA_SESSION_SCHEMA,
+                ).as_dict()
+            loaded = read_json_file(session_path)
+            if isinstance(loaded, dict):
+                record = loaded
+        except (OSError, ValueError):
+            return ResearchError(
+                "state_corrupt",
+                "frida session state file is unreadable",
+                schema=FRIDA_SESSION_SCHEMA,
+            ).as_dict()
+    removed_port: Optional[int] = None
+    if record is not None:
+        fwd_port = record.get("hostForwardPort")
+        lease = controller.lease
+        reserved = {lease.host_adb_port, lease.host_daemon_port}
+        if isinstance(fwd_port, int) and not isinstance(fwd_port, bool) and fwd_port not in reserved:
+            controller.runtime.adb(["forward", "--remove", f"tcp:{fwd_port}"], timeout=10.0)
+            removed_port = fwd_port
+    stopped = controller._daemon(timeout=30.0).frida_stop()
+    if not isinstance(stopped, Mapping):
+        return ResearchError(
+            "frida_stop_failed",
+            "daemon failed to stop frida",
+            schema=FRIDA_SESSION_SCHEMA,
+        ).as_dict()
+    result = dict(stopped)
+    if result.get("ok") is True and record is not None:
+        updated = dict(record)
+        updated["state"] = "stopped"
+        updated["hostForwardPort"] = None
+        updated["stoppedAt"] = int(time.time())
+        updated["cleanupRequired"] = True
+        encoded = (json.dumps(updated, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        write_error = _atomic_write_private_output(
+            str(session_path),
+            encoded,
+            operation="frida_session",
+        )
+        if write_error is not None:
+            return ResearchError(
+                write_error,
+                "failed to persist stopped frida session state",
+                schema=FRIDA_SESSION_SCHEMA,
+            ).as_dict()
+    if removed_port is not None:
+        result["removedForwardPort"] = removed_port
+    if record is not None:
+        result["restartRequired"] = True
+    return result
+
+
 def command_env(args: argparse.Namespace) -> dict[str, str]:
     environment = {
         **os.environ,
@@ -320,6 +752,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print_json(report)
     return 0 if report["ok"] else 1
 
+_CONSOLE_BIND = "127.0.0.1"
+_CONSOLE_PORT = 8765
 
 
 _UP_TIMEOUT_SECONDS = 7200.0
@@ -395,73 +829,89 @@ def _prepare_google_assets_for_up(args: argparse.Namespace) -> dict[str, Any]:
     return result
 
 
-def cmd_up(args: argparse.Namespace) -> int:
-    manager = runtime(args)
+def _complete_clone_identity_for_up(
+    args: argparse.Namespace,
+    manager: RuntimeManager,
+    converge: Callable[[], dict[str, Any]],
+    regenerate: Callable[[argparse.Namespace], dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    SnapshotStore.assert_runtime_mutation_allowed(manager, allow_clone_identity=True)
+    if not SnapshotStore.has_clone_identity_intent(manager):
+        return None
+
+    def converge_clone() -> dict[str, Any]:
+        result = converge()
+        if result.get("ok") is True and manager.cfg.google_services_provider == PROVIDER_MICROG:
+            # Full convergence establishes the bound provider before acceptance.
+            # A scrubbed clone can still have no GSF ID; v3 will seed it. Warm
+            # and verify the destination binder before attempting v3 preflight.
+            identity = manager.daemon_client(timeout=15.0).google_identity_status(timeout=15.0)
+            if identity.get("ok") is not True:
+                return {"ok": False, "error": "snapshot_clone_google_identity_unavailable"}
+        return result
+
+    return SnapshotStore(manager).complete_clone_identity(
+        converge_clone,
+        lambda operation_id: regenerate(argparse.Namespace(**{
+            **vars(args), "operation_id": operation_id, "_operation_lock_held": True,
+        })),
+    )
+
+
+def _up_locked_result(
+    args: argparse.Namespace,
+    manager: RuntimeManager,
+    *,
+    completing_clone: bool = False,
+) -> dict[str, Any]:
+    def regenerate(namespace: argparse.Namespace) -> dict[str, Any]:
+        try:
+            return _execute_device_regeneration(namespace)
+        except (IdentityError, InstanceError, LocationError, StorageError) as exc:
+            return _regeneration_exception_result(args.context, exc)
+
+    if not args.dry_run and not completing_clone:
+        clone = _complete_clone_identity_for_up(
+            args, manager,
+            lambda: _up_locked_result(args, manager, completing_clone=True),
+            regenerate,
+        )
+        if clone is not None:
+            return clone
+
+    # Resume a pending v3 transaction before acquisition of any Google assets.
+    try:
+        regeneration = RegenerationJournal(args.context).load()
+    except IdentityError as exc:
+        return _regeneration_exception_result(args.context, exc)
+    if regeneration is not None:
+        return _regeneration_dry_run_result(regeneration) if args.dry_run else regenerate(args)
+    try:
+        _prepare_google_assets_for_up(args)
+    except GoogleServicesError as exc:
+        return exc.as_dict()
+    return _execute_convergence(args, manager=manager)
+
+
+def _up_result(args: argparse.Namespace, manager: RuntimeManager) -> dict[str, Any]:
     engine = (
         {"ok": manager.engine_reachable(), "started": False, "error": "engine_unavailable"}
-        if bool(args.dry_run)
+        if args.dry_run
         else manager.ensure_engine_started()
     )
-    if engine.get("started") is True:
-        _write_up_progress(
-            {
-                "schema": "dev.xenoid.progress/v1",
-                "command": "up",
-                "phase": "engine",
-                "state": "passed",
-                "durationMs": 0,
-                "detail": "started",
-            }
-        )
     if engine.get("ok") is not True:
-        print_json({"command": "up", "ok": False, "dryRun": bool(args.dry_run), **engine})
-        return 1
-
-    def locked_body() -> tuple[Optional[dict[str, Any]], Optional[int]]:
-        # The journal load, resume execution, asset preparation, and
-        # convergence all run under the instance operation lock so a pending
-        # v3 regeneration cannot race a concurrent up/regenerate. A pending
-        # journal is resumed before any Google asset acquisition, which its
-        # own post-journal steps do not need.
-        journal = RegenerationJournal(args.context)
-        try:
-            regeneration = journal.load()
-        except IdentityError as exc:
-            return _regeneration_exception_result(args.context, exc), None
-        if regeneration is not None:
-            if bool(args.dry_run):
-                return _regeneration_dry_run_result(regeneration), None
-            try:
-                return _execute_device_regeneration(args), None
-            except (IdentityError, InstanceError, LocationError, StorageError) as exc:
-                return _regeneration_exception_result(args.context, exc), None
-        try:
-            _prepare_google_assets_for_up(args)
-        except GoogleServicesError as exc:
-            print_json(exc.as_dict())
-            return None, 1
-        capability = (
-            {"transactionId": regeneration["transactionId"]}
-            if regeneration is not None
-            else None
-        )
-        executor = ConvergenceExecutor(manager)
-        with command_timeout(_UP_TIMEOUT_SECONDS):
-            return executor.run(
-                progress=_write_up_progress,
-                skip_build=bool(args.skip_build),
-                dry_run=bool(args.dry_run),
-                regeneration_capability=capability,
-            ), None
-
-    # The journal decision and any resume must share the operation lock even
-    # for a dry run: a concurrent regeneration could otherwise prepare and
-    # crash between the unlocked load and the executor's own lock, yielding
-    # a stale convergence preview instead of the v3 resume preview.
+        return {"command": "up", "ok": False, "dryRun": args.dry_run, **engine}
+    if engine.get("started") is True:
+        _write_up_progress({
+            "schema": "dev.xenoid.progress/v1", "command": "up", "phase": "engine",
+            "state": "passed", "durationMs": 0, "detail": "started",
+        })
     with cli_operation_lock(args):
-        result, exit_code = locked_body()
-    if exit_code is not None or result is None:
-        return exit_code if exit_code is not None else 1
+        return _up_locked_result(args, manager)
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    result = _up_result(args, runtime(args))
     print_json(result)
     return 0 if result.get("ok") else 1
 
@@ -625,6 +1075,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         for key, value in {
             "image": args.image,
             "backend": args.backend,
+            **{field: getattr(args, field) for field in RUNTIME_RESOURCE_FIELDS},
         }.items()
         if value is not None
     }
@@ -635,6 +1086,23 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "google_services_release": PROVIDER_NONE,
             }
         )
+    clone_data = args.clone_data or args.from_snapshot is not None
+    if (args.keep_device_identity and not clone_data) or (
+        clone_data and (args.from_instance is None or args.config is not None)
+    ):
+        raise InstanceError("invalid_snapshot_clone_request", "data cloning requires --from and cannot use --config")
+    if clone_data:
+        source = RuntimeManager(*resolve_instance(
+            args.from_instance, project_root=args.project_root, migrate_legacy=False,
+        ))
+        result = SnapshotStore(source).clone(
+            args.instance_name,
+            source_snapshot=args.from_snapshot,
+            keep_device_identity=args.keep_device_identity,
+            overrides=overrides,
+        )
+        print_json(result)
+        return 0 if result.get("ok") is True else 1
     context, cfg, lease = initialize_instance(
         args.instance_name,
         project_root=args.project_root,
@@ -717,6 +1185,7 @@ def cmd_config_set(args: argparse.Namespace) -> int:
         "auto_build_runtime_image": args.auto_build_runtime_image,
         "docker_context": args.docker_context,
         "network_dns_servers": args.network_dns_servers,
+        **{field: getattr(args, field) for field in RUNTIME_RESOURCE_FIELDS},
     }
     cfg = merge_config(args.context, overrides)
     save_config(args.context, cfg)
@@ -752,6 +1221,12 @@ def cmd_google_services_status(args: argparse.Namespace) -> int:
     result = runtime(args).google_services_status(
         require_runtime=bool(args.require_runtime),
     )
+    print_json(result)
+    return 0 if result.get("ok") else 1
+
+
+def cmd_google_services_rollback_store(args: argparse.Namespace) -> int:
+    result = runtime(args).rollback_google_play_store()
     print_json(result)
     return 0 if result.get("ok") else 1
 
@@ -893,9 +1368,154 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 
 def cmd_view(args: argparse.Namespace) -> int:
+    if args.web:
+        if not 1 <= args.port <= 65535:
+            raise InstanceError("listen_port_invalid")
+        host = "[::1]" if args.bind == "::1" else args.bind
+        url = f"http://{host}:{args.port}/"
+        try:
+            opened = webbrowser.open(url)
+        except OSError:
+            opened = False
+        print_json({"ok": opened, "url": url, **({} if opened else {"error": "browser_open_failed"})})
+        return 0 if opened else 1
     result = runtime(args).view()
     print_json(result)
     return 0 if result.get("ok") else 1
+
+
+def cmd_console(args: argparse.Namespace) -> int:
+    from .remote_service import ServiceError, serve_console
+
+    try:
+        return serve_console(
+            args.project_root,
+            bind=args.bind,
+            port=args.port,
+            open_browser=args.open_browser,
+        )
+    except ServiceError as exc:
+        raise InstanceError(exc.code) from exc
+
+
+def cmd_screenshot(args: argparse.Namespace) -> int:
+    image = transport_client(args).screenshot(args.max_size, args.format, args.quality)
+    error = _atomic_write_private_output(args.out, image, operation="screenshot")
+    if error is not None:
+        print_json({"ok": False, "error": error})
+        return 1
+    print_json({
+        "ok": True, "bytes": len(image), "format": args.format,
+        "sha256": hashlib.sha256(image).hexdigest(),
+    })
+    return 0
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    store = SnapshotStore(runtime(args))
+    if args.snapshot_action == "list":
+        result = store.list()
+    elif args.snapshot_action == "create":
+        result = store.create(args.name, description=args.description)
+    elif args.snapshot_action == "restore":
+        result = store.restore(args.name)
+    else:
+        result = store.delete(args.name)
+    print_json(result)
+    return 0 if result.get("ok") is True else 1
+
+
+def cmd_prune_backups(args: argparse.Namespace) -> int:
+    result = SnapshotStore(runtime(args)).prune_backups()
+    print_json(result)
+    return 0 if result.get("ok") is True else 1
+
+
+class _FleetUpExecutor:
+    def __init__(self, manager: RuntimeManager):
+        self.manager = manager
+
+    def run(self, *, skip_build: bool = False, dry_run: bool = False) -> dict[str, Any]:
+        manager = self.manager
+        args = argparse.Namespace(
+            context=manager.context, config=manager.cfg, lease=manager.lease,
+            project_root=manager.context.project_root, instance_name=manager.context.instance_name,
+            skip_build=skip_build, dry_run=dry_run, _operation_lock_held=True,
+        )
+        return _up_result(args, manager)
+
+
+def _guard_fleet_mutation(target: Any, manager: RuntimeManager, action: str) -> None:
+    # Each worker owns its instance lock. Up and snapshot actions own their
+    # recovery protocols and cannot be blocked by their own pending receipts.
+    if action not in {"up", "snapshot"}:
+        SnapshotStore.assert_runtime_mutation_allowed(manager)
+    if action != "up":
+        try:
+            state = RegenerationJournal(target.context).load()
+        except IdentityError as exc:
+            raise FleetError(exc.code) from exc
+        if state is not None:
+            raise FleetError("device_regeneration_pending")
+    manager.migrate_legacy_token_state()
+
+
+def _fleet_daemon_client(context: Any, lease: Any, manager: RuntimeManager) -> DaemonClient:
+    _require_daemon_bootstrap(manager)
+    return daemon(argparse.Namespace(context=context, lease=lease), manager)
+
+
+def _public_fleet_result(result: dict[str, Any]) -> dict[str, Any]:
+    # Batch results may include subprocess diagnostics or echoed arguments.
+    def sanitize(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: sanitize(item)
+                for key, item in value.items()
+                if key not in {"command", "env", "script", "stderr", "stdout"}
+                and not key.lower().endswith(("path", "token", "secret", "password"))
+            }
+        if isinstance(value, list):
+            return [sanitize(item) for item in value]
+        return value
+
+    for row in result.get("results", ()):
+        if row["ok"] is True:
+            row["result"] = sanitize(row["result"])
+        elif not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", row["error"]):
+            row["error"] = f"fleet_{result['action']}_failed"
+    return result
+
+
+def cmd_fleet(args: argparse.Namespace) -> int:
+    targets = {"instances": args.instances, "all_instances": args.all_instances}
+    action = args.fleet_action
+    try:
+        if args.concurrency < 1:
+            raise FleetError("invalid_concurrency")
+        fleet = FleetOrchestrator(
+            args.project_root, concurrency=args.concurrency, executor_factory=_FleetUpExecutor,
+            daemon_factory=_fleet_daemon_client,
+            mutation_guard=None if getattr(args, "dry_run", False) else _guard_fleet_mutation,
+        )
+        if action == "run":
+            script_path = Path(args.script).expanduser()
+            result = fleet.run(
+                script=_read_automation_source(script_path), name=script_path.name, **targets,
+            )
+        else:
+            result = fleet.run_action(action, **targets, **{
+                key: getattr(args, key)
+                for key in ("skip_build", "dry_run", "apk_path", "country_code", "converge",
+                            "operation", "name", "description")
+                if hasattr(args, key)
+            })
+    except FleetError as exc:
+        result = exc.as_dict()
+    except InstanceError as exc:
+        result = FleetError(exc.code).as_dict()
+    print_json(_public_fleet_result(result))
+    return 0 if result.get("ok") is True else 1
 
 
 def _status_recommended_action(result: Mapping[str, Any]) -> str:
@@ -977,8 +1597,7 @@ def _bootstrap_error(result: Any, fallback: str = "daemon_unreachable") -> str:
     return fallback
 
 
-def bootstrap_client(args: argparse.Namespace) -> DaemonClient:
-    manager = runtime(args)
+def _require_daemon_bootstrap(manager: RuntimeManager) -> None:
     reconciled = manager.reconcile_bootstrap()
     if (
         not isinstance(reconciled, dict)
@@ -987,6 +1606,11 @@ def bootstrap_client(args: argparse.Namespace) -> DaemonClient:
     ):
         code = _bootstrap_error(reconciled)
         raise InstanceError(code, code)
+
+
+def bootstrap_client(args: argparse.Namespace) -> DaemonClient:
+    manager = runtime(args)
+    _require_daemon_bootstrap(manager)
     return daemon(args, manager)
 
 
@@ -1417,7 +2041,9 @@ def _proxy_source_input(
     return _read_proxy_source_file(file_value)
 
 
-def _atomic_write_proxy_export(target: str, data: bytes) -> Optional[str]:
+def _atomic_write_private_output(target: str, data: bytes, *, operation: str) -> Optional[str]:
+    invalid = f"{operation}_target_invalid"
+    failed = f"{operation}_failed"
     directory_fd: Optional[int] = None
     temporary_name: Optional[str] = None
     temporary_fd: Optional[int] = None
@@ -1425,7 +2051,7 @@ def _atomic_write_proxy_export(target: str, data: bytes) -> Optional[str]:
         expanded = os.path.expanduser(os.fspath(target))
         parent, name = os.path.split(expanded)
         if not name or name in (".", ".."):
-            return "export_target_invalid"
+            return invalid
         directory_fd = os.open(
             parent or ".",
             os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0),
@@ -1435,7 +2061,7 @@ def _atomic_write_proxy_export(target: str, data: bytes) -> Optional[str]:
         except FileNotFoundError:
             before = None
         if before is not None and not stat.S_ISREG(before.st_mode):
-            return "export_target_invalid"
+            return invalid
 
         for _ in range(32):
             candidate = f".{name}.tmp-{secrets.token_hex(8)}"
@@ -1454,13 +2080,13 @@ def _atomic_write_proxy_export(target: str, data: bytes) -> Optional[str]:
             except FileExistsError:
                 continue
         if temporary_fd is None or temporary_name is None:
-            return "export_failed"
+            return failed
 
         view = memoryview(data)
         while view:
             written = os.write(temporary_fd, view)
             if written <= 0:
-                return "export_failed"
+                return failed
             view = view[written:]
         os.fchmod(temporary_fd, 0o600)
         os.fsync(temporary_fd)
@@ -1473,13 +2099,13 @@ def _atomic_write_proxy_export(target: str, data: bytes) -> Optional[str]:
             current = None
         if before is None:
             if current is not None:
-                return "export_target_invalid"
+                return invalid
         elif (
             current is None
             or not stat.S_ISREG(current.st_mode)
             or (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)
         ):
-            return "export_target_invalid"
+            return invalid
 
         os.replace(
             temporary_name,
@@ -1494,7 +2120,7 @@ def _atomic_write_proxy_export(target: str, data: bytes) -> Optional[str]:
             pass
         return None
     except (OSError, TypeError, ValueError):
-        return "export_failed"
+        return failed
     finally:
         if temporary_fd is not None:
             try:
@@ -1625,7 +2251,7 @@ def cmd_proxy_export(args: argparse.Namespace) -> int:
         return _emit_proxy_result(_proxy_failure("daemon_response_invalid"))
     if not raw or len(raw) > PROXY_MAX_SOURCE_BYTES:
         return _emit_proxy_result(_proxy_failure("daemon_response_invalid"))
-    error = _atomic_write_proxy_export(args.out, raw)
+    error = _atomic_write_private_output(args.out, raw, operation="export")
     if error is not None:
         return _emit_proxy_result(_proxy_failure(error))
     return _emit_proxy_result(
@@ -1717,6 +2343,26 @@ def _camera_request(call: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _start_camera_self_test(manager: RuntimeManager, client: DaemonClient) -> dict[str, Any]:
+    try:
+        permission = manager.grant_daemon_camera_permission()
+    except Exception:
+        permission = {"ok": False}
+    if not permission.get("ok"):
+        return {"ok": False, "error": "camera_permission_grant_failed"}
+    run_id = secrets.token_hex(16)
+    authorization = _camera_request(lambda: client.camera_self_test_start(run_id))
+    if authorization.get("ok") is not True:
+        return {**authorization, "runId": run_id, "state": "error"}
+    try:
+        launch = manager.launch_camera_self_test(run_id)
+    except Exception:
+        launch = {"ok": False}
+    if not launch.get("ok"):
+        return {"ok": False, "runId": run_id, "state": "error", "error": "camera_self_test_launch_failed"}
+    return {"ok": True, "runId": run_id, "state": "running"}
+
+
 def cmd_camera_status(args: argparse.Namespace) -> int:
     manager, client, bootstrap_error = _camera_ready(args)
     if manager is None or client is None:
@@ -1725,32 +2371,10 @@ def cmd_camera_status(args: argparse.Namespace) -> int:
         )
     if not args.check:
         return _emit_camera_result(_camera_request(client.camera_status))
-
-    try:
-        permission = manager.grant_daemon_camera_permission()
-    except Exception:
-        permission = {"ok": False}
-    if not permission.get("ok"):
-        return _emit_camera_result({"ok": False, "error": "camera permission grant failed"})
-    run_id = secrets.token_hex(16)
-    authorization = _camera_request(lambda: client.camera_self_test_start(run_id))
-    if not authorization.get("ok"):
-        result = dict(authorization)
-        result.setdefault("runId", run_id)
-        result.setdefault("state", "error")
-        result.setdefault("error", "camera self-test authorization failed")
-        return _emit_camera_result(result)
-    try:
-        launch = manager.launch_camera_self_test(run_id)
-    except Exception:
-        launch = {"ok": False}
-    if not launch.get("ok"):
-        return _emit_camera_result({
-            "ok": False,
-            "runId": run_id,
-            "state": "error",
-            "error": "camera self-test launch failed",
-        })
+    started = _start_camera_self_test(manager, client)
+    if started.get("ok") is not True:
+        return _emit_camera_result(started)
+    run_id = started["runId"]
 
     deadline = time.monotonic() + 90.0
     while True:
@@ -1924,6 +2548,7 @@ def _location_stage(
         "profileDigest": profile["identityDigest"],
         "locationKey": profile["locationKey"],
         "runtimeEpoch": runtime_epoch,
+        "gnss": store.target_gnss(state),
     }
     result = client.location_stage(request)
     if not isinstance(result, dict) or result.get("ok") is not True:
@@ -2193,6 +2818,48 @@ def cmd_location_set(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _location_set_coords_result(
+    args: argparse.Namespace, manager: RuntimeManager, client: Callable[[], DaemonClient],
+) -> dict[str, Any]:
+    try:
+        store = LocationStateStore(args.context.state_root, manager.cfg.network_dns_servers)
+        store.ensure(args.context.instance_id)
+        state, changed = store.set_coords(
+            args.latitude, args.longitude,
+            altitude_m=args.altitude, accuracy_m=args.accuracy,
+        )
+        published: Any = {"ok": True, "skipped": True, "reason": "location_runtime_stopped"}
+        if manager.location_runtime_container_id() is not None:
+            coordinates = state["gnss"]["coordinates"]
+            guard = store.gnss_request(state)
+            published = client().location_set_coords(
+                coordinates["latitude"], coordinates["longitude"],
+                coordinates["altitudeM"], coordinates["accuracyM"],
+                country_code=guard["countryCode"],
+                profile_digest=guard["profileDigest"],
+            )
+        result = {
+            "ok": bool(published.get("ok")) if isinstance(published, dict) else False,
+            "changed": changed,
+            "host": public_summary(state),
+            "android": published,
+        }
+        if not result["ok"]:
+            result["error"] = str(published.get("error") or "location_coords_publish_failed") if isinstance(published, dict) else "location_coords_publish_failed"
+    except (CellularError, LocationError, InstanceError) as exc:
+        result = _location_failure(exc.code)
+    except Exception:
+        result = _location_failure("location_coords_publish_failed")
+    return result
+
+
+def cmd_location_set_coords(args: argparse.Namespace) -> int:
+    manager = runtime(args)
+    result = _location_set_coords_result(args, manager, lambda: daemon(args, manager))
+    print_json(result)
+    return 0 if result.get("ok") else 1
+
+
 def cmd_location_apply(args: argparse.Namespace) -> int:
     """Explicitly converge the persisted Location state."""
     try:
@@ -2290,16 +2957,31 @@ def cmd_frida_deploy(args: argparse.Namespace) -> int:
 
 
 def cmd_frida_start(args: argparse.Namespace) -> int:
-    result = bootstrap_client(args).frida_start(port=args.port)
-    print_json(result)
-    return 0 if result.get("ok", False) else 1
+    random_port = bool(getattr(args, "random_port", False))
+    if args.port is not None and random_port:
+        return _emit_research_result(
+            args,
+            ResearchError(
+                "frida_port_conflict",
+                "specify either --port or --random-port, not both",
+                schema=FRIDA_SESSION_SCHEMA,
+            ).as_dict(),
+        )
+    result = _research(args, mutate=True).frida_session_start(
+        opt_in=True,
+        port=args.port,
+        random_port=random_port,
+        host_forward=bool(getattr(args, "host_forward", True)),
+    )
+    return _emit_research_result(args, result)
 
 
 def cmd_frida_stop(args: argparse.Namespace) -> int:
-    result = bootstrap_client(args).frida_stop()
-    print_json(result)
-    return 0 if result.get("ok", False) else 1
-
+    result = _frida_stop_with_research(
+        _research(args, mutate=True),
+        restart=bool(getattr(args, "restart", False)),
+    )
+    return _emit_research_result(args, result)
 
 def cmd_frida_status(args: argparse.Namespace) -> int:
     result = transport_client(args).frida_status()
@@ -2879,6 +3561,7 @@ def _rehydrate_regeneration_target(
 def _regeneration_google_preflight(
     manager: RuntimeManager,
     transaction_id: str,
+    google_identity_mode: str = GOOGLE_IDENTITY_MODE_OFFLINE,
 ) -> dict[str, Any]:
     """Deterministic host-only Google gate, safe to run before journaling.
 
@@ -2890,6 +3573,8 @@ def _regeneration_google_preflight(
     rekey Google identity before the journal owns the fixed targets.
     """
     provider = manager.cfg.google_services_provider
+    if google_identity_mode == GOOGLE_IDENTITY_MODE_ONLINE and provider != PROVIDER_MICROG:
+        return {"ok": False, "error": "google_identity_rotation_unsupported"}
     if provider == PROVIDER_NONE:
         return {"ok": True, "skipped": True}
     if provider != PROVIDER_MICROG:
@@ -2925,6 +3610,8 @@ def _regeneration_google_identity(
     *,
     activate: bool,
 ) -> dict[str, Any]:
+    if state.get("googleIdentityMode") == GOOGLE_IDENTITY_MODE_ONLINE:
+        return _regeneration_online_google_identity(manager, state, activate=activate)
     provider = manager.cfg.google_services_provider
     if provider == PROVIDER_NONE:
         return {
@@ -3014,6 +3701,63 @@ def _regeneration_google_identity(
         "ok": False,
         "error": "google_identity_rotation_unverified",
     }
+
+
+def _regeneration_online_google_identity(
+    manager: RuntimeManager,
+    state: Mapping[str, Any],
+    *,
+    activate: bool,
+) -> dict[str, Any]:
+    if manager.cfg.google_services_provider != PROVIDER_MICROG:
+        return {"ok": False, "error": "google_identity_rotation_unsupported"}
+    before = state["before"]
+    expected = state.get("observedOnlineGsfDigest", "")
+    empty_ad = hashlib.sha256(b"00000000-0000-0000-0000-000000000000").hexdigest()
+    client = manager.daemon_client(timeout=30.0)
+
+    def accepted(value: Any) -> Optional[dict[str, Any]]:
+        if not isinstance(value, Mapping) or value.get("ok") is not True:
+            return None
+        gsf = value.get("gsfAndroidIdSha256")
+        advertising = value.get("advertisingIdSha256")
+        if (
+            value.get("offlineSeeded") is not False
+            or value.get("gsfAndroidIdPresent") is not True
+            or not isinstance(gsf, str)
+            or re.fullmatch(r"[0-9a-f]{64}", gsf) is None
+            or gsf == before["gsfAndroidIdDigest"]
+            or expected and gsf != expected
+            or not isinstance(advertising, str)
+            or re.fullmatch(r"[0-9a-f]{64}", advertising) is None
+            or advertising in {empty_ad, before["advertisingIdDigest"]}
+        ):
+            return None
+        return {
+            "ok": True,
+            "provider": PROVIDER_MICROG,
+            "rotated": True,
+            "googleIdentityMode": "provider-managed",
+            "advertisingIdSha256": advertising,
+            "gsfAndroidIdSha256": gsf,
+        }
+
+    # A lost reply is adopted only after a journal-owned request. Rebinding may
+    # heal the opaque GAID, but must never reset a committed server GSF identity.
+    if expected and state.get("onlineCheckinRequested") is True:
+        current = client.google_identity_status(timeout=30.0) if activate else client.google_identity_inspect(timeout=30.0)
+        result = accepted(current)
+        if result is not None:
+            return result
+    if not activate or expected:
+        return {"ok": False, "error": "google_online_checkin_failed"}
+    result = manager.activate_google_online_checkin(
+        previous_gsf_sha256=str(before["gsfAndroidIdDigest"]),
+        previous_advertising_sha256=str(before["advertisingIdDigest"]),
+        timeout_sec=60.0,
+    )
+    verified = accepted(result)
+    return verified or {"ok": False, "error": "google_online_checkin_failed"}
 
 
 
@@ -3124,12 +3868,9 @@ def _regeneration_exception_result(context: Any, exc: Exception) -> dict[str, An
 
 def _regeneration_google_runtime_postcondition(
     manager: RuntimeManager,
+    google_identity_mode: str = GOOGLE_IDENTITY_MODE_OFFLINE,
 ) -> dict[str, Any]:
-    """Require a ready Google runtime with a durable offline-seeded identity.
-
-    ``reconcile_google("reuse")`` proves readiness; the mode check proves the
-    seeded-identity marker survived, which ``ok`` alone does not cover.
-    """
+    """Require a ready runtime in the journal-selected Google identity mode."""
     google_runtime = manager.reconcile_google("reuse")
     if not isinstance(google_runtime, dict) or google_runtime.get("ok") is not True:
         return {
@@ -3142,13 +3883,18 @@ def _regeneration_google_runtime_postcondition(
             or "google_services_runtime_not_ready",
             "googleRuntime": google_runtime,
         }
+    expected_mode = (
+        "provider-managed"
+        if google_identity_mode == GOOGLE_IDENTITY_MODE_ONLINE
+        else "offline-seeded"
+    )
     if (
         manager.cfg.google_services_provider == PROVIDER_MICROG
-        and google_runtime.get("googleIdentityMode") != "offline-seeded"
+        and google_runtime.get("googleIdentityMode") != expected_mode
     ):
         return {
             "ok": False,
-            "error": "google_identity_not_offline_seeded",
+            "error": "google_online_checkin_failed" if google_identity_mode == GOOGLE_IDENTITY_MODE_ONLINE else "google_identity_not_offline_seeded",
             "googleRuntime": google_runtime,
         }
     return {"ok": True, "googleRuntime": google_runtime}
@@ -3195,12 +3941,42 @@ def _regeneration_success_result(
 
 
 def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
+    try:
+        return _execute_device_regeneration_locked(args)
+    finally:
+        # Even interruption after GmsCore's mutation preserves the journal and
+        # quarantines egress until this transaction re-establishes its network.
+        state = RegenerationJournal(args.context).load()
+        if state is not None and state.get("googleIdentityMode") == GOOGLE_IDENTITY_MODE_ONLINE:
+            quarantined = runtime(args).quarantine_proxy_for_lifecycle()
+            if quarantined.get("ok") is not True:
+                raise IdentityError("proxy_quarantine_failed", "online regeneration egress could not be quarantined")
+
+
+def _execute_device_regeneration_locked(args: argparse.Namespace) -> dict[str, Any]:
     context = args.context
     identity_store = DeviceIdentityStore(context)
     journal = RegenerationJournal(context)
     manager = runtime(args)
     state = journal.load()
     resumed = state is not None
+    operation_id = getattr(args, "operation_id", None)
+    if operation_id is not None and (
+        not isinstance(operation_id, str)
+        or re.fullmatch(r"[0-9a-f]{32}", operation_id) is None
+        or (state is not None and state["transactionId"] != operation_id)
+    ):
+        raise IdentityError("device_regeneration_state_invalid", "invalid pinned regeneration transaction")
+    requested_mode = getattr(args, "google_identity_mode", None)
+    google_identity_mode = (
+        state.get("googleIdentityMode", GOOGLE_IDENTITY_MODE_OFFLINE)
+        if state is not None
+        else requested_mode or GOOGLE_IDENTITY_MODE_OFFLINE
+    )
+    if google_identity_mode not in GOOGLE_IDENTITY_MODES or (
+        state is not None and requested_mode is not None and requested_mode != google_identity_mode
+    ):
+        raise IdentityError("device_regeneration_mode_mismatch", "Google identity mode differs from the pending regeneration")
     if state is not None:
         engine = manager.ensure_engine_started()
         if engine.get("ok") is not True:
@@ -3260,11 +4036,11 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
         manager.assert_regeneration_single_user()
     if state is None:
         identity = identity_store.load()
-        transaction_id = secrets.token_hex(16)
+        transaction_id = operation_id or secrets.token_hex(16)
         # Deterministic host-only gates run before anything can mutate: the
         # Google provider/binding preflight reads only local state, and the
         # runtime preflight accepts only a verified no-op dry-run plan.
-        google_preflight = _regeneration_google_preflight(manager, transaction_id)
+        google_preflight = _regeneration_google_preflight(manager, transaction_id, google_identity_mode)
         if google_preflight.get("ok") is not True:
             return _regeneration_preflight_failure(
                 str(
@@ -3317,7 +4093,7 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
             "drmDeviceUniqueId": drm_id,
         }
         # The journal owns every fixed target before any identity store
-        state = journal.prepare(transaction_id, before, target)
+        state = journal.prepare(transaction_id, before, target, google_identity_mode=google_identity_mode)
     else:
         pending = identity_store.load()
         pending_stable = (
@@ -3400,7 +4176,7 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
             state,
         )
         google_identity = verified_committed["googleIdentity"]
-        google_runtime = _regeneration_google_runtime_postcondition(manager)
+        google_runtime = _regeneration_google_runtime_postcondition(manager, google_identity_mode)
         if google_runtime.get("ok") is not True:
             return _regeneration_result(
                 state,
@@ -3412,6 +4188,7 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
                 googleIdentity=google_identity,
                 googleRuntime=google_runtime.get("googleRuntime"),
             )
+        SnapshotStore.record_clone_identity_commit(manager, state["transactionId"])
         if isinstance(pending_stable, Mapping):
             identity_store.clear_regeneration_stable(state["transactionId"])
         manager.clear_regeneration_restart_receipt(str(state["transactionId"]))
@@ -3756,6 +4533,12 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
     google_reset_pending = not _regeneration_phase_at_least(
         state, "google_reset"
     )
+    if google_identity_mode == GOOGLE_IDENTITY_MODE_ONLINE and not state.get("onlineCheckinRequested"):
+        state = journal.advance(str(state["phase"]), onlineCheckinRequested=True)
+    if google_identity_mode == GOOGLE_IDENTITY_MODE_ONLINE and not state.get("observedOnlineGsfDigest"):
+        proxy = manager.reconcile_proxy_desired()
+        if proxy.get("ok") is not True:
+            return _regeneration_result(state, ok=False, error="google_online_checkin_failed")
     if google_reset_pending:
         google_identity = _regeneration_google_identity(
             manager,
@@ -3788,7 +4571,7 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
             ),
             googleIdentity=google_identity,
         )
-    google_runtime = _regeneration_google_runtime_postcondition(manager)
+    google_runtime = _regeneration_google_runtime_postcondition(manager, google_identity_mode)
     if google_runtime.get("ok") is not True:
         return _regeneration_result(
             state,
@@ -3801,7 +4584,12 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
             googleRuntime=google_runtime.get("googleRuntime"),
         )
     if google_reset_pending:
-        state = journal.advance("google_reset")
+        updates = (
+            {"observedOnlineGsfDigest": google_identity["gsfAndroidIdSha256"]}
+            if google_identity_mode == GOOGLE_IDENTITY_MODE_ONLINE
+            else {}
+        )
+        state = journal.advance("google_reset", **updates)
     if not _regeneration_phase_at_least(state, "verified"):
         state = journal.advance("verified")
     # The verified marker cannot make volatile runtime evidence durable:
@@ -3809,7 +4597,7 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
     # committed-cleanup immediately before committing/clearing.
     verified_live = _verify_regeneration_target_state(manager, identity_store, state)
     google_identity = verified_live["googleIdentity"]
-    final_google_runtime = _regeneration_google_runtime_postcondition(manager)
+    final_google_runtime = _regeneration_google_runtime_postcondition(manager, google_identity_mode)
     if final_google_runtime.get("ok") is not True:
         return _regeneration_result(
             state,
@@ -3822,6 +4610,7 @@ def _execute_device_regeneration(args: argparse.Namespace) -> dict[str, Any]:
             googleRuntime=final_google_runtime.get("googleRuntime"),
         )
     state = journal.advance("committed")
+    SnapshotStore.record_clone_identity_commit(manager, state["transactionId"])
     identity_store.clear_regeneration_stable(str(state["transactionId"]))
     manager.clear_regeneration_restart_receipt(str(state["transactionId"]))
     journal.clear()
@@ -3881,6 +4670,41 @@ def cmd_automation_run(args: argparse.Namespace) -> int:
     print_json(result)
     return 0 if result.get("ok", False) else 1
 
+def _read_automation_source(path: Path) -> str:
+    if not path.is_file():
+        raise InstanceError("script_unreadable", "automation script must be a regular file")
+    try:
+        with path.open("rb") as stream:
+            source = stream.read(MAX_INLINE_SCRIPT_BYTES + 1)
+    except OSError as exc:
+        raise InstanceError("script_unreadable", "automation script could not be read") from exc
+    if len(source) > MAX_INLINE_SCRIPT_BYTES:
+        raise InstanceError("script_too_large", "automation script exceeds 512 KiB")
+    try:
+        script = source.decode("utf-8")
+    except UnicodeError as exc:
+        raise InstanceError("script_invalid_encoding", "automation script must be UTF-8") from exc
+    if not script.strip():
+        raise InstanceError("script_empty", "automation script must not be empty")
+    return script
+
+
+def cmd_automation_job(args: argparse.Namespace) -> int:
+    action = args.job_action
+    if action == "start":
+        path = Path(args.script).expanduser()
+        script = _read_automation_source(path)
+        result = bootstrap_client(args).automation_job_start(args.name or path.name, script, args.timeout_ms)
+    elif action == "cancel":
+        result = bootstrap_client(args).automation_job_cancel(args.job_id)
+    elif action == "status":
+        result = transport_client(args).automation_job_status(args.job_id)
+    else:
+        result = transport_client(args).automation_jobs()
+    print_json(result)
+    return 0 if result.get("ok") is True else 1
+
+
 
 def cmd_input_deploy(args: argparse.Namespace) -> int:
     result = runtime(args).deploy_input_helper(args.path, args.remote_path)
@@ -3889,47 +4713,701 @@ def cmd_input_deploy(args: argparse.Namespace) -> int:
 
 
 def cmd_input_tap(args: argparse.Namespace) -> int:
-    result = bootstrap_client(args).tap(args.x, args.y)
+    result = transport_client(args).tap(args.x, args.y)
     print_json(result)
     return 0 if result.get("ok", False) else 1
 
 
 def cmd_input_swipe(args: argparse.Namespace) -> int:
-    result = bootstrap_client(args).swipe(args.x1, args.y1, args.x2, args.y2, args.duration_ms)
+    result = transport_client(args).swipe(args.x1, args.y1, args.x2, args.y2, args.duration_ms)
     print_json(result)
     return 0 if result.get("ok", False) else 1
+
+
+_INPUT_KEY_CODES = {
+    "power": 116, "volume-up": 115, "volume-down": 114, "back": 158,
+    "home": 172, "app-switch": 580, "enter": 28, "backspace": 14,
+}
+_UI_SELECTOR_FIELDS = {
+    "text": "text", "text_contains": "textContains", "id": "id",
+    "desc": "desc", "class_name": "className", "index": "index",
+}
+_UI_READ_ACTIONS = frozenset({"find", "exists", "waitFor"})
+
+
+def _input_key_code(value: str) -> int:
+    code = _INPUT_KEY_CODES.get(value.lower())
+    if code is not None:
+        return code
+    try:
+        code = int(value)
+    except ValueError:
+        code = -1
+    if code not in _INPUT_KEY_CODES.values():
+        raise argparse.ArgumentTypeError("expected a supported key name or Linux key code")
+    return code
+
+
+def _public_input_result(result: dict[str, Any]) -> dict[str, Any]:
+    # Native helper output can include the arguments that were sent to it.
+    if result.get("ok") is not True:
+        code = result.get("error")
+        return {"ok": False, "error": (
+            code if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
+            else "input_failed"
+        )}
+    return {"ok": True, **{
+        key: result[key] for key in ("driverLayer", "fallback") if isinstance(result.get(key), bool)
+    }}
+
+
+def cmd_input_longpress(args: argparse.Namespace) -> int:
+    if args.x < 0 or args.y < 0 or not 200 <= args.duration_ms <= 15000:
+        raise InstanceError("invalid_request", "invalid longpress arguments")
+    result = _public_input_result(transport_client(args).longpress(args.x, args.y, args.duration_ms))
+    print_json(result)
+    return 0 if result["ok"] else 1
+
+
+def cmd_input_pinch(args: argparse.Namespace) -> int:
+    if (
+        args.cx < 0 or args.cy < 0
+        or not 10 <= args.start_radius <= 2000
+        or not 10 <= args.end_radius <= 2000
+        or args.start_radius == args.end_radius
+        or not 50 <= args.duration_ms <= 15000
+    ):
+        raise InstanceError("invalid_request", "invalid pinch arguments")
+    result = _public_input_result(transport_client(args).pinch(
+        args.cx, args.cy, args.start_radius, args.end_radius, args.duration_ms,
+    ))
+    print_json(result)
+    return 0 if result["ok"] else 1
+
+
+def cmd_input_key(args: argparse.Namespace) -> int:
+    result = _public_input_result(transport_client(args).input_key(args.key_code))
+    print_json(result)
+    return 0 if result["ok"] else 1
+
+
+def cmd_input_text(args: argparse.Namespace) -> int:
+    if not 0 < len(args.text) <= 2048 or "\0" in args.text:
+        raise InstanceError("invalid_request", "invalid input text")
+    result = _public_input_result(transport_client(args).input_text(args.text))
+    print_json(result)
+    return 0 if result["ok"] else 1
+
+
+def cmd_ui_dump(args: argparse.Namespace) -> int:
+    result = transport_client(args).ui_hierarchy()
+    print_json(result)
+    return 0 if result.get("ok") is True else 1
+
+
+def cmd_ui_action(args: argparse.Namespace) -> int:
+    selector = {
+        name: value for attr, name in _UI_SELECTOR_FIELDS.items()
+        if (value := getattr(args, "selector_" + attr)) is not None
+    }
+    if not selector:
+        raise InstanceError("invalid_selector", "specify at least one UI selector field")
+    if selector.get("textContains") == "" or (
+        "index" in selector and selector["index"] < 0
+    ):
+        raise InstanceError("invalid_selector", "invalid UI selector field")
+    operation = args.ui_op
+    request: dict[str, Any] = {"op": operation, "selector": selector}
+    if operation == "waitFor":
+        if not 0 <= args.timeout_ms <= 30000:
+            raise InstanceError("invalid_request", "UI wait timeout must be between 0 and 30000 ms")
+        request["timeoutMs"] = args.timeout_ms
+    elif operation == "inputText":
+        if not 0 < len(args.input_text) <= 2048 or "\0" in args.input_text:
+            raise InstanceError("invalid_request", "invalid input text")
+        request["text"] = args.input_text
+    read_only = operation in _UI_READ_ACTIONS
+    client = transport_client(args) if read_only else bootstrap_client(args)
+    result = client.ui_action(request)
+    if not read_only:
+        result = _public_input_result(result)
+    elif operation == "waitFor" and result.get("ok") is True and result.get("node") is None:
+        result = {"ok": False, "error": "ui_node_not_found"}
+    print_json(result)
+    return 0 if result.get("ok") is True else 1
 
 
 def cmd_app_install(args: argparse.Namespace) -> int:
-    source = Path(args.path).expanduser()
-    if source.is_file():
-        manager = runtime(args)
-        remote = "/data/local/tmp/xenoid-install.apk"
-        upload = manager.adb(["push", str(source.resolve()), remote])
-        if not upload.get("ok"):
-            print_json({"ok": False, "error": "APK upload failed", "upload": upload})
-            return 1
-        result = bootstrap_client(args).app_install(remote)
-        result["upload"] = upload
-        result["cleanup"] = manager.adb(["shell", "rm", "-f", remote])
-        result["source"] = str(source.resolve())
-    else:
-        result = bootstrap_client(args).app_install(args.path)
-    print_json(result)
-    return 0 if result.get("ok", False) else 1
+    raw_path = str(args.path)
+    expanded = Path(raw_path).expanduser()
+    no_replace = bool(getattr(args, "no_replace", False))
+    grant_permissions = bool(getattr(args, "grant_permissions", False))
+    is_guest_only = (
+        raw_path.startswith(("/data/", "/sdcard/"))
+        and not os.path.lexists(expanded)
+        and not no_replace
+        and not grant_permissions
+    )
+    if is_guest_only:
+        return _emit_research_result(args, bootstrap_client(args).app_install(raw_path))
+    result = _research(args, mutate=True).app_install(
+        raw_path,
+        replace=not no_replace,
+        grant_permissions=grant_permissions,
+    )
+    return _emit_research_result(args, result)
 
 
 def cmd_app_uninstall(args: argparse.Namespace) -> int:
-    result = bootstrap_client(args).app_uninstall(args.package)
-    print_json(result)
-    return 0 if result.get("ok", False) else 1
+    result = _research(args, mutate=True).app_uninstall(
+        args.package,
+        keep_data=bool(getattr(args, "keep_data", False)),
+    )
+    return _emit_research_result(args, result)
 
 
 def cmd_app_launch(args: argparse.Namespace) -> int:
-    result = bootstrap_client(args).app_launch(args.component)
-    print_json(result)
-    return 0 if result.get("ok", False) else 1
+    blocked = _check_not_protected_app_target(args.component)
+    if blocked is not None:
+        return _emit_research_result(args, blocked)
+    result = _research(args, mutate=True).app_start(
+        args.component,
+        wait=bool(getattr(args, "wait", False)),
+        debug=bool(getattr(args, "debug", False)),
+    )
+    return _emit_research_result(args, result)
 
+
+def cmd_app_list(args: argparse.Namespace) -> int:
+    if getattr(args, "third_party", False):
+        scope = "third-party"
+    elif getattr(args, "system", False):
+        scope = "system"
+    else:
+        scope = "all"
+    return _emit_research_result(args, _research(args, mutate=False).app_list(scope=scope))
+
+
+def cmd_app_info(args: argparse.Namespace) -> int:
+    return _emit_research_result(args, _research(args, mutate=False).app_info(args.package))
+
+
+def cmd_app_clear(args: argparse.Namespace) -> int:
+    return _emit_research_result(args, _research(args, mutate=True).app_clear(args.package))
+
+
+def cmd_app_stop(args: argparse.Namespace) -> int:
+    return _emit_research_result(args, _research(args, mutate=True).app_stop(args.package))
+
+
+def cmd_app_grant(args: argparse.Namespace) -> int:
+    return _emit_research_result(
+        args,
+        _research(args, mutate=True).app_grant(args.package, args.permission),
+    )
+
+
+def cmd_app_revoke(args: argparse.Namespace) -> int:
+    return _emit_research_result(
+        args,
+        _research(args, mutate=True).app_revoke(args.package, args.permission),
+    )
+
+
+def _iter_bounded_binary_lines(
+    stream: BinaryIO,
+    *,
+    max_bytes: int = _MAX_LOGCAT_FOLLOW_LINE_BYTES,
+) -> Iterator[str]:
+    while True:
+        chunk = stream.readline(max_bytes)
+        if not chunk:
+            break
+        if not chunk.endswith(b"\n"):
+            # Discard oversized line remainder without buffering in memory.
+            while True:
+                tail = stream.readline(max_bytes)
+                if not tail or tail.endswith(b"\n"):
+                    break
+        yield chunk.decode("utf-8", errors="replace").rstrip("\r\n")
+
+
+def _stream_logcat_follow(
+    controller: Any,
+    *,
+    package: Optional[str],
+    tag: Optional[str],
+    level: str,
+    lines: int,
+    as_json: bool,
+    project_root: Optional[Path] = None,
+    state_root: Optional[Path] = None,
+    output: Optional[Any] = None,
+) -> int:
+    out = sys.stdout if output is None else output
+    try:
+        if type(lines) is not int or not 1 <= lines <= _MAX_LOGCAT_READ_LINES:
+            raise ResearchError(
+                "logcat_bounds_invalid",
+                f"lines must be between 1 and {_MAX_LOGCAT_READ_LINES}",
+                schema=LOGCAT_SCHEMA,
+            )
+        if not isinstance(level, str) or level not in _LOGCAT_LEVELS:
+            raise ResearchError(
+                "logcat_level_invalid",
+                "level must be one of V, D, I, W, E, F",
+                schema=LOGCAT_SCHEMA,
+            )
+        if tag is not None and (not isinstance(tag, str) or _LOGCAT_TAG_RE.fullmatch(tag) is None):
+            raise ResearchError("logcat_tag_invalid", "invalid logcat tag filter", schema=LOGCAT_SCHEMA)
+        pkg = validate_package_name(package, schema=LOGCAT_SCHEMA) if package is not None else None
+    except ResearchError as exc:
+        print_json(_sanitize_research_result(exc.as_dict(), project_root=project_root, state_root=state_root))
+        return 1
+
+    min_rank = _LOGCAT_LEVEL_RANK[level]
+
+    def emit_line(raw_line: str, pid_filter: Optional[set[int]]) -> bool:
+        if not raw_line or raw_line.startswith("--------- beginning of "):
+            return False
+        parsed = _parse_logcat_line(raw_line)
+        if pid_filter is not None:
+            line_pid = parsed.get("pid")
+            if not isinstance(line_pid, int) or line_pid not in pid_filter:
+                return False
+        if tag is not None and parsed.get("tag") != tag:
+            return False
+        if level != "V" and _LOGCAT_LEVEL_RANK.get(str(parsed.get("level", "")), -1) < min_rank:
+            return False
+        clean_line = _redact_research_text(
+            raw_line,
+            project_root=project_root,
+            state_root=state_root,
+        )
+        if as_json:
+            entry = _parse_logcat_line(clean_line)
+            out.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+        else:
+            out.write(clean_line + "\n")
+        out.flush()
+        return True
+
+    follow_fn = getattr(controller, "logcat_follow", None)
+    if callable(follow_fn):
+        try:
+            for raw_line in follow_fn(package=pkg, tag=tag, min_level=level, lines=lines):
+                if isinstance(raw_line, str):
+                    emit_line(raw_line, None)
+            return 0
+        except (KeyboardInterrupt, BrokenPipeError):
+            return 0
+        except ResearchError as exc:
+            print_json(_sanitize_research_result(exc.as_dict(), project_root=project_root, state_root=state_root))
+            return 1
+
+    pids: list[int] = []
+    if pkg is not None:
+        pid_res = controller._daemon(timeout=10.0).root_exec(f"pidof {shlex.quote(pkg)} || true")
+        if not isinstance(pid_res, Mapping) or pid_res.get("ok") is not True:
+            print_json(
+                ResearchError(
+                    "logcat_pid_resolution_failed",
+                    "failed to resolve package PID",
+                    schema=LOGCAT_SCHEMA,
+                ).as_dict()
+            )
+            return 1
+        pids = [int(tok) for tok in str(pid_res.get("stdout", "")).split() if tok.isdigit()]
+        if not pids:
+            print_json(
+                ResearchError(
+                    "package_not_running",
+                    f"package {pkg} is not running",
+                    schema=LOGCAT_SCHEMA,
+                    detail={"package": pkg},
+                ).as_dict()
+            )
+            return 1
+
+    envelope = controller.runtime.observe_runtime_envelope()
+    if (
+        not isinstance(envelope, Mapping)
+        or envelope.get("state") != "running"
+        or envelope.get("ownershipValid") is False
+    ):
+        print_json(
+            ResearchError(
+                "runtime_not_running",
+                "owned Android runtime is not running",
+                schema=LOGCAT_SCHEMA,
+            ).as_dict()
+        )
+        return 1
+
+    adb_bin = which("adb")
+    if adb_bin is None:
+        print_json(
+            ResearchError(
+                "adb_not_found",
+                "adb executable not found",
+                schema=LOGCAT_SCHEMA,
+            ).as_dict()
+        )
+        return 1
+
+    cmd = [
+        adb_bin,
+        "-s",
+        str(controller.runtime.adb_target),
+        "logcat",
+        "-v",
+        "threadtime",
+        "-T",
+        str(lines),
+        "-b",
+        "main",
+        "-b",
+        "system",
+        "-b",
+        "crash",
+    ]
+    if len(pids) == 1:
+        cmd.append(f"--pid={pids[0]}")
+    if tag is not None:
+        cmd.extend(["-s", f"{tag}:{level}"])
+    elif level != "V":
+        cmd.append(f"*:{level}")
+
+    pid_filter = set(pids) if pids else None
+    emitted = 0
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=False,
+        bufsize=0,
+    )
+    try:
+        if proc.stdout is not None:
+            for raw_line in _iter_bounded_binary_lines(proc.stdout):
+                if emit_line(raw_line, pid_filter):
+                    emitted += 1
+        returncode = proc.wait()
+        if returncode != 0 and emitted == 0:
+            print_json(
+                ResearchError(
+                    "logcat_follow_failed",
+                    "adb logcat stream exited with an error",
+                    schema=LOGCAT_SCHEMA,
+                ).as_dict()
+            )
+            return 1
+        return 0
+    except (KeyboardInterrupt, BrokenPipeError):
+        return 0
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
+def cmd_logcat(args: argparse.Namespace) -> int:
+    if type(args.lines) is not int or not 1 <= args.lines <= _MAX_LOGCAT_READ_LINES:
+        return _emit_research_result(
+            args,
+            ResearchError(
+                "logcat_bounds_invalid",
+                f"lines must be between 1 and {_MAX_LOGCAT_READ_LINES}",
+                schema=LOGCAT_SCHEMA,
+            ).as_dict(),
+        )
+    if args.follow:
+        context = getattr(args, "context", None)
+        return _stream_logcat_follow(
+            _research(args, mutate=False),
+            package=args.package,
+            tag=args.tag,
+            level=args.level,
+            lines=args.lines,
+            as_json=bool(args.json),
+            project_root=getattr(context, "project_root", None),
+            state_root=getattr(context, "state_root", None),
+        )
+    result = _research(args, mutate=False).logcat_read(
+        package=args.package,
+        tag=args.tag,
+        min_level=args.level,
+        lines=args.lines,
+    )
+    return _emit_research_result(args, result)
+
+
+def cmd_port(args: argparse.Namespace) -> int:
+    action = args.port_action
+    if action == "list":
+        return _emit_research_result(args, _research(args, mutate=False).port_forward_list())
+    controller = _research(args, mutate=True)
+    if action == "forward":
+        remote: Any = int(args.remote) if isinstance(args.remote, str) and args.remote.isdigit() else args.remote
+        return _emit_research_result(
+            args,
+            controller.port_rule_add("forward", args.local_port, remote, rebind=bool(args.rebind)),
+        )
+    if action == "reverse":
+        host: Any = int(args.host_port) if isinstance(args.host_port, str) and args.host_port.isdigit() else args.host_port
+        return _emit_research_result(
+            args,
+            controller.port_rule_add("reverse", args.guest_port, host, rebind=bool(args.rebind)),
+        )
+    if action == "remove":
+        return _emit_research_result(args, controller.port_rule_remove(args.direction, args.port))
+    if action == "clear":
+        if getattr(args, "reverse_only", False):
+            return _emit_research_result(args, controller.port_reverse_clear())
+        return _emit_research_result(
+            args,
+            controller.port_forward_clear(include_reverse=not bool(getattr(args, "forwards_only", False))),
+        )
+    return _emit_research_result(args, controller.port_forward_reconcile())
+
+
+def cmd_jdwp(args: argparse.Namespace) -> int:
+    action = args.jdwp_action
+    if action == "list":
+        return _emit_research_result(args, _research(args, mutate=False).jdwp_list())
+    controller = _research(args, mutate=True)
+    if action in {"set", "set-debug-app"}:
+        return _emit_research_result(
+            args,
+            controller.jdwp_set_debug_app(
+                args.package,
+                wait=not bool(args.no_wait),
+                persistent=bool(args.persistent),
+            ),
+        )
+    if action in {"clear", "clear-debug-app"}:
+        return _emit_research_result(args, controller.jdwp_clear_debug_app())
+    if action == "attach":
+        target: Any = int(args.target) if isinstance(args.target, str) and args.target.isdigit() else args.target
+        return _emit_research_result(
+            args,
+            controller.jdwp_attach(
+                target,
+                local_port=args.local_port,
+                wait_for_debugger=bool(args.wait),
+            ),
+        )
+    return _emit_research_result(
+        args,
+        controller.jdwp_detach(
+            session_id=args.session_id,
+            local_port=args.local_port,
+            clear_debug_app=not bool(args.keep_debug_app),
+        ),
+    )
+
+
+def cmd_network(args: argparse.Namespace) -> int:
+    action = args.network_action
+    if action == "status":
+        return _emit_research_result(
+            args,
+            _research(args, mutate=False).network_shape_status(interface=args.interface),
+        )
+    controller = _research(args, mutate=True)
+    if action == "clear":
+        return _emit_research_result(args, controller.network_shape_clear(interface=args.interface))
+    if action == "reconcile":
+        return _emit_research_result(args, controller.network_shape_reconcile())
+    has_custom_override = any(
+        value is not None
+        for value in (
+            args.delay_ms,
+            args.jitter_ms,
+            args.loss_pct,
+            args.rate_kbps,
+            args.burst_bytes,
+            args.tbf_latency_ms,
+        )
+    ) or bool(args.offline)
+    if args.profile != "custom" and has_custom_override:
+        return _emit_research_result(
+            args,
+            ResearchError(
+                "network_profile_custom_flags_only",
+                "custom shaping parameters may only be passed with profile 'custom'",
+                schema=NETWORK_SHAPING_SCHEMA,
+            ).as_dict(),
+        )
+    return _emit_research_result(
+        args,
+        controller.network_shape_apply(
+            args.profile,
+            interface=args.interface,
+            delay_ms=0 if args.delay_ms is None else args.delay_ms,
+            jitter_ms=0 if args.jitter_ms is None else args.jitter_ms,
+            loss_pct=0.0 if args.loss_pct is None else args.loss_pct,
+            rate_kbps=0 if args.rate_kbps is None else args.rate_kbps,
+            burst_bytes=0 if args.burst_bytes is None else args.burst_bytes,
+            tbf_latency_ms=400 if args.tbf_latency_ms is None else args.tbf_latency_ms,
+            offline=bool(args.offline),
+        ),
+    )
+
+
+class _InstrumentationDaemonAdapter:
+    def __init__(self, args: argparse.Namespace, manager: RuntimeManager) -> None:
+        self._args = args
+        self._manager = manager
+        self._client: Optional[DaemonClient] = None
+
+    def reset(self) -> None:
+        self._client = None
+
+    def _ready_client(self) -> DaemonClient:
+        if self._client is None:
+            _require_daemon_bootstrap(self._manager)
+            self._client = daemon(self._args, self._manager)
+        return self._client
+
+    def app_install(self, path: str) -> dict[str, Any]:
+        return self._ready_client().app_install(path)
+
+    def screenshot(self, max_size: int = 1080, fmt: str = "png", quality: int = 85) -> bytes:
+        return self._ready_client().screenshot(max_size, fmt, quality)
+
+
+def cmd_test_instrument(args: argparse.Namespace) -> int:
+    with cli_operation_lock(args):
+        args._operation_lock_held = True
+        mgr = runtime(args)
+        adapter = _InstrumentationDaemonAdapter(args, mgr)
+
+        def restore_snapshot(name: str) -> dict[str, Any]:
+            adapter.reset()
+            restored = SnapshotStore(mgr).restore(name)
+            adapter.reset()
+            return restored
+
+        runner = InstrumentationRunner(mgr, adapter, snapshot_restore=restore_snapshot)
+        try:
+            report = runner.run(
+                app_apk=args.app_apk,
+                test_apk=args.test_apk,
+                runner=args.runner,
+                args=args.test_args or None,
+                snapshot=args.snapshot,
+                junit_out=args.junit_out,
+                artifacts_dir=args.artifacts_dir,
+                timeout_seconds=args.timeout_seconds,
+            )
+        except InstanceError as exc:
+            payload = exc.as_dict()
+            payload.setdefault("schema", INSTRUMENTATION_SCHEMA)
+            print_json(payload)
+            return 1
+        print_json(report)
+        exit_code = report.get("exitCode")
+        if type(exit_code) is int:
+            return exit_code
+        return 0 if report.get("ok") is True else 1
+
+
+def cmd_capture(args: argparse.Namespace) -> int:
+    action = args.capture_action
+    if action == "status":
+        return _emit_research_result(args, _research(args, mutate=False).capture_status())
+    controller = _research(args, mutate=True)
+    if action == "start":
+        if args.bpf is not None and args.filter is not None and args.bpf != args.filter:
+            return _emit_research_result(
+                args,
+                ResearchError(
+                    "capture_bpf_conflict",
+                    "conflicting --bpf and --filter values",
+                    schema=CAPTURE_SCHEMA,
+                ).as_dict(),
+            )
+        bpf = args.bpf if args.bpf is not None else (args.filter or "")
+        return _emit_research_result(
+            args,
+            controller.capture_start(
+                interface=args.interface,
+                duration_sec=args.duration_sec,
+                max_mb=args.max_mb,
+                bpf=bpf,
+            ),
+        )
+    if action == "purge":
+        return _emit_research_result(args, controller.capture_purge(capture_id=args.capture_id))
+    out_path = args.out
+    if out_path is not None:
+        expanded = os.path.expanduser(os.fspath(out_path))
+        if os.path.lexists(expanded):
+            try:
+                mode = os.lstat(expanded).st_mode
+            except OSError:
+                mode = 0
+            if not stat.S_ISREG(mode):
+                return _emit_research_result(
+                    args,
+                    ResearchError(
+                        "capture_output_unsafe",
+                        "refusing to write capture to non-regular output path",
+                        schema=CAPTURE_SCHEMA,
+                    ).as_dict(),
+                )
+        return _emit_research_result(
+            args,
+            controller.capture_stop(
+                capture_id=args.capture_id,
+                out_path=out_path,
+                purge_engine=not bool(args.keep_engine),
+            ),
+        )
+    return _emit_research_result(
+        args,
+        controller.capture_stop(
+            capture_id=args.capture_id,
+            out_path=None,
+            purge_engine=bool(args.purge),
+        ),
+    )
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    action = args.inspect_action
+    if action == "status":
+        return _emit_research_result(args, _inspect_status(_research(args, mutate=False)))
+    if action == "ca-list":
+        return _emit_research_result(args, _research(args, mutate=False).ca_list())
+    controller = _research(args, mutate=True)
+    if action == "ca-install":
+        return _emit_research_result(
+            args,
+            controller.ca_install(args.cert, propagate_namespaces=not bool(args.no_propagate)),
+        )
+    if action == "ca-clear":
+        if args.cert:
+            return _emit_research_result(args, controller.ca_remove(args.cert, rollback_if_empty=True))
+        return _emit_research_result(
+            args,
+            controller.ca_rollback(restart_runtime=bool(args.restart)),
+        )
+    return _emit_research_result(args, _inspect_cleanup(controller))
 
 
 def cmd_hide_deploy(args: argparse.Namespace) -> int:
@@ -3989,13 +5467,20 @@ def cmd_hide_apply(args: argparse.Namespace) -> int:
 
 
 def cmd_ota_make(args: argparse.Namespace) -> int:
-    result = runtime(args).make_ota_bundle(args.version)
+    result = runtime(args).make_ota_bundle(
+        args.version,
+        channel=args.channel,
+        min_runtime_schema=args.min_runtime_schema,
+        signing_key=str(Path(args.signing_key_file).expanduser().absolute()) if args.signing_key_file else None,
+    )
     print_json(result)
     return 0 if result.get("ok") else 1
 
 
 def cmd_ota_install_bundle(args: argparse.Namespace) -> int:
-    result = runtime(args).apply_ota_bundle(args.bundle)
+    result = runtime(args).apply_ota_bundle(
+        args.bundle, pubkey_b64=args.pubkey, require_signature=args.require_signature,
+    )
     print_json(result)
     return 0 if result.get("ok") else 1
 
@@ -4147,6 +5632,13 @@ def build_parser() -> argparse.ArgumentParser:
     cset = csub.add_parser("set")
     cset.add_argument("--backend")
     cset.add_argument("--image")
+    cset.add_argument("--gpu-mode", choices=["auto", "drm", "guest"])
+    cset.add_argument("--gpu-render-node")
+    cset.add_argument("--display-refresh-hz", type=int, choices=[60, 120])
+    cset.add_argument("--memory-mb", type=int)
+    cset.add_argument("--cpus", type=float)
+    cset.add_argument("--shm-size-mb", type=int)
+    cset.add_argument("--pids-limit", type=int)
     cset.add_argument("--runtime-image-tag")
     cset.add_argument("--docker-context")
     cset.add_argument(
@@ -4187,6 +5679,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     google_status.add_argument("--require-runtime", action="store_true")
     google_status.set_defaults(func=cmd_google_services_status)
+    google_rollback = google.add_parser("rollback-store", help="restore the pinned factory Phonesky APK by removing its installed update")
+    google_rollback.set_defaults(func=cmd_google_services_rollback_store)
     google_enable = google.add_parser(
         "enable",
         help="enable the pinned release before first Android data creation",
@@ -4207,8 +5701,18 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("init", help="initialize the selected immutable instance")
     s.add_argument("--image")
     s.add_argument("--backend")
+    s.add_argument("--gpu-mode", choices=["auto", "drm", "guest"])
+    s.add_argument("--gpu-render-node")
+    s.add_argument("--display-refresh-hz", type=int, choices=[60, 120])
+    s.add_argument("--memory-mb", type=int)
+    s.add_argument("--cpus", type=float)
+    s.add_argument("--shm-size-mb", type=int)
+    s.add_argument("--pids-limit", type=int)
     s.add_argument("--config", help="operational config template to merge (e.g. examples/config-macos-colima.json)")
     s.add_argument("--from", dest="from_instance", help="clone operational config from an existing instance")
+    s.add_argument("--clone-data", action="store_true", help="copy Android data from --from")
+    s.add_argument("--keep-device-identity", action="store_true", help="retain the cloned device identity")
+    s.add_argument("--from-snapshot", metavar="NAME", help="copy Android data from a snapshot of --from")
     s.add_argument(
         "--no-google-services",
         action="store_true",
@@ -4245,8 +5749,69 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out-dir")
     s.set_defaults(func=cmd_logs)
 
-    s = sub.add_parser("view", help="open scrcpy for the Xenoid Android target")
+    def add_console_address(command: argparse.ArgumentParser) -> None:
+        command.add_argument("--bind", choices=("127.0.0.1", "localhost", "::1"), default=_CONSOLE_BIND)
+        command.add_argument("--port", type=int, default=_CONSOLE_PORT)
+
+    s = sub.add_parser("console", help="run the authenticated Xenoid Web Console on loopback")
+    add_console_address(s)
+    s.add_argument("--open-browser", action="store_true")
+    s.set_defaults(func=cmd_console)
+
+    s = sub.add_parser("view", help="open scrcpy or the Xenoid Web Console")
+    s.add_argument("--web", action="store_true", help="open the URL of a running Web Console")
+    add_console_address(s)
     s.set_defaults(func=cmd_view)
+
+    s = sub.add_parser("screenshot", help="capture the screen to a private host file")
+    s.add_argument("--out", required=True, metavar="FILE")
+    s.add_argument("--max-size", type=int, default=1080, metavar="PIXELS")
+    s.add_argument("--format", choices=("png", "jpeg"), default="png")
+    s.add_argument("--quality", type=int, default=85)
+    s.set_defaults(func=cmd_screenshot)
+
+    def add_snapshot_commands(parser: argparse.ArgumentParser, *, fleet: bool = False) -> None:
+        operations = parser.add_subparsers(dest="operation" if fleet else "snapshot_action", required=True)
+        for operation in ("create", "list", "restore", "delete"):
+            command = operations.add_parser(operation)
+            if operation != "list":
+                command.add_argument("name")
+            if operation == "create":
+                command.add_argument("--description", default="")
+            if fleet:
+                add_fleet_targets(command)
+            else:
+                command.set_defaults(func=cmd_snapshot)
+
+    s = sub.add_parser("snapshot", help="manage crash-safe Android data checkpoints")
+    add_snapshot_commands(s)
+    s = sub.add_parser("storage", help="manage retained Android data backups")
+    storage = s.add_subparsers(required=True)
+    storage.add_parser("prune-backups").set_defaults(func=cmd_prune_backups)
+
+    def add_fleet_targets(command: argparse.ArgumentParser) -> None:
+        targets = command.add_mutually_exclusive_group(required=True)
+        targets.add_argument("--instances", metavar="A,B,C", help="comma-separated instance names")
+        targets.add_argument("--all", dest="all_instances", action="store_true", help="select all initialized instances")
+        command.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
+
+    s = sub.add_parser("fleet", help="operate on multiple initialized instances")
+    fleet = s.add_subparsers(dest="fleet_action", required=True)
+    s.set_defaults(func=cmd_fleet)
+    for action in ("status", "up", "stop", "install", "location", "run"):
+        command = fleet.add_parser(action)
+        add_fleet_targets(command)
+        if action == "up":
+            command.add_argument("--skip-build", action="store_true")
+            command.add_argument("--dry-run", action="store_true")
+        elif action == "install":
+            command.add_argument("apk_path", metavar="APK")
+        elif action == "location":
+            command.add_argument("country_code", metavar="COUNTRY")
+            command.add_argument("--no-converge", dest="converge", action="store_false")
+        elif action == "run":
+            command.add_argument("script", metavar="SCRIPT")
+    add_snapshot_commands(fleet.add_parser("snapshot"), fleet=True)
 
     s = sub.add_parser("status", help="observe runtime state and report the recommended convergence action")
     s.set_defaults(func=cmd_status)
@@ -4276,6 +5841,12 @@ def build_parser() -> argparse.ArgumentParser:
     location_set = location.add_parser("set", help="select a country and converge SIM, carrier, LTE cell, locale, and timezone")
     location_set.add_argument("country", help="ISO 3166-1 alpha-2 country code (see location list)")
     location_set.set_defaults(func=cmd_location_set)
+    location_coords = location.add_parser("set-coords", help="persist and publish GNSS latitude/longitude")
+    location_coords.add_argument("latitude", type=float)
+    location_coords.add_argument("longitude", type=float)
+    location_coords.add_argument("--altitude", type=float, default=0.0, metavar="METERS")
+    location_coords.add_argument("--accuracy", type=float, default=5.0, metavar="METERS")
+    location_coords.set_defaults(func=cmd_location_set_coords)
     location_apply = location.add_parser("apply", help="converge the persisted location identity (internal up path)")
     location_apply.add_argument("--default", help="country applied when no location state exists yet")
     location_apply.set_defaults(func=cmd_location_apply)
@@ -4488,9 +6059,26 @@ def build_parser() -> argparse.ArgumentParser:
     fd.add_argument("--remote-path", default="/data/system/.core/svc.bin")
     fd.set_defaults(func=cmd_frida_deploy)
     fs = fr.add_parser("start")
-    fs.add_argument("--port", type=int, default=27042)
+    fs.add_argument("--port", type=int, default=None, help="loopback Frida port (default: 27042)")
+    fs.add_argument(
+        "--random-port",
+        action="store_true",
+        help="select a random unused loopback port in 20000..45000",
+    )
+    fs.add_argument(
+        "--no-forward",
+        dest="host_forward",
+        action="store_false",
+        default=True,
+        help="skip creating a managed host loopback ADB forward",
+    )
     fs.set_defaults(func=cmd_frida_start)
     fst = fr.add_parser("stop")
+    fst.add_argument(
+        "--restart",
+        action="store_true",
+        help="also purge inspection artifacts and restart the complete runtime",
+    )
     fst.set_defaults(func=cmd_frida_stop)
     fstat = fr.add_parser("status")
     fstat.set_defaults(func=cmd_frida_status)
@@ -4560,6 +6148,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     rg.add_argument("--dry-run", action="store_true", help="show the rotation plan without changing anything")
+    rg.add_argument(
+        "--google-identity-mode",
+        choices=sorted(GOOGLE_IDENTITY_MODES),
+        default=None,
+        help="Google rotation mode (new transactions default to offline-seeded; pending transactions retain their recorded mode)",
+    )
     rg.set_defaults(func=cmd_device_regenerate)
 
     s = sub.add_parser("automation", help="automation tasks")
@@ -4574,6 +6168,16 @@ def build_parser() -> argparse.ArgumentParser:
     r = aut.add_parser("run")
     r.add_argument("script")
     r.set_defaults(func=cmd_automation_run)
+    jobs = aut.add_parser("job", help="start, observe, or cancel asynchronous automation")
+    job = jobs.add_subparsers(dest="job_action", required=True)
+    jobs.set_defaults(func=cmd_automation_job)
+    start = job.add_parser("start")
+    start.add_argument("script", metavar="SCRIPT")
+    start.add_argument("--name")
+    start.add_argument("--timeout-ms", type=int, default=1800000)
+    job.add_parser("list")
+    for action in ("status", "cancel"):
+        job.add_parser(action).add_argument("job_id", metavar="JOB_ID")
 
     s = sub.add_parser("input", help="low-level input injection through daemon")
     inp = s.add_subparsers(required=True)
@@ -4592,19 +6196,212 @@ def build_parser() -> argparse.ArgumentParser:
     isw.add_argument("y2", type=int)
     isw.add_argument("duration_ms", type=int, nargs="?", default=300)
     isw.set_defaults(func=cmd_input_swipe)
+    il = inp.add_parser("longpress")
+    il.add_argument("x", type=int)
+    il.add_argument("y", type=int)
+    il.add_argument("duration_ms", type=int, nargs="?", default=800)
+    il.set_defaults(func=cmd_input_longpress)
+    ip = inp.add_parser("pinch")
+    ip.add_argument("cx", type=int)
+    ip.add_argument("cy", type=int)
+    ip.add_argument("start_radius", type=int)
+    ip.add_argument("end_radius", type=int)
+    ip.add_argument("duration_ms", type=int, nargs="?", default=400)
+    ip.set_defaults(func=cmd_input_pinch)
+    ik = inp.add_parser("key")
+    ik.add_argument("key_code", type=_input_key_code, metavar="KEY", help=", ".join(_INPUT_KEY_CODES))
+    ik.set_defaults(func=cmd_input_key)
+    itext = inp.add_parser("text")
+    itext.add_argument("text")
+    itext.set_defaults(func=cmd_input_text)
 
-    s = sub.add_parser("app", help="install/uninstall/launch apps through daemon")
-    app = s.add_subparsers(required=True)
+    s = sub.add_parser("ui", help="inspect or interact with UI nodes")
+    ui = s.add_subparsers(required=True)
+    ui.add_parser("dump").set_defaults(func=cmd_ui_dump)
+    for action, op in (("find", "find"), ("tap", "tap"), ("text", "inputText"), ("wait", "waitFor")):
+        command = ui.add_parser(action)
+        command.set_defaults(func=cmd_ui_action, ui_op=op)
+        if action == "text":
+            command.add_argument("input_text", metavar="TEXT")
+        if action == "wait":
+            command.add_argument("--timeout-ms", type=int, default=5000)
+        for attr in _UI_SELECTOR_FIELDS:
+            command.add_argument(
+                "--" + attr.replace("_", "-"), dest="selector_" + attr,
+                type=int if attr == "index" else str,
+            )
+
+    s = sub.add_parser("app", help="manage Android applications (excluding control daemon)")
+    app = s.add_subparsers(dest="app_action", required=True)
     ai = app.add_parser("install")
     ai.add_argument("path")
+    ai.add_argument("--no-replace", action="store_true")
+    ai.add_argument("--grant-permissions", action="store_true")
     ai.set_defaults(func=cmd_app_install)
     au = app.add_parser("uninstall")
     au.add_argument("package")
+    au.add_argument("--keep-data", action="store_true")
     au.set_defaults(func=cmd_app_uninstall)
-    al = app.add_parser("launch")
-    al.add_argument("component")
+    al = app.add_parser("launch", aliases=["start"])
+    al.add_argument("component", metavar="TARGET")
+    al.add_argument("--wait", action="store_true")
+    al.add_argument("--debug", action="store_true")
     al.set_defaults(func=cmd_app_launch)
+    alist = app.add_parser("list")
+    alist_scope = alist.add_mutually_exclusive_group()
+    alist_scope.add_argument("--third-party", action="store_true")
+    alist_scope.add_argument("--system", action="store_true")
+    alist.set_defaults(func=cmd_app_list)
+    ainfo = app.add_parser("info")
+    ainfo.add_argument("package")
+    ainfo.set_defaults(func=cmd_app_info)
+    aclear = app.add_parser("clear")
+    aclear.add_argument("package")
+    aclear.set_defaults(func=cmd_app_clear)
+    astop = app.add_parser("stop")
+    astop.add_argument("package")
+    astop.set_defaults(func=cmd_app_stop)
+    agrant = app.add_parser("grant")
+    agrant.add_argument("package")
+    agrant.add_argument("permission")
+    agrant.set_defaults(func=cmd_app_grant)
+    arevoke = app.add_parser("revoke")
+    arevoke.add_argument("package")
+    arevoke.add_argument("permission")
+    arevoke.set_defaults(func=cmd_app_revoke)
 
+    s = sub.add_parser("logcat", help="read bounded Android logcat or stream with --follow")
+    s.add_argument("--package", metavar="PKG")
+    s.add_argument("--tag", metavar="TAG")
+    s.add_argument("--level", choices=_LOGCAT_LEVELS, default="V")
+    s.add_argument("--lines", type=int, default=200)
+    s.add_argument("--follow", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_logcat)
+
+    s = sub.add_parser("port", help="manage persistent instance-scoped ADB port forwards and reverses")
+    port_sub = s.add_subparsers(dest="port_action", required=True)
+    pf = port_sub.add_parser("forward")
+    pf.add_argument("local_port", type=int, metavar="LOCAL_PORT")
+    pf.add_argument("remote", metavar="REMOTE")
+    pf.add_argument("--rebind", action="store_true")
+    pf.set_defaults(func=cmd_port)
+    pr = port_sub.add_parser("reverse")
+    pr.add_argument("guest_port", type=int, metavar="GUEST_PORT")
+    pr.add_argument("host_port", metavar="HOST_PORT")
+    pr.add_argument("--rebind", action="store_true")
+    pr.set_defaults(func=cmd_port)
+    prem = port_sub.add_parser("remove")
+    prem.add_argument("direction", choices=("forward", "reverse"))
+    prem.add_argument("port", type=int)
+    prem.set_defaults(func=cmd_port)
+    plist = port_sub.add_parser("list")
+    plist.set_defaults(func=cmd_port)
+    pclear = port_sub.add_parser("clear")
+    pclear_scope = pclear.add_mutually_exclusive_group()
+    pclear_scope.add_argument("--forwards-only", action="store_true")
+    pclear_scope.add_argument("--reverse-only", action="store_true")
+    pclear.set_defaults(func=cmd_port)
+    prec = port_sub.add_parser("reconcile")
+    prec.set_defaults(func=cmd_port)
+
+    s = sub.add_parser("jdwp", help="manage JDWP debug app configuration and debugger sessions")
+    jdwp_sub = s.add_subparsers(dest="jdwp_action", required=True)
+    jdwp_sub.add_parser("list").set_defaults(func=cmd_jdwp)
+    jset = jdwp_sub.add_parser("set", aliases=["set-debug-app"])
+    jset.add_argument("package")
+    jset.add_argument("--no-wait", action="store_true")
+    jset.add_argument("--persistent", action="store_true")
+    jset.set_defaults(func=cmd_jdwp)
+    jdwp_sub.add_parser("clear", aliases=["clear-debug-app"]).set_defaults(func=cmd_jdwp)
+    jatt = jdwp_sub.add_parser("attach")
+    jatt.add_argument("target", metavar="PACKAGE_OR_PID")
+    jatt.add_argument("--local-port", type=int, required=True, metavar="PORT")
+    jatt.add_argument("--wait", action="store_true")
+    jatt.set_defaults(func=cmd_jdwp)
+    jdet = jdwp_sub.add_parser("detach")
+    jdet.add_argument("--session-id")
+    jdet.add_argument("--local-port", type=int)
+    jdet.add_argument("--keep-debug-app", action="store_true")
+    jdet.set_defaults(func=cmd_jdwp)
+
+    s = sub.add_parser("network", help="host-side network conditioning profiles (zero guest footprint)")
+    net_sub = s.add_subparsers(dest="network_action", required=True)
+    nprof = net_sub.add_parser("profile")
+    nprof.add_argument("profile", choices=_NETWORK_PROFILE_CHOICES)
+    nprof.add_argument("--delay-ms", type=int, default=None)
+    nprof.add_argument("--jitter-ms", type=int, default=None)
+    nprof.add_argument("--loss-pct", type=float, default=None)
+    nprof.add_argument("--rate-kbps", type=int, default=None)
+    nprof.add_argument("--burst-bytes", type=int, default=None)
+    nprof.add_argument("--tbf-latency-ms", type=int, default=None)
+    nprof.add_argument("--offline", action="store_true")
+    nprof.add_argument("--interface", default="auto")
+    nprof.set_defaults(func=cmd_network)
+    nstat = net_sub.add_parser("status")
+    nstat.add_argument("--interface", default="auto")
+    nstat.set_defaults(func=cmd_network)
+    nclr = net_sub.add_parser("clear")
+    nclr.add_argument("--interface", default="auto")
+    nclr.set_defaults(func=cmd_network)
+    net_sub.add_parser("reconcile").set_defaults(func=cmd_network)
+
+    s = sub.add_parser("test", help="run Android instrumentation test suites")
+    test_sub = s.add_subparsers(dest="test_action", required=True)
+    tinst = test_sub.add_parser("instrument")
+    tinst.add_argument("app_apk", metavar="APP_APK")
+    tinst.add_argument("test_apk", metavar="TEST_APK")
+    tinst.add_argument("--runner", metavar="COMPONENT")
+    tinst.add_argument("--arg", dest="test_args", action="append", default=[], metavar="K=V")
+    tinst.add_argument("--snapshot", metavar="NAME")
+    tinst.add_argument("--junit-out", metavar="PATH")
+    tinst.add_argument("--artifacts-dir", metavar="DIR")
+    tinst.add_argument("--timeout", dest="timeout_seconds", type=int, default=600)
+    tinst.set_defaults(func=cmd_test_instrument)
+
+    s = sub.add_parser("capture", help="zero-footprint host-side packet capture (PCAP)")
+    cap_sub = s.add_subparsers(dest="capture_action", required=True)
+    cstart = cap_sub.add_parser("start")
+    cstart.add_argument("--bpf", default=None)
+    cstart.add_argument("--filter", default=None)
+    cstart.add_argument(
+        "--duration-sec",
+        type=int,
+        default=60,
+        help=f"maximum capture duration in seconds (1..{MAX_CAPTURE_DURATION_SECONDS})",
+    )
+    cstart.add_argument(
+        "--max-mb",
+        type=int,
+        default=64,
+        help=f"maximum capture size in MiB (1..{MAX_CAPTURE_MB})",
+    )
+    cstart.add_argument("--interface", default="auto")
+    cstart.set_defaults(func=cmd_capture)
+    cstop = cap_sub.add_parser("stop")
+    cstop.add_argument("--capture-id", default=None)
+    cstop.add_argument("--out", metavar="FILE.pcap", default=None)
+    cstop.add_argument("--purge", action="store_true")
+    cstop.add_argument("--keep-engine", action="store_true")
+    cstop.set_defaults(func=cmd_capture)
+    cap_sub.add_parser("status").set_defaults(func=cmd_capture)
+    cpurge = cap_sub.add_parser("purge")
+    cpurge.add_argument("--capture-id", default=None)
+    cpurge.set_defaults(func=cmd_capture)
+
+    s = sub.add_parser("inspect", help="reversible security inspection session and system CA overlay")
+    insp_sub = s.add_subparsers(dest="inspect_action", required=True)
+    insp_sub.add_parser("status").set_defaults(func=cmd_inspect)
+    icai = insp_sub.add_parser("ca-install")
+    icai.add_argument("cert", metavar="CERT.pem")
+    icai.add_argument("--no-propagate", action="store_true")
+    icai.set_defaults(func=cmd_inspect)
+    insp_sub.add_parser("ca-list").set_defaults(func=cmd_inspect)
+    icac = insp_sub.add_parser("ca-clear")
+    icac.add_argument("--cert", default=None, metavar="ID_OR_SHA256")
+    icac.add_argument("--restart", action="store_true")
+    icac.set_defaults(func=cmd_inspect)
+    insp_sub.add_parser("cleanup").set_defaults(func=cmd_inspect)
     s = sub.add_parser("hide", help="environment hiding policy")
     hid = s.add_subparsers(required=True)
     hd = hid.add_parser("deploy")
@@ -4672,15 +6469,20 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("ota", help="OTA operations")
     ota = s.add_subparsers(required=True)
     om = ota.add_parser("make")
-    om.add_argument("--version", default="0.1.0")
+    om.add_argument("--version", default=__version__)
+    om.add_argument("--channel", default=DEFAULT_OTA_CHANNEL)
+    om.add_argument("--min-runtime-schema", type=int, default=DEFAULT_MIN_RUNTIME_SCHEMA)
+    om.add_argument("--signing-key-file", metavar="PATH", help="sign with an Ed25519 key file")
     om.set_defaults(func=cmd_ota_make)
     oi = ota.add_parser("install-bundle")
     oi.add_argument("bundle")
+    oi.add_argument("--pubkey", metavar="BASE64", help="verify using this Ed25519 public key")
+    oi.add_argument("--require-signature", action="store_true")
     oi.set_defaults(func=cmd_ota_install_bundle)
     oc = ota.add_parser("check")
     oc.set_defaults(func=cmd_ota_check)
     oa = ota.add_parser("apply")
-    oa.add_argument("--channel", default="stable")
+    oa.add_argument("--channel", default=DEFAULT_OTA_CHANNEL)
     oa.set_defaults(func=cmd_ota_apply)
 
     s = sub.add_parser("mcp-config", help="print MCP server config")
@@ -4695,14 +6497,20 @@ _READ_ONLY_INSTANCE_COMMANDS = frozenset({
     "cmd_google_services_registry",
     "cmd_logs",
     "cmd_view",
+    "cmd_screenshot",
+    "cmd_ui_dump",
     "cmd_status",
     "cmd_daemon_health",
     "cmd_location_list",
     "cmd_location_status",
     "cmd_automation_plan",
+    "cmd_ota_check",
     "cmd_hide_overlay_status",
     "cmd_device_keybox_status",
     "cmd_mcp_config",
+    "cmd_app_list",
+    "cmd_app_info",
+    "cmd_logcat",
 })
 
 
@@ -4713,6 +6521,22 @@ def _command_mutates_instance(args: argparse.Namespace) -> bool:
         return False
     handler_name = getattr(getattr(args, "func", None), "__name__", "")
     if handler_name in _READ_ONLY_INSTANCE_COMMANDS:
+        return False
+    if handler_name == "cmd_ui_action" and args.ui_op in _UI_READ_ACTIONS:
+        return False
+    if handler_name == "cmd_automation_job" and args.job_action in {"list", "status"}:
+        return False
+    if handler_name == "cmd_snapshot" and args.snapshot_action == "list":
+        return False
+    if handler_name == "cmd_port" and args.port_action == "list":
+        return False
+    if handler_name == "cmd_jdwp" and args.jdwp_action == "list":
+        return False
+    if handler_name == "cmd_network" and args.network_action == "status":
+        return False
+    if handler_name == "cmd_capture" and args.capture_action == "status":
+        return False
+    if handler_name == "cmd_inspect" and args.inspect_action in {"status", "ca-list"}:
         return False
     if handler_name in {"cmd_up", "cmd_delete"} and bool(getattr(args, "dry_run", False)):
         return False
@@ -4772,13 +6596,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         args.instance_name = select_instance_name(args.instance)
         unresolved = args.top_command in {
             "build",
+            "console",
+            "fleet",
             "init",
             "install-runtime",
             "package-release",
             "verify-release",
         }
         listing = args.top_command == "instance" and args.instance_command == "list"
-        if not unresolved and not listing:
+        project_view = args.top_command == "view" and args.web
+        if not unresolved and not listing and not project_view:
             args.context, args.config, args.lease = resolve_instance(
                 args.instance_name,
                 project_root=args.project_root,
@@ -4807,7 +6634,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     print_json(blocked)
                     return 1
                 if not bool(getattr(args, "dry_run", False)):
-                    runtime(args).migrate_legacy_token_state()
+                    manager = runtime(args)
+                    if args.top_command not in {"up", "snapshot", "storage"}:
+                        SnapshotStore.assert_runtime_mutation_allowed(manager)
+                    manager.migrate_legacy_token_state()
                 return int(args.func(args))
         return int(args.func(args))
     except InstanceError as exc:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the JVM-only ProxyStateStore transaction and recovery contracts."""
+"""Run JVM-only daemon admission and proxy transaction/recovery contracts."""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,13 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DAEMON = ROOT / "daemon"
-TEST_CLASS = "dev.xenoid.daemon.ProxyStateStoreTest"
+TEST_CLASSES = (
+    "dev.xenoid.daemon.ProxyStateStoreTest",
+    "dev.xenoid.daemon.CloneAdoptionManagerTest",
+    "dev.xenoid.daemon.JsonRequestTest",
+    "dev.xenoid.daemon.DaemonHttpServerTest",
+    "dev.xenoid.daemon.HidePolicyTest",
+)
 sys.path.insert(0, str(ROOT / "src"))
 from xenoid.process import run_bounded  # noqa: E402
 
@@ -33,7 +39,7 @@ def main() -> int:
                 {
                     "ok": False,
                     "error": "gradle_unavailable",
-                    "testClass": TEST_CLASS,
+                    "testClasses": TEST_CLASSES,
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -46,8 +52,7 @@ def main() -> int:
             "--no-daemon",
             "--console=plain",
             ":app:testDebugUnitTest",
-            "--tests",
-            TEST_CLASS,
+            *(argument for name in TEST_CLASSES for argument in ("--tests", name)),
         ],
         cwd=DAEMON,
         deadline=time.monotonic() + 300.0,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import selectors
+import socket
 import stat
 import subprocess
 import time
@@ -29,10 +30,12 @@ KEYBOX_MUTATION_TIMEOUT_SECONDS = 180.0
 DAEMON_TRANSPORT_SCHEMA = "dev.xenoid.daemon-transport/v1"
 DAEMON_BOOTSTRAP_SCHEMA = "dev.xenoid.daemon-bootstrap/v1"
 GOOGLE_IDENTITY_SCHEMA = "dev.xenoid.google-identity/v1"
+INSPECTION_STATUS_SCHEMA = "dev.xenoid.inspection-status/v1"
 DAEMON_TOKEN_PATH = "/data/data/dev.xenoid.daemon/files/daemon.token"
 DAEMON_APP_DATA_PATH = "/data/data/dev.xenoid.daemon"
 BOOTSTRAP_POLL_TIMEOUT_SECONDS = 240.0
 BOOTSTRAP_WORKER_TIMEOUT_MS = 230_000
+_CONTAINER_ID_CACHE_TTL_SECONDS = 2.0
 _TOKEN_PATTERN = re.compile(r"[0-9a-f]{32}")
 _RUNTIME_EPOCH_PATTERN = re.compile(r"[0-9a-f]{64}")
 _SAFE_CODE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -737,6 +740,7 @@ class DaemonClient:
         self._docker_argv = tuple(str(part) for part in docker_argv)
         self._token: Optional[bytearray] = None
         self._token_container_id: Optional[str] = None
+        self._token_verified_monotonic = 0.0
 
     def __del__(self) -> None:
         self._clear_token()
@@ -748,6 +752,7 @@ class DaemonClient:
                 token[index] = 0
         self._token = None
         self._token_container_id = None
+        self._token_verified_monotonic = 0.0
 
     def _engine_metadata(
         self,
@@ -918,7 +923,17 @@ class DaemonClient:
         timeout: float = 5.0,
     ) -> Optional[str]:
         """Read and cache the app-private token only for the observed container."""
-        deadline = time.monotonic() + max(0.0, timeout)
+        now = time.monotonic()
+        deadline = now + max(0.0, timeout)
+        if timeout <= 0:
+            return None
+        if (
+            not force
+            and self._token is not None
+            and self._token_container_id is not None
+            and 0 <= now - self._token_verified_monotonic < _CONTAINER_ID_CACHE_TTL_SECONDS
+        ):
+            return self._token.decode("ascii")
 
         def remaining() -> float:
             return max(0.0, deadline - time.monotonic())
@@ -935,6 +950,7 @@ class DaemonClient:
             and self._token is not None
             and self._token_container_id == container_id
         ):
+            self._token_verified_monotonic = time.monotonic()
             return self._token.decode("ascii")
         self._clear_token()
 
@@ -1009,6 +1025,7 @@ class DaemonClient:
             return None
         self._token = secret
         self._token_container_id = container_id
+        self._token_verified_monotonic = time.monotonic()
         return secret.decode("ascii")
 
     def _get_token(
@@ -1075,9 +1092,13 @@ class DaemonClient:
                     exc.close()
                     continue
                 if exc.code == 401:
+                    self._clear_token()
                     exc.close()
                     return _proxy_failure("daemon_unauthorized", 401)
-                raw = exc.read(PROXY_MAX_RESPONSE_BYTES + 1)
+                try:
+                    raw = exc.read(PROXY_MAX_RESPONSE_BYTES + 1)
+                finally:
+                    exc.close()
                 if len(raw) > PROXY_MAX_RESPONSE_BYTES:
                     return _proxy_failure("response_too_large", exc.code)
                 try:
@@ -1089,6 +1110,7 @@ class DaemonClient:
                     exc.code,
                 )
             except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                self._clear_token()
                 return _proxy_failure("daemon_unreachable")
         return _proxy_failure("daemon_unauthorized")
 
@@ -1308,6 +1330,7 @@ class DaemonClient:
                     exc.close()
                     continue
                 if exc.code == 401:
+                    self._clear_token()
                     exc.close()
                     return _proxy_failure("daemon_unauthorized", 401)
                 try:
@@ -1325,6 +1348,7 @@ class DaemonClient:
                     exc.code,
                 )
             except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                self._clear_token()
                 return _proxy_failure("daemon_unreachable")
         return _proxy_failure("daemon_unauthorized")
 
@@ -1482,6 +1506,31 @@ class DaemonClient:
     def location_stage(self, request: dict[str, Any]) -> dict[str, Any]:
         return self.request("POST", "/location/stage", request, timeout=120)
 
+    def location_set_coords(
+        self,
+        latitude: float,
+        longitude: float,
+        altitude_m: float = 0.0,
+        accuracy_m: float = 5.0,
+        *,
+        country_code: str = "",
+        profile_digest: str = "",
+    ) -> dict[str, Any]:
+        for value in (latitude, longitude, altitude_m, accuracy_m):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return {"ok": False, "error": "location_coords_invalid"}
+        body: dict[str, Any] = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "altitudeM": altitude_m,
+            "accuracyM": accuracy_m,
+        }
+        if country_code:
+            body["countryCode"] = country_code
+        if profile_digest:
+            body["profileDigest"] = profile_digest
+        return self.request("POST", "/location/coords", body, timeout=30)
+
     def location_verify(self, profile_digest: str, runtime_epoch: str) -> dict[str, Any]:
         return self.request(
             "POST",
@@ -1637,6 +1686,29 @@ class DaemonClient:
             )
         )
 
+    def google_identity_online_checkin(
+        self,
+        previous_gsf_sha256: str = "",
+        timeout_ms: int = 60000,
+        timeout: Optional[float] = 75.0,
+    ) -> dict[str, Any]:
+        if (
+            not isinstance(previous_gsf_sha256, str)
+            or (previous_gsf_sha256 and _KEYBOX_SHA256.fullmatch(previous_gsf_sha256) is None)
+            or isinstance(timeout_ms, bool)
+            or not isinstance(timeout_ms, int)
+            or not 1000 <= timeout_ms <= 120000
+        ):
+            return _google_identity_failure("invalid_request")
+        return _validated_google_identity(
+            self.request(
+                "POST",
+                "/google-identity/online-checkin",
+                {"previousGsfSha256": previous_gsf_sha256, "timeoutMs": timeout_ms},
+                timeout=timeout,
+            )
+        )
+
     def frida_start(self, port: int = 27042) -> dict[str, Any]:
         return self.request("POST", "/frida/start", {"port": port}, timeout=90)
 
@@ -1645,6 +1717,28 @@ class DaemonClient:
 
     def frida_status(self) -> dict[str, Any]:
         return self.request("GET", "/frida/status")
+
+    def inspection_status(self, timeout: Optional[float] = None) -> dict[str, Any]:
+        value = self.request("GET", "/inspect/status", timeout=timeout)
+        flags = ("inspectionClean", "processesActive", "artifactsPresent", "caOverlayPresent", "restartRequired")
+        if (
+            isinstance(value, dict)
+            and value.get("schema") == INSPECTION_STATUS_SCHEMA
+            and value.get("ok") is True
+            and all(isinstance(value.get(name), bool) for name in flags)
+            and value["inspectionClean"] == (not any(value[name] for name in flags[1:]))
+        ):
+            return {
+                "ok": True,
+                "schema": INSPECTION_STATUS_SCHEMA,
+                **{name: value[name] for name in flags},
+            }
+        return {
+            "ok": False,
+            "schema": INSPECTION_STATUS_SCHEMA,
+            "inspectionClean": False,
+            "error": "inspection_status_unavailable",
+        }
 
     def profile_helper_status(self) -> dict[str, Any]:
         return self.request("GET", "/profile/helper/status")
@@ -1670,11 +1764,178 @@ class DaemonClient:
         script = Path(script_path).read_text()
         return self.request("POST", "/automation/run", {"language": "js", "script": script, "name": Path(script_path).name}, timeout=35)
 
+    def screenshot(
+        self,
+        max_size: int = 1080,
+        fmt: str = "png",
+        quality: int = 85,
+    ) -> bytes:
+        if (
+            isinstance(max_size, bool) or not isinstance(max_size, int)
+            or not 64 <= max_size <= 3120
+            or fmt not in ("png", "jpeg")
+            or isinstance(quality, bool) or not isinstance(quality, int)
+            or not 1 <= quality <= 100
+        ):
+            raise InstanceError("invalid_request", "invalid screenshot options")
+        payload = json.dumps({
+            "maxSize": max_size,
+            "format": fmt,
+            "quality": quality,
+        }, separators=(",", ":")).encode("ascii")
+        for attempt in range(2):
+            token = self._get_token(force=attempt > 0, timeout=self.timeout)
+            request = urllib.request.Request(
+                self.base + "/screen/screenshot",
+                data=payload,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "image/png, image/jpeg",
+                    "X-Xenoid-Token": token or "",
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=bounded_timeout(self.timeout)) as response:
+                    content_type = response.headers.get_content_type()
+                    raw = response.read(4 * 1024 * 1024 + 1)
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if exc.code == 401 and attempt == 0:
+                    self._clear_token()
+                    continue
+                raise InstanceError("screenshot_failed", f"daemon returned HTTP {exc.code}") from None
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise InstanceError("daemon_unreachable") from exc
+            if len(raw) > 4 * 1024 * 1024:
+                raise InstanceError("response_too_large", "screenshot exceeds 4 MiB")
+            valid = (
+                content_type == "image/png" and raw.startswith(b"\x89PNG\r\n\x1a\n")
+                if fmt == "png"
+                else content_type == "image/jpeg" and raw.startswith(b"\xff\xd8\xff")
+            )
+            if not valid:
+                raise InstanceError("daemon_response_invalid", "invalid screenshot payload")
+            return raw
+        raise InstanceError("daemon_unauthorized")
+
+    def _open_raw_socket(self, path: str, body: Optional[dict[str, Any]]) -> socket.socket:
+        if path not in ("/stream/raw", "/input/raw"):
+            raise InstanceError("invalid_request")
+        payload = (
+            b""
+            if body is None
+            else json.dumps(body, separators=(",", ":")).encode("ascii")
+        )
+        unavailable = "stream_unavailable" if path == "/stream/raw" else "input_unavailable"
+        request_path = path.encode("ascii")
+        for attempt in range(2):
+            token = self._get_token(force=attempt > 0, timeout=self.timeout)
+            connection = socket.create_connection(
+                ("127.0.0.1", self._lease.host_daemon_port),
+                timeout=bounded_timeout(self.timeout),
+            )
+            try:
+                content_type = b"Content-Type: application/json\r\n" if payload else b""
+                connection.sendall(
+                    b"POST " + request_path + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    + content_type + b"Accept: application/octet-stream\r\n"
+                    + f"X-Xenoid-Token: {token or ''}\r\n".encode("ascii")
+                    + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + payload
+                )
+                header = bytearray()
+                while not header.endswith(b"\r\n\r\n"):
+                    if len(header) >= 8192:
+                        raise InstanceError("daemon_response_invalid", "raw headers too large")
+                    chunk = connection.recv(1)
+                    if not chunk:
+                        raise InstanceError(unavailable, "raw socket closed during handshake")
+                    header.extend(chunk)
+                lines = bytes(header[:-4]).split(b"\r\n")
+                parts = lines[0].split(b" ", 2)
+                if len(parts) < 2 or not parts[1].isdigit():
+                    raise InstanceError("daemon_response_invalid")
+                status = int(parts[1])
+                if status == 401 and attempt == 0:
+                    connection.close()
+                    self._clear_token()
+                    continue
+                if status != 200:
+                    raise InstanceError(unavailable, f"daemon returned HTTP {status}")
+                connection.settimeout(30.0)
+                return connection
+            except Exception:
+                connection.close()
+                raise
+        raise InstanceError("daemon_unauthorized")
+
+    def open_stream(self, query: str = "") -> socket.socket:
+        if (
+            not isinstance(query, str) or len(query) > 1024
+            or re.fullmatch(r"[A-Za-z0-9=&%._-]*", query) is None
+        ):
+            raise InstanceError("invalid_request", "invalid stream query")
+        return self._open_raw_socket("/stream/raw", {"query": query})
+
+    def open_input(self) -> socket.socket:
+        return self._open_raw_socket("/input/raw", None)
+
+    def input_pointer(self, kind: str, slot: int, x: int, y: int, pressure: int = 50) -> dict[str, Any]:
+        if kind not in ("down", "move", "up") or not 0 <= slot < 10:
+            raise InstanceError("invalid_request", "invalid pointer slot")
+        body: dict[str, Any] = {"kind": kind, "slot": slot}
+        if kind != "up":
+            body.update({"x": x, "y": y, "pressure": pressure})
+        return self.request("POST", "/input/pointer", body, timeout=15)
+
     def tap(self, x: int, y: int) -> dict[str, Any]:
         return self.request("POST", "/input/tap", {"x": x, "y": y})
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> dict[str, Any]:
         return self.request("POST", "/input/swipe", {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "durationMs": duration_ms})
+
+    def longpress(self, x: int, y: int, duration_ms: int = 800) -> dict[str, Any]:
+        return self.request("POST", "/input/gesture", {"kind": "longpress", "x": x, "y": y, "durationMs": duration_ms}, timeout=60)
+
+    def pinch(self, cx: int, cy: int, start_radius: int, end_radius: int, duration_ms: int = 400) -> dict[str, Any]:
+        return self.request("POST", "/input/gesture", {
+            "kind": "pinch", "cx": cx, "cy": cy,
+            "startRadius": start_radius, "endRadius": end_radius,
+            "durationMs": duration_ms,
+        }, timeout=60)
+
+    def input_key(self, key_code: int) -> dict[str, Any]:
+        return self.request("POST", "/input/key", {"keyCode": key_code}, timeout=15)
+
+    def input_text(self, text: str) -> dict[str, Any]:
+        return self.request("POST", "/input/text", {"text": text}, timeout=20)
+
+    def ui_hierarchy(self, timeout: Optional[float] = None) -> dict[str, Any]:
+        return self.request("GET", "/ui/hierarchy", timeout=timeout or 15.0)
+
+    def ui_action(self, request: dict[str, Any], timeout: Optional[float] = None) -> dict[str, Any]:
+        return self.request("POST", "/ui/action", request, timeout=timeout or 35.0)
+
+    def automation_job_start(self, name: str, script: str, timeout_ms: int = 1800000) -> dict[str, Any]:
+        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or not 1000 <= timeout_ms <= 1800000:
+            return {"ok": False, "error": "invalid_request"}
+        return self.request("POST", "/automation/jobs", {
+            "name": name, "script": script, "timeoutMs": timeout_ms,
+        }, timeout=15.0)
+
+    def automation_job_status(self, job_id: str) -> dict[str, Any]:
+        if re.fullmatch(r"[0-9a-f]{32}", job_id) is None:
+            return {"ok": False, "error": "invalid_request"}
+        return self.request("GET", f"/automation/jobs/{job_id}", timeout=15.0)
+
+    def automation_job_cancel(self, job_id: str) -> dict[str, Any]:
+        if re.fullmatch(r"[0-9a-f]{32}", job_id) is None:
+            return {"ok": False, "error": "invalid_request"}
+        return self.request("POST", f"/automation/jobs/{job_id}/cancel", timeout=15.0)
+
+    def automation_jobs(self) -> dict[str, Any]:
+        return self.request("GET", "/automation/jobs", timeout=15.0)
 
     def app_install(self, path: str) -> dict[str, Any]:
         return self.request("POST", "/app/install", {"path": path}, timeout=120)

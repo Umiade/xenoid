@@ -33,6 +33,11 @@ KMOD_PROBES = (
     "security_netlink_send",
     "binder_transaction",
     "vfs_statfs",
+    "iterate_dir",
+    "meminfo_proc_show",
+    "show_interrupts",
+    "int_seq_next",
+    "show_softirqs",
 )
 EBPF_LINKS = ("path", "selinuxPermission", "unameEntry", "unameReturn")
 EBPF_MAPS = ("denyCount", "policyIdentity")
@@ -271,6 +276,8 @@ printf 'bpfLsmSha256=%s\n' "$(if [ -r /sys/kernel/security/lsm ]; then cat /sys/
             (
                 "native/xenoid-kmod/Makefile",
                 "native/xenoid-kmod/xenoid_kmod.c",
+                "native/xenoid-kmod/xenoid_telemetry.h",
+                "native/xenoid-kmod/xenoid_dirent.h",
             )
         )
         ebpf_source = self._source_digest(
@@ -370,6 +377,7 @@ printf 'bpfLsmSha256=%s\n' "$(if [ -r /sys/kernel/security/lsm ]; then cat /sys/
             cancelled=getattr(self.runtime, "cancellation_event", None),
             env=environment,
             project_root=self.project_root,
+            known_values=(capability,) if capability else (),
         )
         result = self._last_json(proc.stdout_tail or "")
         if proc.state == "timed_out":
@@ -432,7 +440,7 @@ if [ "${#digest}" -ne 64 ] || [ "${#artifact}" -ne 64 ] || [ "${#build_id}" -ne 
 if [ "$digest" = invalid ]; then printf '{"ok":false,"loaded":true,"digest":null,"artifactSha256":null,"buildId":null,"probes":[]}\n'; exit 0; fi
 test -r /sys/fs/selinux/enforce
 test -r /sys/fs/selinux/policyvers
-printf '{"ok":true,"loaded":true,"digest":"%s","artifactSha256":"%s","buildId":"%s","probes":["security_socket_create","security_netlink_send","binder_transaction","vfs_statfs"]}\n' "$digest" "$artifact" "$build_id"
+printf '{"ok":true,"loaded":true,"digest":"%s","artifactSha256":"%s","buildId":"%s","probes":["security_socket_create","security_netlink_send","binder_transaction","vfs_statfs","iterate_dir","meminfo_proc_show","show_interrupts","int_seq_next","show_softirqs"]}\n' "$digest" "$artifact" "$build_id"
 '''
         proc = self.runtime._engine_host_shell(script, timeout=30)
         data = self._last_json(proc.stdout or "")
@@ -939,6 +947,7 @@ base64 < "$p"
         return kmod, ebpf, current
 
     def _status_locked(self) -> dict[str, Any]:
+        inputs = None
         try:
             inputs = self.inputs()
             inventory = self._runtime_inventory()
@@ -991,12 +1000,12 @@ base64 < "$p"
             return {
                 "ok": False,
                 "scope": "engine-host",
-                "engineId": None,
-                "expectedDigest": None,
+                "engineId": inputs.engine_id if inputs is not None else None,
+                "expectedDigest": inputs.expected_digest if inputs is not None else None,
                 "currentDigest": None,
                 "reused": False,
                 "replacementRequired": True,
-                "maintenanceRequired": False,
+                "maintenanceRequired": inputs is not None,
                 "siblingRuntimeActive": False,
                 "activeRuntimeCount": 0,
                 "runtimeInventoryDigest": None,
@@ -2005,7 +2014,12 @@ fi
                 if expected_digest is not None and expected_digest != inputs.expected_digest:
                     raise SharedProtectionError("shared_protection_inputs_changed")
                 inventory = self._runtime_inventory()
-                previous = self._read_record()
+                try:
+                    previous = self._read_record()
+                except SharedProtectionError as exc:
+                    if exc.code != "shared_protection_state_invalid":
+                        raise
+                    previous = None
                 kmod, ebpf, current = self._observe(inputs)
                 if (
                     previous is None

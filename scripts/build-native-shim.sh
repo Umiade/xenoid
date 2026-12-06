@@ -11,5 +11,5 @@ NDK="$(xenoid_ndk_require "$SDK")" || exit 127
 BIN="$(xenoid_ndk_tool "$NDK" "$TOOL")" || { echo "$TOOL not found in $NDK" >&2; exit 127; }
 CFLAGS="-shared -fPIC -O2 -Wall -Wextra -fstack-protector-strong -D_FORTIFY_SOURCE=2"
 case "$MODE" in stable) ;; prop) CFLAGS="$CFLAGS -DXENOID_ENABLE_PROPERTY_GET";; *) echo bad mode >&2; exit 2;; esac
-"$BIN" $CFLAGS -o "$OUT" "$ROOT/native/xenoid-shim/xenoid_shim.c" -ldl
+"$BIN" $CFLAGS -o "$OUT" "$ROOT/native/xenoid-shim/xenoid_shim.c" "$ROOT/native/xenoid-hide/xenoid_policy.c" -ldl
 echo "$OUT"

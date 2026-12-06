@@ -180,6 +180,7 @@ uid_t xenoid_test_getuid(void) { return 10000; }
                 "-DXENOID_COMBINED_SHIM",
                 "-Dgetuid=xenoid_test_getuid",
                 str(ROOT / "native/xenoid-shim/xenoid_shim.c"),
+                str(ROOT / "native/xenoid-hide/xenoid_policy.c"),
                 str(ROOT / "native/xenoid-zygote/xenoid_zygote.c"),
                 str(uid_c),
                 "-o",

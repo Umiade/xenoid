@@ -16,6 +16,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from xenoid.sensitive import SensitiveByteScanner
+from xenoid import ota
+import tempfile
 
 RELEASE_SCHEMA = "dev.xenoid.release/v1"
 VERIFY_SCHEMA = "dev.xenoid.release-verification/v1"
@@ -44,6 +46,16 @@ _REQUIRED = {
     "src/xenoid/process.py",
     "src/xenoid/doctor.py",
     "src/xenoid/live_observe.py",
+    "src/xenoid/ota.py",
+    "src/xenoid/research.py",
+    "src/xenoid/instrumentation.py",
+    "src/xenoid/snapshots.py",
+    "src/xenoid/fleet.py",
+    "src/xenoid/web/index.html",
+    "src/xenoid/web/app.js",
+    "src/xenoid/web/styles.css",
+    "scripts/xenoid-research-helper.sh",
+    "scripts/xenoid-snapshot-helper.sh",
     "scripts/verify.sh",
     "scripts/ci.sh",
     "scripts/audit-sensitive-data.py",
@@ -62,6 +74,16 @@ _REQUIRED = {
 }
 _ARTIFACT_PAIRS = {
     "artifacts/xenoid-daemon.apk": "daemon/app/build/outputs/apk/debug/app-debug.apk",
+    "artifacts/xenoid-streamer.jar": "native/xenoid-streamer/xenoid-streamer.jar",
+    "artifacts/audio.primary.raven.so": "native/xenoid-audiohal/audio.primary.raven.so",
+    "artifacts/audio_policy_configuration.xml": "runtime/redroid/audio_policy_configuration.xml",
+    "artifacts/media_codecs_raven.xml": "runtime/redroid/media_codecs_raven.xml",
+    "artifacts/android.hardware.gnss-service.raven": "native/xenoid-gnsshal/android.hardware.gnss-service.raven",
+    "artifacts/android.hardware.gnss.IGnss.xml": "native/xenoid-gnsshal/android.hardware.gnss.IGnss.xml",
+    "artifacts/android.hardware.gnss-service.raven.rc": "native/xenoid-gnsshal/android.hardware.gnss-service.raven.rc",
+    "artifacts/android.hardware.biometrics.fingerprint-service.raven": "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven",
+    "artifacts/android.hardware.biometrics.fingerprint.IFingerprint.xml": "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint.IFingerprint.xml",
+    "artifacts/android.hardware.biometrics.fingerprint-service.raven.rc": "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven.rc",
     "artifacts/xenoid-input": "native/xenoid-input/xenoid-input",
     "artifacts/xenoid-hide-helper": "native/xenoid-hide/xenoid-hide",
     "artifacts/xenoid-profile-helper": "native/xenoid-profile/xenoid-profile",
@@ -217,70 +239,23 @@ def _zip_private_content(data: bytes | None) -> bool:
 
 
 def _ota_payloads_valid(data: bytes | None) -> bool:
-    if data is None:
+    if data is None or not data or len(data) > _MAX_OTA_BYTES:
         return False
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-            members = {
-                member.name: member
-                for member in archive.getmembers()
-                if member.isfile()
-            }
-            manifest_names = [
-                name for name in members if name.endswith("/manifest.json")
-            ]
-            if len(manifest_names) != 1:
-                return False
-            root = manifest_names[0].rsplit("/", 1)[0]
-            stream = archive.extractfile(members[manifest_names[0]])
-            manifest_bytes = stream.read() if stream is not None else b""
-            manifest = json.loads(manifest_bytes) if manifest_bytes else None
-            if (
-                not isinstance(manifest, dict)
-                or manifest.get("schema") != "dev.xenoid.ota/v1"
-            ):
-                return False
-            payloads = manifest.get("payloads")
-            expected_paths = {
-                "daemonApk": "payload/xenoid-daemon.apk",
-                "inputHelper": "payload/xenoid-input",
-                "hideHelper": "payload/xenoid-hide-helper",
-                "profileHelper": "payload/xenoid-profile-helper",
-                "netctlHelper": "payload/xenoid-netctl",
-            }
-            if manifest.get("apply") != list(expected_paths):
-                return False
-            expected_members = {manifest_names[0]} | {
-                f"{root}/{relative}" for relative in expected_paths.values()
-            }
-            if set(members) != expected_members:
-                return False
-            if _canonical_json(manifest) != manifest_bytes:
-                return False
-            if not isinstance(payloads, dict) or set(payloads) != set(expected_paths):
-                return False
-            for key, relative in expected_paths.items():
-                value = payloads.get(key)
-                if not isinstance(value, dict) or value.get("path") != relative:
-                    return False
-                expected = value.get("sha256")
-                member = members.get(f"{root}/{relative}")
-                payload_stream = (
-                    archive.extractfile(member) if member is not None else None
+        # Reuse the production verifier; never maintain a weaker release parser.
+        with tempfile.TemporaryDirectory(prefix="xenoid-release-ota-") as directory:
+            bundle = Path(directory) / "bundle.tar.gz"
+            bundle.write_bytes(data)
+            report = ota.verify_ota_bundle(
+                bundle, require_all_targets=True, check_sensitive=True,
+            )
+            with tarfile.open(bundle, "r:gz") as archive:
+                stream = archive.extractfile(report["root"] + "/manifest.json")
+                return stream is not None and stream.read(ota.MAX_OTA_MANIFEST_BYTES + 1) == (
+                    ota.canonical_manifest_bytes(report["manifest"]) + b"\n"
                 )
-                if payload_stream is None or not isinstance(expected, str):
-                    return False
-                payload = payload_stream.read()
-                scanner = SensitiveByteScanner()
-                scanner.feed(payload)
-                if (
-                    scanner.findings
-                    or hashlib.sha256(payload).hexdigest() != expected
-                ):
-                    return False
     except (OSError, ValueError, tarfile.TarError):
         return False
-    return True
 
 
 
@@ -711,6 +686,13 @@ def verify(archive: Path) -> dict[str, Any]:
         "artifacts/android.hardware.sensors.ISensors.xml",
         "artifacts/android.hardware.camera.provider.ICameraProvider.xml",
         "artifacts/media_profiles_V1_0.xml",
+        "artifacts/xenoid-streamer.jar",
+        "artifacts/audio_policy_configuration.xml",
+        "artifacts/media_codecs_raven.xml",
+        "artifacts/android.hardware.gnss.IGnss.xml",
+        "artifacts/android.hardware.gnss-service.raven.rc",
+        "artifacts/android.hardware.biometrics.fingerprint.IFingerprint.xml",
+        "artifacts/android.hardware.biometrics.fingerprint-service.raven.rc",
     }
     elf_aliases = set(_ARTIFACT_PAIRS) - non_elf_aliases
     _check(

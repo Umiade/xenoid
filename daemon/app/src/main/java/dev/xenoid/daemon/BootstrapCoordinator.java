@@ -15,7 +15,6 @@ import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
@@ -29,6 +28,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntFunction;
+import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
 /** Serialized, bounded owner of daemon bootstrap generations. */
@@ -43,7 +44,13 @@ final class BootstrapCoordinator implements AutoCloseable {
     private static final List<String> COMPONENT_NAMES = Collections.unmodifiableList(
             Arrays.asList("root", "keybox", "proxy", "location", "camera"));
 
-    private final File identityFile;
+    private static final int MARKER_READ_TIMEOUT_MS = 3000;
+    private final CloneAdoptionManager cloneAdoption;
+    private final CloneAdoptionManager.PinnedIdentity pinnedIdentity;
+    private final ProxyFactory proxyFactory;
+    private final LongSupplier clock;
+    private final IntFunction<RootHelper.ConnectionHandle> handleFactory;
+    private final ComponentOperation rootReconciler;
     private final ScheduledExecutorService deadlineWatchdog =
             Executors.newSingleThreadScheduledExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "xenoid-bootstrap-deadline");
@@ -57,6 +64,7 @@ final class BootstrapCoordinator implements AutoCloseable {
     });
 
     private Components components;
+    private boolean cloneAdoptionChecked;
     private boolean closed;
     private long nextGeneration = 1L;
     private long generation;
@@ -69,56 +77,99 @@ final class BootstrapCoordinator implements AutoCloseable {
     private ScheduledFuture<?> generationTimer;
     private Map<String, ComponentStatus> componentStatus = pendingComponents();
 
-    BootstrapCoordinator(Context context) {
-        identityFile = new File(context.getApplicationContext().getNoBackupFilesDir(),
-                "bootstrap-identity-v1.json");
+    BootstrapCoordinator(Context context, CloneAdoptionManager cloneAdoption) {
+        this(cloneAdoption,
+                new FilePinnedIdentity(new File(
+                        context.getApplicationContext().getNoBackupFilesDir(),
+                        "bootstrap-identity-v1.json")),
+                adopted -> adopted == null
+                        ? new ProxyManager(context.getApplicationContext())
+                        : new ProxyManager(adopted.store, adopted.state),
+                SystemClock::elapsedRealtime,
+                BootstrapCoordinator::openRootHandle,
+                null);
+    }
+
+    BootstrapCoordinator(
+            CloneAdoptionManager cloneAdoption,
+            CloneAdoptionManager.PinnedIdentity pinnedIdentity,
+            ProxyFactory proxyFactory,
+            LongSupplier clock,
+            IntFunction<RootHelper.ConnectionHandle> handleFactory,
+            ComponentOperation rootReconciler) {
+        this.cloneAdoption = cloneAdoption;
+        this.pinnedIdentity = pinnedIdentity;
+        this.proxyFactory = proxyFactory;
+        this.clock = clock;
+        this.handleFactory = handleFactory;
+        this.rootReconciler = rootReconciler == null ? this::reconcileRoot : rootReconciler;
+    }
+
+    private static RootHelper.ConnectionHandle openRootHandle(int timeoutCapMs) {
+        RootHelper.ConnectionHandle handle = RootHelper.newConnectionHandle();
+        handle.setTimeoutCapMs(timeoutCapMs);
+        return handle;
     }
 
     synchronized void installComponents(
             KeyboxManager keybox,
             String keyboxError,
-            ProxyManager proxy,
-            String proxyError,
             LocationIdentityManager location,
             String locationError,
             CameraMediaManager camera,
-            String cameraError) {
+            String cameraError,
+            ProxyPublisher publisher) {
         if (components != null || closed) return;
         components = new Components(keybox, safeCode(keyboxError, "keybox_unavailable"),
-                proxy, safeCode(proxyError, "proxy_unavailable"),
                 location, safeCode(locationError, "location_unavailable"),
-                camera, safeCode(cameraError, "camera_unavailable"));
+                camera, safeCode(cameraError, "camera_unavailable"), publisher);
         notifyAll();
     }
 
-    synchronized Response reconcile(String body) {
+    Response reconcile(String body) {
         Request request;
         try {
             request = parseReconcile(body);
         } catch (RequestFailure ignored) {
             return errorResponse(400, "invalid_request");
         }
-        if (closed) return errorResponse(409, "bootstrap_unavailable");
+        synchronized (this) {
+            if (closed) return errorResponse(409, "bootstrap_unavailable");
+            if (cloneAdoptionChecked) return reconcileLocked(request, null);
+            if (isActiveState(state)) return reconcileActive(request);
+        }
 
-        String pinned;
+        // The listener is already up and the host has provisioned authenticated
+        // rootd. Do not hold the coordinator monitor across the bounded I/O.
+        CloneAdoptionManager.Marker marker;
         try {
-            pinned = readPinnedIdentity();
-        } catch (IdentityFailure failure) {
+            marker = cloneAdoption.readMarker((int) Math.min(MARKER_READ_TIMEOUT_MS, request.timeoutMs));
+        } catch (CloneAdoptionManager.AdoptionFailure failure) {
             return errorResponse(409, failure.code);
         }
-        if (pinned != null && !pinned.equals(request.instanceId)) {
-            return errorResponse(409, "instance_identity_mismatch");
+        synchronized (this) {
+            return reconcileLocked(request, cloneAdoptionChecked ? null : marker);
+        }
+    }
+
+    private Response reconcileLocked(Request request, CloneAdoptionManager.Marker marker) {
+        if (closed) return errorResponse(409, "bootstrap_unavailable");
+
+        try {
+            String pinned = pinnedIdentity.read();
+            if (marker != null) {
+                CloneAdoptionManager.verifyIdentity(marker, request.instanceId, pinned);
+            } else if (pinned != null && !pinned.equals(request.instanceId)) {
+                return errorResponse(409, "instance_identity_mismatch");
+            }
+        } catch (IdentityFailure failure) {
+            return errorResponse(409, failure.code);
+        } catch (CloneAdoptionManager.AdoptionFailure failure) {
+            return errorResponse(409, failure.code);
         }
 
-        boolean sameInput = request.instanceId.equals(instanceId)
-                && request.runtimeEpoch.equals(runtimeEpoch);
-        if (isActiveState(state)) {
-            if (!sameInput) return errorResponse(409, "bootstrap_generation_conflict");
-            generationDeadline = Math.min(generationDeadline,
-                    saturatingAdd(SystemClock.elapsedRealtime(), request.timeoutMs));
-            scheduleGenerationDeadline(generation, cancellation);
-            return new Response(202, snapshotLocked());
-        }
+        if (isActiveState(state)) return reconcileActive(request);
+        boolean sameInput = matchesGeneration(request);
         if (sameInput && "ready".equals(state)) {
             return new Response(200, snapshotLocked());
         }
@@ -127,7 +178,7 @@ final class BootstrapCoordinator implements AutoCloseable {
         generation = selectedGeneration;
         instanceId = request.instanceId;
         runtimeEpoch = request.runtimeEpoch;
-        generationDeadline = saturatingAdd(SystemClock.elapsedRealtime(),
+        generationDeadline = saturatingAdd(clock.getAsLong(),
                 Math.min(MAX_GENERATION_MS, request.timeoutMs));
         errorCode = null;
         state = "accepted";
@@ -140,8 +191,7 @@ final class BootstrapCoordinator implements AutoCloseable {
         final CancellationSignal selectedCancellation = cancellation;
         scheduleGenerationDeadline(selectedGeneration, selectedCancellation);
         try {
-            worker.execute(() -> runGeneration(selectedGeneration, request,
-                    selectedCancellation));
+            worker.execute(() -> runGeneration(selectedGeneration, request, selectedCancellation, marker));
         } catch (RejectedExecutionException rejected) {
             cancelGenerationTimer();
             state = "failed";
@@ -149,6 +199,18 @@ final class BootstrapCoordinator implements AutoCloseable {
             cancellation = null;
             return new Response(200, snapshotLocked());
         }
+        return new Response(202, snapshotLocked());
+    }
+
+    private boolean matchesGeneration(Request request) {
+        return request.instanceId.equals(instanceId) && request.runtimeEpoch.equals(runtimeEpoch);
+    }
+
+    private Response reconcileActive(Request request) {
+        if (!matchesGeneration(request)) return errorResponse(409, "bootstrap_generation_conflict");
+        generationDeadline = Math.min(generationDeadline,
+                saturatingAdd(clock.getAsLong(), request.timeoutMs));
+        scheduleGenerationDeadline(generation, cancellation);
         return new Response(202, snapshotLocked());
     }
 
@@ -203,7 +265,7 @@ final class BootstrapCoordinator implements AutoCloseable {
     private synchronized void scheduleGenerationDeadline(
             long selectedGeneration, CancellationSignal selectedCancellation) {
         cancelGenerationTimer();
-        long delay = Math.max(0L, generationDeadline - SystemClock.elapsedRealtime());
+        long delay = Math.max(0L, generationDeadline - clock.getAsLong());
         try {
             generationTimer = deadlineWatchdog.schedule(
                     () -> expireGeneration(selectedGeneration, selectedCancellation),
@@ -233,7 +295,7 @@ final class BootstrapCoordinator implements AutoCloseable {
     }
 
     private void runGeneration(long selectedGeneration, Request request,
-            CancellationSignal selectedCancellation) {
+            CancellationSignal selectedCancellation, CloneAdoptionManager.Marker marker) {
         try {
             Components selected = waitForComponents(selectedGeneration, selectedCancellation);
             if (selected == null) {
@@ -243,17 +305,25 @@ final class BootstrapCoordinator implements AutoCloseable {
                 return;
             }
             try {
-                ensurePinnedIdentity(request.instanceId, selected);
+                CloneAdoptionManager.AdoptedProxy adopted = null;
+                if (marker != null) {
+                    adopted = finishCloneAdoption(
+                            selectedGeneration, selectedCancellation, marker, request.instanceId);
+                    if (adopted == null) return;
+                }
+                if (!beginReconciling(selectedGeneration, selectedCancellation)) return;
+                initializeProxy(selected, request.instanceId, adopted);
             } catch (IdentityFailure failure) {
                 finishFailed(selectedGeneration, selectedCancellation, failure.code);
                 return;
+            } catch (CloneAdoptionManager.AdoptionFailure failure) {
+                finishFailed(selectedGeneration, selectedCancellation, failure.code);
+                return;
             }
-            if (!beginReconciling(selectedGeneration, selectedCancellation)) return;
 
-            runComponent(selectedGeneration, selectedCancellation, "root", 10000L,
-                    (deadline, cancellation) -> reconcileRoot(deadline, cancellation));
+            runComponent(selectedGeneration, selectedCancellation, "root", 10000L, rootReconciler);
             runComponent(selectedGeneration, selectedCancellation, "proxy", 20000L,
-                    (deadline, cancellation) -> selected.proxy == null
+                    (deadline, cancellation) -> !selected.proxyChannelReady
                             ? ComponentStatus.failed(selected.proxyError)
                             : selected.proxy.reconcileBootstrap(
                                     request.instanceId, request.runtimeEpoch, deadline, cancellation));
@@ -275,12 +345,89 @@ final class BootstrapCoordinator implements AutoCloseable {
         }
     }
 
+    private CloneAdoptionManager.AdoptedProxy finishCloneAdoption(long selectedGeneration,
+            CancellationSignal signal, CloneAdoptionManager.Marker marker, String requested)
+            throws CloneAdoptionManager.AdoptionFailure, IdentityFailure {
+        final int remaining;
+        synchronized (this) {
+            if (cloneAdoptionChecked || !isCurrent(selectedGeneration, signal)) return null;
+            remaining = (int) Math.min(10000L, generationDeadline - clock.getAsLong());
+        }
+        if (remaining <= 0) throw new CloneAdoptionManager.AdoptionFailure("bootstrap_timeout");
+        RootHelper.ConnectionHandle handle = handleFactory.apply(remaining);
+        try {
+            if (handle != null) signal.attach(handle);
+            try {
+                if (signal.isCancelled()) return null;
+                CloneAdoptionManager.AdoptedProxy adopted = cloneAdoption.finish(
+                        marker, requested, pinnedIdentity, remaining, handle);
+                synchronized (this) {
+                    cloneAdoptionChecked = true;
+                }
+                return adopted;
+            } finally {
+                if (handle != null) signal.detach(handle);
+            }
+        } finally {
+            if (handle != null) handle.close();
+        }
+    }
+
+    private void initializeProxy(Components selected, String requested,
+            CloneAdoptionManager.AdoptedProxy adopted) throws IdentityFailure {
+        if (selected.proxy != null) {
+            ensurePinnedIdentity(requested, selected.proxy);
+            synchronized (this) {
+                cloneAdoptionChecked = true;
+            }
+            return;
+        }
+        ProxyManager manager;
+        try {
+            manager = proxyFactory.create(adopted);
+        } catch (ProxyManager.InitializationException failure) {
+            ensurePinnedIdentity(requested, null);
+            synchronized (this) {
+                cloneAdoptionChecked = true;
+            }
+            selected.proxyError = "proxy_state_invalid";
+            return;
+        }
+        ProxyAgentChannel channel = null;
+        boolean published = false;
+        try {
+            if ("clone_adoption_required".equals(manager.initializationErrorCode())) {
+                throw new IdentityFailure("clone_adoption_required");
+            }
+            ensurePinnedIdentity(requested, manager);
+            synchronized (this) {
+                cloneAdoptionChecked = true;
+            }
+            try {
+                channel = new ProxyAgentChannel(manager);
+            } catch (ProxyAgentChannel.InitializationException ignored) {
+                String error = manager.initializationErrorCode();
+                selected.proxyError = error == null ? "proxy_unavailable" : error;
+            }
+            published = selected.publisher.publish(manager, channel);
+            if (published) {
+                selected.proxy = manager;
+                selected.proxyChannelReady = channel != null;
+            }
+        } finally {
+            if (!published) {
+                if (channel != null) channel.close();
+                manager.close();
+            }
+        }
+    }
+
     private Components waitForComponents(long selectedGeneration,
             CancellationSignal selectedCancellation) {
         synchronized (this) {
             while (components == null && generation == selectedGeneration && !closed
                     && !selectedCancellation.isCancelled()) {
-                long remaining = generationDeadline - SystemClock.elapsedRealtime();
+                long remaining = generationDeadline - clock.getAsLong();
                 if (remaining <= 0) return null;
                 try {
                     wait(Math.min(remaining, 250L));
@@ -309,20 +456,21 @@ final class BootstrapCoordinator implements AutoCloseable {
             existing = componentStatus.get(name);
             if (existing != null && existing.ok) return;
             deadline = Math.min(generationDeadline,
-                    saturatingAdd(SystemClock.elapsedRealtime(), budgetMs));
-            if (deadline <= SystemClock.elapsedRealtime()) {
+                    saturatingAdd(clock.getAsLong(), budgetMs));
+            if (deadline <= clock.getAsLong()) {
                 replaceComponent(name, ComponentStatus.timedOut());
                 return;
             }
             replaceComponent(name, ComponentStatus.reconciling());
         }
 
-        RootHelper.ConnectionHandle handle = RootHelper.newConnectionHandle();
-        handle.setTimeoutCapMs((int) Math.max(1L,
-                Math.min(Integer.MAX_VALUE, deadline - SystemClock.elapsedRealtime())));
-        selectedCancellation.attach(handle);
+        int capMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, deadline - clock.getAsLong()));
+        RootHelper.ConnectionHandle handle = handleFactory.apply(capMs);
+        if (handle != null) selectedCancellation.attach(handle);
         ComponentStatus result;
-        try (RootHelper.ConnectionScope ignored = RootHelper.bindConnectionHandle(handle)) {
+        RootHelper.ConnectionScope scope = handle == null
+                ? null : RootHelper.bindConnectionHandle(handle);
+        try {
             if (selectedCancellation.isCancelled()) {
                 result = ComponentStatus.cancelled();
             } else {
@@ -332,9 +480,10 @@ final class BootstrapCoordinator implements AutoCloseable {
         } catch (Throwable ignored) {
             result = ComponentStatus.failed(name + "_unavailable");
         } finally {
-            selectedCancellation.detach(handle);
+            if (scope != null) scope.close();
+            if (handle != null) selectedCancellation.detach(handle);
         }
-        long now = SystemClock.elapsedRealtime();
+        long now = clock.getAsLong();
         long effectiveDeadline;
         synchronized (this) {
             effectiveDeadline = Math.min(deadline, generationDeadline);
@@ -342,10 +491,12 @@ final class BootstrapCoordinator implements AutoCloseable {
         if (selectedCancellation.isCancelled()) {
             result = ComponentStatus.cancelled();
         } else if (now >= effectiveDeadline) {
-            handle.cancel();
+            if (handle != null) handle.cancel();
             result = ComponentStatus.timedOut();
         }
-        try { handle.close(); } catch (Throwable ignored) { }
+        if (handle != null) {
+            try { handle.close(); } catch (Throwable ignored) { }
+        }
         synchronized (this) {
             if (isCurrent(selectedGeneration, selectedCancellation)) {
                 replaceComponent(name, result);
@@ -354,7 +505,7 @@ final class BootstrapCoordinator implements AutoCloseable {
     }
 
     private ComponentStatus reconcileRoot(long deadline, CancellationSignal cancellation) {
-        long remaining = deadline - SystemClock.elapsedRealtime();
+        long remaining = deadline - clock.getAsLong();
         if (remaining <= 0 || cancellation.isCancelled()) return ComponentStatus.timedOut();
         RootHelper.ConnectionHandle handle = cancellation.currentHandle();
         Map<String, Object> result = RootHelper.status((int) Math.min(10000L, remaining), handle);
@@ -433,29 +584,41 @@ final class BootstrapCoordinator implements AutoCloseable {
         return new Response(status, Collections.unmodifiableMap(result));
     }
 
-    private void ensurePinnedIdentity(String requested, Components selected)
-            throws IdentityFailure {
-        synchronized (this) {
-            String pinned = readPinnedIdentity();
-            if (pinned != null) {
-                if (!pinned.equals(requested)) throw new IdentityFailure("instance_identity_mismatch");
-                return;
-            }
-            ArrayList<String> readable = new ArrayList<>();
-            if (selected.proxy != null) {
-                String proxyIdentity = selected.proxy.bootstrapInstanceId();
-                if (proxyIdentity != null && !proxyIdentity.isEmpty()) readable.add(proxyIdentity);
-            }
-            for (String componentIdentity : readable) {
-                if (!requested.equals(componentIdentity)) {
-                    throw new IdentityFailure("instance_identity_mismatch");
+    private void ensurePinnedIdentity(String requested, ProxyManager proxy) throws IdentityFailure {
+        String pinned = pinnedIdentity.read();
+        if ((pinned != null && !pinned.equals(requested))
+                || (proxy != null && !proxy.expectBootstrapIdentity(requested))) {
+            throw new IdentityFailure("instance_identity_mismatch");
+        }
+        if (pinned == null) pinnedIdentity.commit(requested);
+    }
+
+    private static final class FilePinnedIdentity implements CloneAdoptionManager.PinnedIdentity {
+        private final File identityFile;
+
+        FilePinnedIdentity(File identityFile) {
+            this.identityFile = identityFile;
+        }
+
+        @Override public String read() throws IdentityFailure {
+            return readPinnedIdentity(identityFile);
+        }
+
+        @Override public void commit(String requested) throws IdentityFailure {
+            if (requested.equals(readPinnedIdentity(identityFile))) {
+                try {
+                    // The last process may have died just after renaming the pin.
+                    syncDirectory(identityFile.getParentFile());
+                } catch (Exception ignored) {
+                    throw new IdentityFailure("bootstrap_identity_invalid");
                 }
+            } else {
+                writePinnedIdentity(identityFile, requested);
             }
-            writePinnedIdentity(requested);
         }
     }
 
-    private String readPinnedIdentity() throws IdentityFailure {
+    private static String readPinnedIdentity(File identityFile) throws IdentityFailure {
         final StructStat stat;
         try {
             stat = Os.lstat(identityFile.getAbsolutePath());
@@ -470,7 +633,7 @@ final class BootstrapCoordinator implements AutoCloseable {
         }
         byte[] bytes = null;
         try {
-            bytes = readNoFollow(identityFile, stat.st_size, 256);
+            bytes = readNoFollow(identityFile, stat);
             JSONObject object = strictObject(new String(bytes, StandardCharsets.UTF_8));
             requireKeys(object, "schema", "instanceId");
             if (!IDENTITY_SCHEMA.equals(object.opt("schema"))) throw new Exception();
@@ -486,7 +649,8 @@ final class BootstrapCoordinator implements AutoCloseable {
         }
     }
 
-    private void writePinnedIdentity(String requested) throws IdentityFailure {
+    private static void writePinnedIdentity(File identityFile, String requested)
+            throws IdentityFailure {
         File parent = identityFile.getParentFile();
         File temporary = new File(parent, ".bootstrap-identity-" + UUID.randomUUID() + ".tmp");
         byte[] bytes = ("{\"schema\":\"" + IDENTITY_SCHEMA + "\",\"instanceId\":\""
@@ -504,7 +668,7 @@ final class BootstrapCoordinator implements AutoCloseable {
             }
             Os.rename(temporary.getAbsolutePath(), identityFile.getAbsolutePath());
             syncDirectory(parent);
-            String pinned = readPinnedIdentity();
+            String pinned = readPinnedIdentity(identityFile);
             if (!requested.equals(pinned)) throw new Exception();
         } catch (Throwable ignored) {
             try { Os.remove(temporary.getAbsolutePath()); } catch (Throwable unlinkIgnored) { }
@@ -515,13 +679,18 @@ final class BootstrapCoordinator implements AutoCloseable {
         }
     }
 
-    private static byte[] readNoFollow(File file, long expected, int maximum) throws Exception {
-        if (expected < 0 || expected > maximum) throw new Exception();
+    private static byte[] readNoFollow(File file, StructStat expected) throws Exception {
         FileDescriptor descriptor = Os.open(file.getAbsolutePath(),
-                OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW, 0);
+                OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK, 0);
         try (FileInputStream input = new FileInputStream(descriptor)) {
             descriptor = null;
-            byte[] bytes = new byte[(int) expected];
+            StructStat opened = Os.fstat(input.getFD());
+            if (opened.st_dev != expected.st_dev || opened.st_ino != expected.st_ino
+                    || opened.st_uid != expected.st_uid || opened.st_mode != expected.st_mode
+                    || opened.st_nlink != expected.st_nlink || opened.st_size != expected.st_size) {
+                throw new Exception();
+            }
+            byte[] bytes = new byte[(int) expected.st_size];
             int offset = 0;
             while (offset < bytes.length) {
                 int count = input.read(bytes, offset, bytes.length - offset);
@@ -546,6 +715,10 @@ final class BootstrapCoordinator implements AutoCloseable {
         } finally {
             Os.close(descriptor);
         }
+    }
+
+    static boolean isInstanceId(String value) {
+        return value != null && INSTANCE_ID.matcher(value).matches();
     }
 
     private static Request parseReconcile(String body) throws RequestFailure {
@@ -771,8 +944,17 @@ final class BootstrapCoordinator implements AutoCloseable {
         }
     }
 
-    private interface ComponentOperation {
+    interface ComponentOperation {
         ComponentStatus run(long deadline, CancellationSignal cancellation) throws Exception;
+    }
+
+    interface ProxyFactory {
+        ProxyManager create(CloneAdoptionManager.AdoptedProxy adopted)
+                throws ProxyManager.InitializationException;
+    }
+
+    interface ProxyPublisher {
+        boolean publish(ProxyManager manager, ProxyAgentChannel channel);
     }
 
     private static final class Request {
@@ -790,31 +972,31 @@ final class BootstrapCoordinator implements AutoCloseable {
     private static final class Components {
         final KeyboxManager keybox;
         final String keyboxError;
-        final ProxyManager proxy;
-        final String proxyError;
+        ProxyManager proxy;
+        boolean proxyChannelReady;
+        String proxyError = "proxy_unavailable";
         final LocationIdentityManager location;
         final String locationError;
         final CameraMediaManager camera;
         final String cameraError;
+        final ProxyPublisher publisher;
 
         Components(KeyboxManager keybox, String keyboxError,
-                ProxyManager proxy, String proxyError,
                 LocationIdentityManager location, String locationError,
-                CameraMediaManager camera, String cameraError) {
+                CameraMediaManager camera, String cameraError, ProxyPublisher publisher) {
             this.keybox = keybox;
             this.keyboxError = keyboxError;
-            this.proxy = proxy;
-            this.proxyError = proxyError;
             this.location = location;
             this.locationError = locationError;
             this.camera = camera;
+            this.publisher = publisher;
             this.cameraError = cameraError;
         }
     }
 
     private static final class RequestFailure extends Exception { }
 
-    private static final class IdentityFailure extends Exception {
+    static final class IdentityFailure extends Exception {
         final String code;
 
         IdentityFailure(String code) {

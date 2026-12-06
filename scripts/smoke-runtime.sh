@@ -465,15 +465,45 @@ if "$ADB_BIN" -s "$ADB_TARGET" shell 'grep -q "TracerPid:[[:space:]]*0" /proc/1/
 else add proc_identity_tables false "pid1 view mismatch: $(cat /tmp/xenoid-smoke-proc-identity-tables.out)"; fi
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'if [ -e /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq ]; then test "$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null)" = 2995000 && test "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)" = schedutil; else exit 77; fi; if [ -e /sys/devices/system/cpu/cpu0/topology/core_id ]; then test "$(cat /sys/devices/system/cpu/cpu0/topology/core_id 2>/dev/null)" = 0; fi' >/tmp/xenoid-smoke-cpu-sysfs.out 2>&1; then add cpu_sysfs true "cpu0 cpufreq/topology sanitized"; else rc=$?; if [ "$rc" = 77 ]; then add cpu_sysfs true "no cpu0 cpufreq on this runtime; skip"; else add cpu_sysfs false "$(cat /tmp/xenoid-smoke-cpu-sysfs.out)"; fi; fi
 
-# Battery service shaping smoke: reapply the complete canonical profile so
-# capacity-dependent fields remain coherent across the HAL and sysfs views.
-"$XENOID_BIN" device apply examples/fingerprints/pixel-raven-android13.json --keep-unique >/tmp/xenoid-smoke-battery-profile.out 2>&1 || true
-./xenoid root exec 'stop vendor.health-default >/dev/null 2>&1 || true; sleep 1; start vendor.health-default >/dev/null 2>&1 || true; sleep 1; dumpsys battery reset >/dev/null 2>&1 || true' >/tmp/xenoid-smoke-battery-health.out 2>&1 || true
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'dumpsys battery | grep -q "status: 3" && dumpsys battery | grep -q "present: true" && dumpsys battery | grep -q "level: 83" && dumpsys battery | grep -q "voltage: 4100" && dumpsys battery | grep -q "temperature: 310" && dumpsys battery | grep -q "technology: Li-ion"' >/tmp/xenoid-smoke-battery.out 2>&1; then add battery_service true "status=3 present=true level=83 voltage=4100 temperature=310 technology=Li-ion"; else add battery_service false "$(cat /tmp/xenoid-smoke-battery.out)"; fi
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'if [ -e /sys/class/power_supply/battery/capacity ]; then test "$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)" = 83 && test "$(cat /sys/class/power_supply/battery/temp 2>/dev/null)" = 310 && test "$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)" = 4100000 && test "$(cat /sys/class/power_supply/battery/charge_full_design 2>/dev/null)" = 5003000 && test "$(cat /sys/class/power_supply/battery/charge_full 2>/dev/null)" = 5003000 && test "$(cat /sys/class/power_supply/battery/charge_counter 2>/dev/null)" = 4152490; else exit 77; fi' >/tmp/xenoid-smoke-battery-sysfs.out 2>&1; then add battery_sysfs true "capacity=83 temp=310 voltage_now=4100000 charge_full=5003000 charge_counter=4152490"; else rc=$?; if [ "$rc" = 77 ]; then add battery_sysfs true "no /sys/class/power_supply/battery on this runtime; skip"; else add battery_sysfs false "$(cat /tmp/xenoid-smoke-battery-sysfs.out)"; fi; fi
-"$XENOID_BIN" device set thermal.zone0.temp 32000 >/tmp/xenoid-smoke-thermal-temp.out 2>&1 || true
-"$XENOID_BIN" device set thermal.zone0.type skin >/tmp/xenoid-smoke-thermal-type.out 2>&1 || true
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'if [ -e /sys/class/thermal/thermal_zone0/temp ]; then test "$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)" = 32000 && test "$(cat /sys/class/thermal/thermal_zone0/type 2>/dev/null)" = skin; else exit 77; fi' >/tmp/xenoid-smoke-thermal-sysfs.out 2>&1; then add thermal_sysfs true "thermal_zone0 temp=32000 type=skin"; else rc=$?; if [ "$rc" = 77 ]; then add thermal_sysfs true "no /sys/class/thermal/thermal_zone0 on this runtime; skip"; else add thermal_sysfs false "$(cat /tmp/xenoid-smoke-thermal-sysfs.out)"; fi; fi
+# Read both consumers of the same virtual battery sample. A ticker update can
+# race the read, so require a stable sample for this comparison.
+if "$ADB_BIN" -s "$ADB_TARGET" shell 'p=/sys/class/power_supply/battery;
+  for attempt in 1 2; do
+    before=$(cat "$p/uevent") || exit 1;
+    report=$(dumpsys battery) || exit 1;
+    after=$(cat "$p/uevent") || exit 1;
+    [ "$before" = "$after" ] || continue;
+    value() { printf "%s\n" "$before" | sed -n "s/^POWER_SUPPLY_$1=//p"; }
+    level=$(value CAPACITY); volts=$(value VOLTAGE_NOW); temp=$(value TEMP);
+    charge=$(value CHARGE_COUNTER); full=$(value CHARGE_FULL); current=$(value CURRENT_NOW);
+    [ "$level" -ge 24 ] && [ "$level" -le 92 ] &&
+      [ "$temp" -ge 302 ] && [ "$temp" -le 328 ] &&
+      [ "$charge" -eq $((full * level / 100)) ] &&
+      [ "$volts" -eq "$(cat "$p/voltage_now")" ] &&
+      [ "$current" -eq "$(cat "$p/current_now")" ] || exit 1;
+    case "$(value STATUS)" in
+      Charging) status=2; [ "$current" -ge 1730000 ] && [ "$current" -le 1970000 ] || exit 1;;
+      Discharging) status=3; [ "$current" -ge -515000 ] && [ "$current" -le -325000 ] || exit 1;;
+      *) exit 1;;
+    esac;
+    field() { printf "%s\n" "$report" | sed -n "s/^ *$1: //p"; }
+    [ "$(field level)" = "$level" ] && [ "$(field voltage)" = "$((volts / 1000))" ] &&
+      [ "$(field temperature)" = "$temp" ] && [ "$(field status)" = "$status" ] &&
+      [ "$(field present)" = true ] && [ "$(field technology)" = Li-ion ] && exit 0;
+    sleep 1;
+  done;
+  exit 1' >/tmp/xenoid-smoke-battery.out 2>&1; then
+  add battery_service true "virtual Health and sysfs agree on units, status and capacity"
+else
+  add battery_service false "virtual Health and sysfs sample mismatch: $(cat /tmp/xenoid-smoke-battery.out)"
+fi
+if "$ADB_BIN" -s "$ADB_TARGET" shell 'zone=/sys/class/thermal/thermal_zone0;
+  temp=$(cat "$zone/temp") && [ "$temp" -ge 31200 ] && [ "$temp" -le 37400 ] &&
+    [ "$(cat "$zone/type")" = skin ]' >/tmp/xenoid-smoke-thermal-sysfs.out 2>&1; then
+  add thermal_sysfs true "virtual skin temperature in millidegrees Celsius"
+else
+  add thermal_sysfs false "$(cat /tmp/xenoid-smoke-thermal-sysfs.out)"
+fi
 "$XENOID_BIN" device set input.name sec_touchscreen >/tmp/xenoid-smoke-input-name.out 2>&1 || true
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'if [ -e /proc/bus/input/devices ]; then grep -q "sec_touchscreen" /proc/bus/input/devices && grep -q "gpio-keys" /proc/bus/input/devices && ! grep -Eiq "xenoid|frida|minitouch|uinput" /proc/bus/input/devices; else exit 77; fi' >/tmp/xenoid-smoke-input-devices.out 2>&1; then add input_devices_proc true "sec_touchscreen and gpio-keys present; no xenoid/frida/minitouch/uinput"; else rc=$?; if [ "$rc" = 77 ]; then add input_devices_proc true "no /proc/bus/input/devices on this runtime; skip"; else add input_devices_proc false "$(cat /tmp/xenoid-smoke-input-devices.out)"; fi; fi
 "$XENOID_BIN" device apply examples/fingerprints/pixel-raven-android13.json --keep-unique >/tmp/xenoid-smoke-display-profile.out 2>&1 || true

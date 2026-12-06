@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright (C) 2014 The Android Open Source Project
+     Copyright 2026
+     Licensed under the Apache License, Version 2.0 (the "License");
+     you may not use this file except in compliance with the License.
+     You may obtain a copy of the License at
+         http://www.apache.org/licenses/LICENSE-2.0
+     Unless required by applicable law or agreed to in writing, software
+     distributed under the License is distributed on an "AS IS" BASIS,
+     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+     See the License for the specific language governing permissions and
+     limitations under the License.
+
+     Vendor overlay for redroid Android 13 image
+     sha256:5a42a569ee1d7c71796c0385e906cbaa4c3e0a162a56d9f26b29bdb1befac13b.
+     Codec2InfoBuilder reads /apex/com.android.media.swcodec/etc/media_codecs.xml
+     first: update existing components rather than redeclaring duplicate names.
+     All implementations below are the AOSP software Codec2 libraries shipped
+     in that APEX; no hardware encoder or goldfish/ranchu alias is invented.
+     Limits come from the pinned APEX XML (AOSP Apache-2.0). Retain its remaining
+     codecs and aliases; this overlay does not replace the software codec store.
+-->
+<MediaCodecs>
+    <Decoders>
+        <MediaCodec name="c2.android.avc.decoder" type="video/avc" update="true" variant="slow-cpu,!slow-cpu">
+            <Limit name="alignment" value="2x2"/>
+            <Limit name="block-size" value="16x16"/>
+            <Feature name="adaptive-playback"/>
+        </MediaCodec>
+        <MediaCodec name="c2.android.hevc.decoder" type="video/hevc" update="true" variant="slow-cpu,!slow-cpu">
+            <Limit name="alignment" value="2x2"/>
+            <Limit name="block-size" value="8x8"/>
+            <Feature name="adaptive-playback"/>
+        </MediaCodec>
+        <MediaCodec name="c2.android.vp9.decoder" type="video/x-vnd.on2.vp9" update="true" variant="slow-cpu,!slow-cpu">
+            <Limit name="alignment" value="2x2"/>
+            <Limit name="block-size" value="16x16"/>
+            <Feature name="adaptive-playback"/>
+        </MediaCodec>
+        <MediaCodec name="c2.android.aac.decoder" type="audio/mp4a-latm" update="true">
+            <Limit name="channel-count" max="8"/>
+            <Limit name="sample-rate" ranges="7350,8000,11025,12000,16000,22050,24000,32000,44100,48000"/>
+            <Limit name="bitrate" range="8000-960000"/>
+        </MediaCodec>
+        <MediaCodec name="c2.android.opus.decoder" type="audio/opus" update="true">
+            <Limit name="channel-count" max="8"/>
+            <Limit name="sample-rate" ranges="8000,12000,16000,24000,48000"/>
+            <Limit name="bitrate" range="6000-510000"/>
+        </MediaCodec>
+    </Decoders>
+    <Encoders>
+        <MediaCodec name="c2.android.avc.encoder" type="video/avc" update="true" variant="slow-cpu,!slow-cpu">
+            <Limit name="alignment" value="2x2"/>
+            <Limit name="block-size" value="16x16"/>
+            <Feature name="intra-refresh"/>
+            <Feature name="qp-bounds"/>
+        </MediaCodec>
+        <MediaCodec name="c2.android.aac.encoder" type="audio/mp4a-latm" update="true">
+            <Limit name="channel-count" max="6"/>
+            <Limit name="sample-rate" ranges="8000,11025,12000,16000,22050,24000,32000,44100,48000"/>
+            <Limit name="bitrate" range="8000-960000"/>
+        </MediaCodec>
+        <MediaCodec name="c2.android.opus.encoder" type="audio/opus" update="true">
+            <Limit name="channel-count" max="2"/>
+            <Limit name="sample-rate" ranges="8000,12000,16000,24000,48000"/>
+            <Limit name="bitrate" range="500-512000"/>
+            <Limit name="complexity" range="0-10" default="5"/>
+            <Feature name="bitrate-modes" value="CBR,VBR"/>
+        </MediaCodec>
+    </Encoders>
+</MediaCodecs>

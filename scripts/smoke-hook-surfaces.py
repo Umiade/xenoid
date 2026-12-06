@@ -13,6 +13,179 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
+IMU_PROBE = r'''
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <thread>
+#include "xenoid_imu.h"
+
+int main() {
+    constexpr int64_t now = 1000000000;
+    constexpr float acc = 0.00239563f, gyro = 0.00122173f;
+    xenoid_touch_impulse shared{};
+    xenoid_touch_sample touch{};
+    assert(!xenoid_touch_read(nullptr, now, &touch));
+    assert(!xenoid_touch_read(&shared, now, &touch));
+    xenoid_touch_publish(&shared, {now, -0.25f, 0.25f, XENOID_TAP_IMPULSE});
+    assert(!xenoid_touch_read(&shared, now - 1, &touch));
+    assert(xenoid_touch_read(&shared, now + XENOID_TOUCH_WINDOW_NS, &touch));
+    assert(touch.x_norm == -0.25f && touch.y_norm == 0.25f && touch.amplitude == 0.14f);
+    assert(!xenoid_touch_read(&shared, now + XENOID_TOUCH_WINDOW_NS + 1, &touch));
+    xenoid::ImuSampler idle, tapped, noTouch, stale;
+    const auto a = idle.sample(nullptr, now + 40000000, acc, gyro);
+    const auto b = tapped.sample(&shared, now + 40000000, acc, gyro);
+    const auto c = noTouch.sample(nullptr, now + 400000000, acc, gyro);
+    const auto d = stale.sample(&shared, now + 400000000, acc, gyro);
+    assert(std::abs(a.linear.z - b.linear.z) > 0.075f);
+    assert(std::abs(a.gyro.x - b.gyro.x) > 0.018f);
+    assert(std::abs(a.rotation.x - b.rotation.x) > 0.0003f);
+    assert(c.linear.z == d.linear.z && c.gyro.x == d.gyro.x && c.rotation.x == d.rotation.x);
+    assert(std::abs(b.rotation.x * b.rotation.x + b.rotation.y * b.rotation.y +
+                    b.rotation.z * b.rotation.z + b.rotationW * b.rotationW - 1.f) < 1e-6);
+    xenoid_touch_publish(&shared, {now, 0.f, 0.f, XENOID_TAP_IMPULSE});
+    xenoid::ImuSampler centered, quiet;
+    assert(std::abs(centered.sample(&shared, now + 40000000, acc, gyro).gyro.x -
+                    quiet.sample(nullptr, now + 40000000, acc, gyro).gyro.x) > 0.007f);
+
+    xenoid::ImuSampler noise;
+    double accelSquares = 0, gyroSquares = 0;
+    for (unsigned i = 0; i < 4096; i++) {
+        const auto& s = noise.sample(nullptr, now + i, acc, gyro);
+        accelSquares += std::pow(s.linear.x - 0.013f * std::sin(6.283185307179586 * 0.8 * (now + i) * 1e-9), 2);
+        gyroSquares += std::pow(s.gyro.x - 0.0014f * std::sin(6.283185307179586 * 0.8 * (now + i) * 1e-9), 2);
+    }
+    assert(std::abs(std::sqrt(accelSquares / 4096) / acc - 1) < 0.06);
+    assert(std::abs(std::sqrt(gyroSquares / 4096) / gyro - 1) < 0.06);
+
+    // Pretend the writer is interrupted halfway through one publication.
+    __atomic_store_n(&shared.seq, 3, __ATOMIC_SEQ_CST);
+    assert(!xenoid_touch_read(&shared, now, &touch));
+    xenoid_touch_publish(&shared, {now, -0.25f, 0.25f, XENOID_TAP_IMPULSE});
+    std::atomic<bool> start{false};
+    std::thread writer([&] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        for (unsigned i = 0; i < 60000; i++) {
+            if (i & 1) xenoid_touch_publish(&shared, {now, -0.25f, 0.25f, XENOID_TAP_IMPULSE});
+            else xenoid_touch_publish(&shared, {now + 1, 0.5f, -0.5f, XENOID_SWIPE_IMPULSE});
+        }
+    });
+    start.store(true, std::memory_order_release);
+    for (unsigned i = 0; i < 60000; i++) {
+        if (!xenoid_touch_read(&shared, now + 1, &touch)) continue;
+        if (touch.boot_ns == now) {
+            assert(touch.amplitude == 0.14f && touch.x_norm == -0.25f && touch.y_norm == 0.25f);
+        } else {
+            assert(touch.boot_ns == now + 1 && touch.amplitude == 0.09f &&
+                   touch.x_norm == 0.5f && touch.y_norm == -0.5f);
+        }
+    }
+    writer.join();
+    puts("imu_samples=ok");
+}
+'''
+
+
+def imu_checks() -> tuple[dict[str, bool], str]:
+    source = ROOT / "native/xenoid-sensorshal"
+    with tempfile.TemporaryDirectory(prefix="xenoid-imu-") as temporary:
+        output = pathlib.Path(temporary) / "imu"
+        compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+        if not compiler:
+            return {"imu_impulse_and_noise": False}, "host C++ compiler not found"
+        compile_result = subprocess.run(
+            [compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+             "-x", "c++", "-I", str(source), "-o", str(output), "-"],
+            input=IMU_PROBE, text=True, capture_output=True, timeout=5,
+        )
+        if compile_result.returncode:
+            return {"imu_impulse_and_noise": False}, compile_result.stderr
+        run = subprocess.run([str(output)], cwd=temporary, text=True, capture_output=True, timeout=5)
+    return {"imu_impulse_and_noise": run.returncode == 0 and run.stdout == "imu_samples=ok\n"}, run.stderr
+
+
+def driver_impulse_checks() -> tuple[dict[str, bool], str]:
+    # The input translation unit uses Linux uinput headers. On a Linux host
+    # drive its real tap/swipe code with a regular file as the event sink.
+    driver = ROOT / "native/xenoid-input"
+    compiler = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if not compiler:
+        return {"driver_touch_impulses": False}, "host C compiler not found"
+    probe = r'''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <time.h>
+static int fixture_gettime(clockid_t, struct timespec *);
+static int fixture_nanosleep(clockid_t, int, const struct timespec*, struct timespec*);
+#define clock_gettime fixture_gettime
+#define clock_nanosleep fixture_nanosleep
+#define main xenoid_input_program
+#include "xenoid_input.c"
+#undef main
+#undef clock_gettime
+#undef clock_nanosleep
+
+static uint64_t fixture_ns = 1000000000;
+static int fixture_gettime(clockid_t clock, struct timespec *time) {
+    assert(clock == CLOCK_BOOTTIME || clock == CLOCK_MONOTONIC);
+    time->tv_sec = fixture_ns / 1000000000;
+    time->tv_nsec = fixture_ns % 1000000000;
+    return 0;
+}
+static int fixture_nanosleep(clockid_t clock, int flags, const struct timespec *deadline,
+                             struct timespec *remaining) {
+    assert(clock == CLOCK_MONOTONIC && flags == TIMER_ABSTIME);
+    (void)remaining;
+    fixture_ns = (uint64_t)deadline->tv_sec * UINT64_C(1000000000) + deadline->tv_nsec;
+    return 0;
+}
+
+static int64_t now_ns(void) {
+    struct timespec time;
+    assert(fixture_gettime(CLOCK_BOOTTIME, &time) == 0);
+    return (int64_t)time.tv_sec * INT64_C(1000000000) + time.tv_nsec;
+}
+
+int main(void) {
+    struct xenoid_touch_impulse state = {0};
+    struct xenoid_touch_sample sample;
+    g_touch_impulse = &state;
+    FILE *sink = tmpfile();
+    FILE *result = tmpfile();
+    assert(sink && result);
+    int64_t before = now_ns();
+    assert(tap(fileno(sink), result, 360, 2340) == 0);
+    assert(xenoid_touch_read(&state, now_ns(), &sample));
+    assert(sample.boot_ns >= before && sample.amplitude == 0.14f &&
+           sample.x_norm == -0.25f && sample.y_norm == 0.25f);
+    uint64_t seq = __atomic_load_n(&state.seq, __ATOMIC_SEQ_CST);
+    before = now_ns();
+    assert(swipe(fileno(sink), result, 1080, 780, 720, 1560, 18) == 0);
+    assert(xenoid_touch_read(&state, now_ns(), &sample));
+    assert(sample.boot_ns >= before && sample.amplitude == 0.09f &&
+           sample.x_norm == 0.25f && sample.y_norm == -0.25f);
+    assert(__atomic_load_n(&state.seq, __ATOMIC_SEQ_CST) == seq + 2);
+    assert(tap(fileno(sink), result, -1, 0) == 64);
+    assert(swipe(-1, result, 0, 0, 100, 100, 18) != 0);
+    assert(__atomic_load_n(&state.seq, __ATOMIC_SEQ_CST) == seq + 2);
+    fclose(sink);
+    fclose(result);
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory(prefix="xenoid-input-impulse-") as temporary:
+        output = pathlib.Path(temporary) / "input"
+        build = subprocess.run(
+            [compiler, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-x", "c",
+             "-I", str(driver), "-o", str(output), "-"],
+            input=probe, text=True, capture_output=True, timeout=5,
+        )
+        if build.returncode:
+            return {"driver_touch_impulses": False}, build.stderr
+        run = subprocess.run([str(output)], cwd=temporary, text=True, capture_output=True, timeout=5)
+    return {"driver_touch_impulses": run.returncode == 0}, run.stderr
+
 sensor_profile = json.loads(
     (ROOT / "examples/fingerprints/pixel-raven-android13.json").read_text()
 )["sensors"]
@@ -227,6 +400,12 @@ def sensor_catalog_checks() -> tuple[dict[str, bool], str]:
 
 
 checks, sensor_error = sensor_catalog_checks()
+imu, imu_error = imu_checks()
+checks.update(imu)
+driver_error = ""
+if sys.platform == "linux":
+    driver, driver_error = driver_impulse_checks()
+    checks.update(driver)
 missing = [key for key, value in checks.items() if not value]
 print(
     json.dumps(
@@ -235,6 +414,8 @@ print(
             "missing": missing,
             "checks": checks,
             **({"sensorError": sensor_error} if sensor_error else {}),
+            **({"imuError": imu_error} if imu_error else {}),
+            **({"driverError": driver_error} if driver_error else {}),
         },
         indent=2,
         sort_keys=True,

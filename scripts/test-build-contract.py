@@ -209,14 +209,15 @@ def elf(machine: int) -> bytes:
 @contract_case("exactCatalogAndVirtualDag")
 def exact_catalog_and_virtual_dag() -> None:
     expected = (
-        "daemon", "keymint", "input", "hide", "profile", "rootd", "netctl",
-        "overlay", "zygote", "svcman", "sensorsHal", "gralloc", "hwcomposer",
+        "daemon", "screenStreamer", "keymint", "input", "hide", "profile", "rootd", "netctl",
+        "overlay", "zygote", "svcman", "audioHal", "sensorsHal", "gnssHal",
+        "gralloc", "hwcomposer", "biometricsHal",
         "cameraProvider", "ril", "radioConfig", "shimArm64", "pivot",
         "propArea", "proxySandbox",
     )
-    require(artifacts.ALL_TARGETS == expected, "the exact 20 target names/order changed")
+    require(artifacts.ALL_TARGETS == expected, "the exact 24 target names/order changed")
     require(tuple(artifacts.TARGETS) == expected, "TARGETS does not match ALL_TARGETS")
-    require(len(set(artifacts.ALL_TARGETS)) == 20, "duplicate target name")
+    require(len(set(artifacts.ALL_TARGETS)) == 24, "duplicate target name")
     require(dataclasses.is_dataclass(artifacts.BuildTarget), "BuildTarget is not a record")
     require(artifacts.BuildTarget.__dataclass_params__.frozen, "BuildTarget is mutable")
     require(artifacts.OutputSpec.__dataclass_params__.frozen, "OutputSpec is mutable")
@@ -225,8 +226,9 @@ def exact_catalog_and_virtual_dag() -> None:
     require(set(consumers) == {"runtimeContext", "liveDeploy", "release"},
             "virtual consumer set changed")
     require(consumers["runtimeContext"] == (
-        "daemon", "keymint", "input", "hide", "profile", "netctl", "overlay",
-        "propArea", "pivot", "zygote", "svcman", "sensorsHal", "gralloc", "hwcomposer",
+        "daemon", "screenStreamer", "keymint", "input", "hide", "profile", "netctl", "overlay",
+        "propArea", "pivot", "zygote", "svcman", "sensorsHal", "audioHal", "gnssHal", "biometricsHal",
+        "gralloc", "hwcomposer",
         "cameraProvider", "ril", "radioConfig",
     ), "runtimeContext dependency closure changed")
     require(consumers["liveDeploy"] ==
@@ -236,6 +238,7 @@ def exact_catalog_and_virtual_dag() -> None:
 
     expected_outputs = {
         "daemon": ("daemon/app/build/outputs/apk/debug/app-debug.apk",),
+        "screenStreamer": ("native/xenoid-streamer/xenoid-streamer.jar",),
         "keymint": (
             "native/xenoid-keymint/xenoid-keymint",
             "native/xenoid-keymint/android.hardware.security.keymint.IKeyMintDevice.xml",
@@ -252,6 +255,21 @@ def exact_catalog_and_virtual_dag() -> None:
         "sensorsHal": (
             "native/xenoid-sensorshal/xenoid-sensorshal",
             "native/xenoid-sensorshal/android.hardware.sensors.ISensors.xml",
+        ),
+        "audioHal": (
+            "native/xenoid-audiohal/audio.primary.raven.so",
+            "runtime/redroid/audio_policy_configuration.xml",
+            "runtime/redroid/media_codecs_raven.xml",
+        ),
+        "gnssHal": (
+            "native/xenoid-gnsshal/android.hardware.gnss-service.raven",
+            "native/xenoid-gnsshal/android.hardware.gnss.IGnss.xml",
+            "native/xenoid-gnsshal/android.hardware.gnss-service.raven.rc",
+        ),
+        "biometricsHal": (
+            "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven",
+            "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint.IFingerprint.xml",
+            "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven.rc",
         ),
         "gralloc": ("native/xenoid-gralloc/gralloc.redroid.so",),
         "hwcomposer": ("native/xenoid-hwcomposer/hwcomposer.raven.so",),

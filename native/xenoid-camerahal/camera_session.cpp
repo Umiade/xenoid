@@ -37,6 +37,7 @@
 #include "camera_device.h"
 #include "camera_renderer.h"
 #include "camera_types.h"
+#include "camera_autofocus.h"
 
 namespace camera_provider {
 namespace {
@@ -527,6 +528,12 @@ struct CameraSession::Impl {
             return;
         }
 
+        const auto focus = autofocus.advance(profile.frontFacing, request.settings.controlMode,
+                request.settings.afMode, request.settings.afTrigger);
+        timing.afState = focus.state;
+        timing.lensState = focus.lensState;
+        timing.focusDistance = focus.distance;
+
         CameraMetadata metadata;
         error.clear();
         const bool metadataOk =
@@ -658,6 +665,7 @@ struct CameraSession::Impl {
     CameraBufferCache bufferCache;
     CameraSource source;
     CameraRenderer renderer;
+    CameraAutofocus autofocus;
     MetadataQueue requestMetadataQueue;
     MetadataQueue resultMetadataQueue;
     std::vector<StreamDescriptor> configuredStreams;
@@ -736,6 +744,7 @@ ScopedAStatus CameraSession::configureStreams(
 
     impl_->configuredStreams = std::move(streamDescriptors);
     impl_->lastSettings.reset();
+    impl_->autofocus.reset();
     impl_->streamConfigCounter = requestedConfiguration.streamConfigCounter;
     impl_->state = Impl::State::Configured;
     impl_->haveFrameDeadline = false;
@@ -805,6 +814,7 @@ ScopedAStatus CameraSession::flush() {
         }
         impl_->state = wasConfigured ? Impl::State::Configured : Impl::State::Open;
         impl_->haveFrameDeadline = false;
+        impl_->autofocus.reset();
         impl_->cancelInFlight.store(false, std::memory_order_release);
         submissionLock.unlock();
         return ScopedAStatus::ok();

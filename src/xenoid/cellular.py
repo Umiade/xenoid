@@ -25,7 +25,7 @@ _PROFILE_KEYS = {
     "locale", "timezone", "callingCode", "locationKey", "identityDigest",
 }
 _DATASET_PATH = Path(__file__).resolve().parents[2] / "data" / "cellular" / "carriers.json"
-_DATASET_SHA256 = "3aa19173c09f91921b51ebb78b5a46a2319573d06cb68b2918e83ef1b84df8f1"
+_DATASET_SHA256 = "2dc0a2681ada17e8240a77c5476b33d3837a73e73d8b96b22eac52caea2ccd9c"
 _CALLING_CODE = re.compile(r"^\+[1-9][0-9]{0,3}$", re.ASCII)
 # Official Pixel 6 Pro G8V0U LTE hardware matrix. The current RIL is LTE-only,
 # so NR and mmWave bands are deliberately not represented as active capability.
@@ -113,6 +113,16 @@ def _load_dataset() -> dict[str, Any]:
     countries = raw.get("countries")
     if not isinstance(countries, dict) or not countries:
         raise CellularError("cellular_dataset_invalid")
+    for record in countries.values():
+        if not isinstance(record, dict):
+            raise CellularError("cellular_dataset_invalid")
+        for key, low, high in (("defaultLatitude", -90, 90),
+                               ("defaultLongitude", -180, 180),
+                               ("defaultAltitudeM", -10000, 100000)):
+            number = record.get(key)
+            if (isinstance(number, bool) or not isinstance(number, (int, float))
+                    or not low <= number <= high):
+                raise CellularError("cellular_dataset_invalid")
     return raw
 
 

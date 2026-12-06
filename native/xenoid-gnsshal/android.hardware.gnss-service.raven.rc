@@ -1,0 +1,5 @@
+service vendor.gnss-hal-aidl /vendor/bin/hw/android.hardware.gnss-service.raven
+    class hal
+    user gps
+    group gps system
+    interface aidl android.hardware.gnss.IGnss/default

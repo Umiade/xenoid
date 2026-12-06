@@ -31,7 +31,9 @@ OUT="$ROOT/native/xenoid-zygote/libxenoid_zygote.so"
   -o "$OUT" \
   "$ROOT/native/xenoid-zygote/xenoid_zygote.c" \
   "$ROOT/native/xenoid-zygote/xenoid_drm.c" \
+  "$ROOT/native/xenoid-zygote/xenoid_gles_vk.c" \
   "$ROOT/native/xenoid-zygote/xenoid_drm_sret.S" \
   "$ROOT/native/xenoid-shim/xenoid_shim.c" \
+  "$ROOT/native/xenoid-hide/xenoid_policy.c" \
   -ldl
 echo "$OUT"

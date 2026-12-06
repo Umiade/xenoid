@@ -361,9 +361,10 @@ _RECORD_FIELDS = frozenset(
 class RuntimeImageError(RuntimeError):
     """A stable runtime-image failure with no private diagnostic payload."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, payload_destination: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        self.payload_destination = payload_destination
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2058,6 +2059,7 @@ class RuntimeImageBuilder:
             )
 
         found: dict[str, str] = {}
+        aliases: dict[str, str] = {}
         members_seen = 0
         blocked_ancestors: set[str] = set()
         # One set of replay budgets shared by every layer of this archive.
@@ -2170,8 +2172,28 @@ class RuntimeImageBuilder:
                             continue
                         if name not in wanted:
                             continue
+                        if member.issym():
+                            target_name = member.linkname
+                            if target_name.startswith("/"):
+                                target_name = target_name.lstrip("/")
+                            else:
+                                target_name = str(PurePosixPath(name).parent / target_name)
+                            normalized_target = PurePosixPath(target_name)
+                            if (
+                                not target_name
+                                or normalized_target.is_absolute()
+                                or ".." in normalized_target.parts
+                                or str(normalized_target) != target_name
+                            ):
+                                raise RuntimeImageError(
+                                    "runtime_image_archive_layout_invalid"
+                                )
+                            aliases[name] = target_name
+                            updates[name] = None
+                            continue
                         if not member.isfile() or member.size != wanted[name]:
                             updates[name] = None
+                            aliases.pop(name, None)
                             continue
                         extracted = layer.extractfile(member)
                         if extracted is None:
@@ -2185,6 +2207,7 @@ class RuntimeImageBuilder:
                                 digest_state.update(block)
                             self._payload_budget_check()
                         updates[name] = digest_state.hexdigest()
+                        aliases.pop(name, None)
                 while decompressed.read(_COPY_CHUNK):
                     pass
                 while reader.read(_COPY_CHUNK):
@@ -2203,16 +2226,34 @@ class RuntimeImageBuilder:
                 for path in tuple(found):
                     if path == target or path.startswith(target + "/"):
                         found.pop(path, None)
+                for path in tuple(aliases):
+                    if path == target or path.startswith(target + "/"):
+                        aliases.pop(path, None)
             for directory in opaque_directories:
                 prefix = directory + "/" if directory else ""
                 for path in tuple(found):
                     if not directory or path.startswith(prefix):
                         found.pop(path, None)
+                for path in tuple(aliases):
+                    if not directory or path.startswith(prefix):
+                        aliases.pop(path, None)
             for name, file_digest in updates.items():
                 if file_digest is None:
                     found.pop(name, None)
                 else:
                     found[name] = file_digest
+            for alias, target in sorted(aliases.items()):
+                seen = {alias}
+                for _ in range(32):
+                    if target in seen:
+                        break
+                    seen.add(target)
+                    if target in found:
+                        found[alias] = found[target]
+                        break
+                    if target not in aliases:
+                        break
+                    target = aliases[target]
         return found
 
     def _verify_archive_payload(self, archive_path: Path, context_path: Path) -> None:
@@ -2316,7 +2357,10 @@ class RuntimeImageBuilder:
             )
         for destination, identity in sorted(expected.items()):
             if actual.get(destination) != identity[0]:
-                raise RuntimeImageError("runtime_image_payload_mismatch")
+                raise RuntimeImageError(
+                    "runtime_image_payload_mismatch",
+                    payload_destination=destination,
+                )
 
     @staticmethod
     def _runtime_input_lock_name(input_sha: str) -> str:

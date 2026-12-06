@@ -17,6 +17,11 @@ Xenoid 是面向移动安全工作的受控 Android 13 ARM64 运行时，支持 
 - 基于 redroid `64only` 的持久化 Android 13 `arm64-v8a` 实例。
 - 内容寻址、幂等且可恢复的 artifact、镜像和运行时收敛。
 - Pixel 6 Pro（`raven`）画像；framework、property、HAL、procfs、sysfs、文件系统、蜂窝和 raw syscall 表面保持一致。
+- 可配置 guest/DRM 图形后端、CPU/内存/PID 限制，以及应用级 Mali-G78 GLES/Vulkan 查询身份。
+- 动态 Tensor telemetry、触控联动 IMU、audio/GNSS/fingerprint HAL，以及 Camera2 自动对焦与 FULL 能力。
+- 设备端 H.264/Opus 流媒体、认证的零依赖 Web Console、低延迟输入与 selector 自动化。
+- 崩溃安全的数据快照/克隆、签名事务 OTA，以及有界多实例 fleet 编排。
+- App/logcat/JDWP 调试、宿主网络整形、CI instrumentation、零占用 PCAP、可逆系统 CA，以及带验证清理的 opt-in Frida 会话。
 - 独立的国家、locale、时区、SIM、运营商、APN 与 LTE 小区画像。
 - 支持 SOCKS5、HTTP(S)、Clash、URI 列表和订阅的 fail-closed 全局代理。
 - 通过 token-gated rootd 提供受控 root 操作，不暴露应用可见的 `su`。
@@ -116,7 +121,7 @@ Android 用户数据，并释放其容器、数据卷、Docker 网络、端口�
 ./xenoid device regenerate
 ```
 
-`device regenerate` 在运行中的运行时上原位轮换设备、SIM、启动、存储、Google 与应用身份——一次软重启，不重建容器——同时保留用户数据与已安装应用。该命令接受 `--dry-run`，不再接受 `--skip-build`；`up --skip-build` 仍然可用。microG 轮换完成后使用 `googleIdentityMode=offline-seeded`，因此 FCM 注册与投递不可用。
+`device regenerate` 在运行中的运行时上原位轮换设备、SIM、启动、存储、Google 与应用身份——一次软重启，不重建容器——同时保留用户数据与已安装应用。默认 `offline-seeded` 模式会禁用 microG check-in（`cloudMessaging=unsupported`）；传入 `--google-identity-mode online-checkin` 可在联网/代理就绪时获取新的服务端 GSF ID 并保留 FCM 能力。
 
 ### 全局代理
 
@@ -132,7 +137,34 @@ chmod 600 /path/to/proxy-source
 
 秘密不应出现在命令参数中。代理失败时保持 quarantine，不会静默恢复直连。
 
-### Root、应用、相机与检查
+### Web Console、快照、群控与调试检查
+
+```bash
+# 启动内置零依赖 Web Console（4/9/16/32 群控墙 + 60fps H.264 单机工作台）
+./xenoid console --bind 127.0.0.1 --port 8765 --open-browser
+
+# 快速截图、无痕 UI 选择器、快照与带数据克隆
+./xenoid screenshot --out /tmp/screen.png
+./xenoid ui dump
+./xenoid snapshot create clean-baseline
+./xenoid --instance phone-b init --from default --clone-data
+./xenoid fleet status --all --concurrency 4
+
+# 开发者调试、宿主机网络整形与 CI 自动化测试
+./xenoid app list --third-party
+./xenoid logcat --package com.example.app --lines 200
+./xenoid network profile lte-poor
+./xenoid test instrument app.apk test.apk --junit-out /tmp/junit.xml
+
+# 宿主机零残留 PCAP 抓包、可逆系统 CA 与按需 Frida 清理
+./xenoid capture start --bpf "tcp port 443"
+./xenoid capture stop --out /tmp/trace.pcap
+./xenoid inspect ca-install /path/to/ca.pem
+./xenoid frida install && ./xenoid frida start --random-port
+./xenoid inspect cleanup
+```
+
+### Root、应用与相机
 
 ```bash
 ./xenoid root status
@@ -144,12 +176,6 @@ chmod 600 /path/to/proxy-source
 
 ./xenoid camera set photo /path/to/image.png
 ./xenoid camera status --check
-
-python -m pip install frida-tools
-./xenoid frida install
-./xenoid frida start
-./xenoid frida load-script com.example.app frida/scripts/xenoid-default.js --spawn
-./xenoid frida stop
 ```
 
 ### Google 服务

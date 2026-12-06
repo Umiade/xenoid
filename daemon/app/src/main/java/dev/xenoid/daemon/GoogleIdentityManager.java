@@ -10,6 +10,18 @@ import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.transform.TransformerFactory;
+import javax.xml.transform.dom.DOMSource;
+import javax.xml.transform.stream.StreamResult;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.LinkedHashMap;
@@ -54,6 +66,15 @@ final class GoogleIdentityManager implements AutoCloseable {
             Uri.parse("content://com.google.android.gsf.gservices");
     private static final String GSERVICES_CHANGED_ACTION =
             "com.google.gservices.intent.action.GSERVICES_CHANGED";
+    private static final String CHECKIN_TRIGGER_ACTION =
+            "android.server.checkin.CHECKIN";
+    private static final String CHECKIN_TRIGGER_COMPONENT =
+            "com.google.android.gms/org.microg.gms.checkin.TriggerReceiver";
+    private static final String ONLINE_CHECKIN_MODE = "online-checkin";
+    private static final long DEFAULT_ONLINE_CHECKIN_TIMEOUT_MS = 60_000L;
+    private static final long MIN_ONLINE_CHECKIN_TIMEOUT_MS = 1_000L;
+    private static final long MAX_PREFERENCES_BYTES = 65536L;
+    private static final long ONLINE_CHECKIN_POLL_MS = 1_000L;
     private static final long BIND_TIMEOUT_MS = 10_000L;
     private static final long HEAL_INITIAL_BACKOFF_MS = 250L;
     private static final long HEAL_MAX_BACKOFF_MS = 10_000L;
@@ -192,6 +213,14 @@ final class GoogleIdentityManager implements AutoCloseable {
             boolean offlineSeeded = Boolean.TRUE.equals(seedState.get("seeded"));
             String seededGsf = offlineSeeded
                     ? (String) seedState.get("gsfAndroidId") : null;
+            boolean onlineCheckin = false;
+            if (!offlineSeeded) {
+                Map<String, Object> modeState = onlineCheckinModeState();
+                if (!Boolean.TRUE.equals(modeState.get("ok"))) {
+                    return failure(errorCode(modeState, "google_identity_unavailable"));
+                }
+                onlineCheckin = Boolean.TRUE.equals(modeState.get("onlineCheckin"));
+            }
             Map<String, Object> surface = RootHelper.googleProviderSurface();
             if (!Boolean.TRUE.equals(surface.get("pinned"))) {
                 return failure(errorCode(surface, "google_identity_unavailable"));
@@ -207,13 +236,17 @@ final class GoogleIdentityManager implements AutoCloseable {
             try {
                 String advertisingId = readAdvertisingId(binder);
                 if (!wellFormedAdvertisingId(advertisingId)
-                        || offlineSeeded && EMPTY_AD_ID.equals(advertisingId)) {
+                        || (offlineSeeded || onlineCheckin)
+                                && EMPTY_AD_ID.equals(advertisingId)) {
                     return failure("google_identity_advertising_id_invalid");
                 }
                 String gsfAndroidId = readGsfAndroidId();
                 boolean gsfPresent = validGsfAndroidId(gsfAndroidId);
                 if (offlineSeeded && (!gsfPresent || !seededGsf.equals(gsfAndroidId))) {
                     return failure("google_identity_gsf_id_invalid");
+                }
+                if (onlineCheckin && !onlineCheckinDurable(gsfAndroidId)) {
+                    return failure("google_online_checkin_failed");
                 }
                 return success(
                         advertisingId, gsfPresent ? gsfAndroidId : null, offlineSeeded);
@@ -222,7 +255,6 @@ final class GoogleIdentityManager implements AutoCloseable {
             }
         }
     }
-
     Map<String, Object> activate(String gsfAndroidId) {
         if (!validGsfAndroidId(gsfAndroidId)) {
             return failure("google_identity_target_invalid");
@@ -240,6 +272,7 @@ final class GoogleIdentityManager implements AutoCloseable {
             if (!Boolean.TRUE.equals(seeded.get("ok"))) {
                 return failure("google_identity_seed_failed");
             }
+            if (!clearOnlineCheckinMarker()) return failure("google_identity_seed_failed");
             try {
                 IBinder binder = awaitAdvertisingBinder();
                 if (binder == null) {
@@ -257,6 +290,331 @@ final class GoogleIdentityManager implements AutoCloseable {
                 return failure("google_identity_unavailable");
             }
             return observe(true, gsfAndroidId);
+        }
+    }
+
+    /**
+     * Opt-in online check-in rotation for pinned microG: clears the offline
+     * GSF marker, checkin.xml, gservices.db android_id, and stale GCM
+     * registrations while GmsCore is force-stopped (preserving unrelated user
+     * and microG data), enables checkin + MCS services, triggers microG's real
+     * Checkin TriggerReceiver, resets GAID, and polls until a fresh server-
+     * assigned GSF ID differing from {@code previousGsfSha256} is observed.
+     * Never falls back to offline seeding on timeout or network failure.
+     */
+    Map<String, Object> activateOnlineCheckin(String previousGsfSha256, long timeoutMs) {
+        try (RootHelper.ConnectionHandle handle = RootHelper.newConnectionHandle();
+                RootHelper.ConnectionScope scope = RootHelper.bindConnectionHandle(handle)) {
+            handle.setTimeoutCapMs((int) Math.max(0, Math.min(DEFAULT_ONLINE_CHECKIN_TIMEOUT_MS, timeoutMs)));
+            return runOnlineCheckin(previousGsfSha256, timeoutMs);
+        }
+    }
+
+    private Map<String, Object> runOnlineCheckin(String previousGsfSha256, long timeoutMs) {
+        if (previousGsfSha256 == null || !previousGsfSha256.matches("[0-9a-f]{64}")) {
+            return failure("google_identity_target_invalid");
+        }
+        if (timeoutMs < MIN_ONLINE_CHECKIN_TIMEOUT_MS || timeoutMs > DEFAULT_ONLINE_CHECKIN_TIMEOUT_MS) {
+            return failure("google_identity_target_invalid");
+        }
+        synchronized (opLock) {
+            if (closed) {
+                return failure("google_identity_unavailable");
+            }
+            Map<String, Object> surface = RootHelper.googleProviderSurface();
+            if (!Boolean.TRUE.equals(surface.get("pinned"))) {
+                return failure(errorCode(surface, "google_identity_unavailable"));
+            }
+            long deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs;
+            Map<String, Object> mode = onlineCheckinModeState();
+            if (!Boolean.TRUE.equals(mode.get("ok"))) {
+                return failure(errorCode(mode, "google_online_checkin_failed"));
+            }
+            if (Boolean.TRUE.equals(mode.get("onlineCheckin"))) {
+                Map<String, Object> existing = status();
+                if (android.os.SystemClock.elapsedRealtime() < deadline
+                        && Boolean.TRUE.equals(existing.get("ok"))
+                        && !previousGsfSha256.equals(existing.get("gsfAndroidIdSha256"))) {
+                    if (!invalidateGoogleServicesCaches()) return failure("google_identity_cache_invalidation_failed");
+                    return existing;
+                }
+            }
+            disconnect();
+            Map<String, Object> prepared = prepareOnlineCheckinState();
+            if (!Boolean.TRUE.equals(prepared.get("ok"))) {
+                return failure("google_online_checkin_failed");
+            }
+            Map<String, Object> trigger = RootHelper.exec(
+                    "am broadcast -a " + CHECKIN_TRIGGER_ACTION
+                            + " -n " + CHECKIN_TRIGGER_COMPONENT);
+            if (!Boolean.TRUE.equals(trigger.get("ok"))) {
+                return failure("google_online_checkin_failed");
+            }
+            String advertisingId;
+            try {
+                IBinder binder = awaitAdvertisingBinder();
+                if (binder == null) {
+                    return failure("google_identity_service_unavailable");
+                }
+                String reset = resetAdvertisingId(binder);
+                setAdTrackingLimitedGlobally(binder, false);
+                advertisingId = readAdvertisingId(binder);
+                if (!validAdvertisingId(reset)
+                        || !validAdvertisingId(advertisingId)
+                        || !reset.equals(advertisingId)) {
+                    return failure("google_identity_advertising_id_invalid");
+                }
+            } catch (Throwable ignored) {
+                return failure("google_identity_unavailable");
+            }
+            Map<String, Object> accepted = awaitOnlineIdentity(previousGsfSha256, deadline,
+                    android.os.SystemClock::elapsedRealtime, this::inspect, Thread::sleep);
+            if (Boolean.TRUE.equals(accepted.get("ok")) && !invalidateGoogleServicesCaches()) {
+                return failure("google_identity_cache_invalidation_failed");
+            }
+            return accepted;
+        }
+    }
+
+    interface CheckinSleeper { void sleep(long ms) throws InterruptedException; }
+
+    static Map<String, Object> awaitOnlineIdentity(String previousGsf, long deadline,
+            java.util.function.LongSupplier clock,
+            java.util.function.Supplier<Map<String, Object>> inspect,
+            CheckinSleeper sleeper) {
+        while (clock.getAsLong() < deadline) {
+            Map<String, Object> value = inspect.get();
+            if (clock.getAsLong() >= deadline) break;
+            if (Boolean.TRUE.equals(value.get("ok"))
+                    && Boolean.FALSE.equals(value.get("offlineSeeded"))
+                    && Boolean.TRUE.equals(value.get("gsfAndroidIdPresent"))
+                    && value.get("gsfAndroidIdSha256") instanceof String
+                    && ((String) value.get("gsfAndroidIdSha256")).matches("[0-9a-f]{64}")
+                    && !previousGsf.equals(value.get("gsfAndroidIdSha256"))) return value;
+            long remaining = deadline - clock.getAsLong();
+            if (remaining <= 0) break;
+            try {
+                sleeper.sleep(Math.min(ONLINE_CHECKIN_POLL_MS, remaining));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return failure("google_online_checkin_failed");
+    }
+
+    /** Preserve every unrelated preference even in compact one-line XML. */
+    static byte[] onlinePreferences(String xml) throws Exception {
+        Document doc = preferenceDocument(xml);
+        Element root = doc.getDocumentElement();
+        if (!"map".equals(root.getTagName())) throw new IllegalArgumentException("invalid preferences");
+        for (String key : new String[]{"checkin_enable_service", "gcm_enable_mcs_service"}) {
+            NodeList children = root.getChildNodes();
+            for (int i = children.getLength() - 1; i >= 0; i--) {
+                Node node = children.item(i);
+                if (node instanceof Element && key.equals(((Element) node).getAttribute("name"))) {
+                    root.removeChild(node);
+                }
+            }
+            Element enabled = doc.createElement("boolean");
+            enabled.setAttribute("name", key);
+            enabled.setAttribute("value", "true");
+            root.appendChild(enabled);
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        TransformerFactory.newInstance().newTransformer().transform(new DOMSource(doc), new StreamResult(out));
+        if (out.size() > 65536) throw new IllegalArgumentException("preferences too large");
+        return out.toByteArray();
+    }
+
+    static boolean onlineIdentityRecordsValid(String checkin, String preferences, String gsf) {
+        try {
+            Map<String, Element> records = preferenceRecords(checkin);
+            Map<String, Element> prefs = preferenceRecords(preferences);
+            for (String key : new String[]{"androidId", "securityToken", "lastCheckin"}) {
+                if (!records.containsKey(key) || !"long".equals(records.get(key).getTagName())) return false;
+            }
+            if (!gsf.equals(records.get("androidId").getAttribute("value"))
+                    || Long.parseLong(records.get("securityToken").getAttribute("value")) == 0
+                    || Long.parseLong(records.get("lastCheckin").getAttribute("value")) <= 0) return false;
+            for (String key : new String[]{"checkin_enable_service", "gcm_enable_mcs_service"}) {
+                if (!prefs.containsKey(key) || !"boolean".equals(prefs.get(key).getTagName())
+                        || !"true".equals(prefs.get(key).getAttribute("value"))) return false;
+            }
+            return true;
+        } catch (Exception invalid) {
+            return false;
+        }
+    }
+
+    private static Map<String, Element> preferenceRecords(String xml) throws Exception {
+        Element root = preferenceDocument(xml).getDocumentElement();
+        if (!"map".equals(root.getTagName())) throw new IllegalArgumentException();
+        Map<String, Element> records = new LinkedHashMap<>();
+        NodeList children = root.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            if (!(children.item(i) instanceof Element)) continue;
+            Element value = (Element) children.item(i);
+            String name = value.getAttribute("name");
+            if (name.isEmpty() || records.put(name, value) != null) throw new IllegalArgumentException();
+        }
+        return records;
+    }
+
+    private static Document preferenceDocument(String xml) throws Exception {
+        byte[] bytes = xml.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_PREFERENCES_BYTES || xml.contains("<!DOCTYPE") || xml.contains("<!ENTITY")) {
+            throw new IllegalArgumentException("invalid preferences");
+        }
+        // Android's Harmony parser does not implement Xerces-specific feature
+        // URIs. Without a DTD no external or recursively defined entity exists.
+        return DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(new ByteArrayInputStream(bytes));
+    }
+
+    private static boolean onlineCheckinDurable(String gsf) {
+        if (!validGsfAndroidId(gsf)) return false;
+        Map<String, Object> read = RootHelper.exec(
+                "p=/data/user/0/com.google.android.gms;s=$p/shared_prefs;"
+                        + "test -d $p;test ! -L $p;test -d $s;test ! -L $s;"
+                        + "u=$(stat -c %u $p);"
+                        + "for f in $s/checkin.xml $s/com.google.android.gms_preferences.xml;do "
+                        + "test -f $f;test ! -L $f;test $(stat -c %h $f) = 1;test $(stat -c %u $f) = $u;"
+                        + "test $(stat -c %s $f) -le 65536;base64 -w 0 $f;printf '\\n';done");
+        if (!Boolean.TRUE.equals(read.get("ok"))) return false;
+        try {
+            String[] rows = String.valueOf(read.get("stdout")).split("\n");
+            if (rows.length != 2) return false;
+            String checkin = new String(java.util.Base64.getDecoder().decode(rows[0]), StandardCharsets.UTF_8);
+            String prefs = new String(java.util.Base64.getDecoder().decode(rows[1]), StandardCharsets.UTF_8);
+            return onlineIdentityRecordsValid(checkin, prefs, gsf);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private static Map<String, Object> onlineCheckinModeState() {
+        String command = "x=/data/local/tmp/xenoid-profile;f=$x/google_identity_mode;"
+                + "if [ -L $x ];then echo invalid;exit 0;fi;"
+                + "if [ ! -e $x ];then echo absent;exit 0;fi;"
+                + "if [ ! -d $x ]||[ \"$(readlink -f $x)\" != $x ]"
+                + "||[ \"$(stat -c %u:%g:%a $x)\" != 0:0:700 ];then echo invalid;exit 0;fi;"
+                + "if [ -L $f ];then echo invalid;exit 0;fi;"
+                + "if [ ! -e $f ];then echo absent;exit 0;fi;"
+                + "if [ ! -f $f ]||[ \"$(stat -c %h $f)\" != 1 ]"
+                + "||[ \"$(stat -c %u:%g:%a $f)\" != 0:0:600 ];then echo invalid;exit 0;fi;"
+                + "v=$(cat $f);"
+                + "if [ \"$v\" = \"" + ONLINE_CHECKIN_MODE + "\" ];then echo online;else echo invalid;fi";
+        Map<String, Object> ran = RootHelper.exec(command);
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (Boolean.TRUE.equals(ran.get("ok"))) {
+            String[] lines = String.valueOf(ran.get("stdout")).split("\n", -1);
+            if ("absent".equals(lines[0])) {
+                out.put("ok", true);
+                out.put("onlineCheckin", false);
+                return out;
+            }
+            if ("online".equals(lines[0])) {
+                out.put("ok", true);
+                out.put("onlineCheckin", true);
+                return out;
+            }
+            out.put("ok", false);
+            out.put("error", "google_identity_mode_invalid");
+            return out;
+        }
+        out.put("ok", false);
+        out.put("error", "google_identity_unavailable");
+        return out;
+    }
+
+    private static boolean clearOnlineCheckinMarker() {
+        Map<String, Object> mode = onlineCheckinModeState();
+        if (!Boolean.TRUE.equals(mode.get("ok"))) return false;
+        if (!Boolean.TRUE.equals(mode.get("onlineCheckin"))) return true;
+        return Boolean.TRUE.equals(RootHelper.exec(
+                "x=/data/local/tmp/xenoid-profile;rm -f $x/google_identity_mode;sync -f $x").get("ok"));
+    }
+
+    private Map<String, Object> prepareOnlineCheckinState() {
+        String gservicesMainSql = "BEGIN IMMEDIATE;"
+                + "DELETE FROM main WHERE name='android_id';"
+                + "COMMIT;PRAGMA wal_checkpoint(TRUNCATE);";
+        String gservicesOverridesSql = "BEGIN IMMEDIATE;"
+                + "DELETE FROM overrides WHERE name='android_id';"
+                + "COMMIT;PRAGMA wal_checkpoint(TRUNCATE);";
+        String gcmSql = "BEGIN IMMEDIATE;"
+                + "DELETE FROM registrations;"
+                + "COMMIT;PRAGMA wal_checkpoint(TRUNCATE);";
+        String command = "set -eu;umask 077;"
+                + "p=/data/user/0/com.google.android.gms;"
+                + "d=$p/databases;s=$p/shared_prefs;"
+                + "q=$s/com.google.android.gms_preferences.xml;qb=$q.bak;"
+                + "c=$s/checkin.xml;cb=$c.bak;"
+                + "b=$d/gservices.db;g=$d/gcmstatus;"
+                + "x=/data/local/tmp/xenoid-profile;"
+                + "m=$x/gsf_android_id;md=$x/google_identity_mode;mt=$md.tmp;"
+                + "qt=$s/.q.x;ct=$s/.c.x;"
+                + "[ -d $p ];[ ! -L $p ];[ \"$(readlink -f $p)\" = $p ];"
+                + "u=$(stat -c %u $p);gr=$(stat -c %g $p);"
+                + "case $u:$gr in ''|*[!0-9:]*) exit 1;;esac;[ $u -gt 0 ];"
+                + "vdir(){ [ -d \"$1\" ]&&[ ! -L \"$1\" ]&&[ \"$(readlink -f \"$1\")\" = \"$1\" ];};"
+                + "vown(){ o=$(stat -c %u:%g \"$1\");[ \"$o\" = \"$u:$gr\" ]||[ \"$o\" = 0:0 ];};"
+                + "vfile(){ [ ! -L \"$1\" ]&&[ -f \"$1\" ]&&[ \"$(stat -c %h \"$1\")\" = 1 ]&&vown \"$1\";};"
+                + "pre(){ vdir $p;[ \"$(stat -c %u:%g $p)\" = \"$u:$gr\" ];"
+                + "vdir $x;[ \"$(stat -c %u:%g:%a $x)\" = 0:0:700 ];"
+                + "for z in $d $s;do if [ -e $z ]||[ -L $z ];then vdir $z;vown $z;fi;done;"
+                + "for f in $b $b-journal $b-wal $b-shm $g $g-journal $g-wal $g-shm"
+                + " $q $qb $c $cb $qt $ct;do"
+                + " if [ -L $f ];then exit 1;fi;if [ -e $f ];then vfile $f;fi;done;"
+                + "for f in $m $md $mt;do [ ! -L $f ];if [ -e $f ];then [ -f $f ];"
+                + "[ \"$(stat -c %h:%u:%g:%a $f)\" = 1:0:0:600 ];fi;done;};"
+                + "pre;am force-stop com.google.android.gms;pre;"
+                + "r=$q;[ ! -f $qb ]||r=$qb;"
+                + "if [ -f $r ];then test $(stat -c %s $r) -le 65536;cat $r;else printf '<map/>';fi";
+        Map<String, Object> preferences = RootHelper.exec(command);
+        if (!Boolean.TRUE.equals(preferences.get("ok"))) return preferences;
+        File staged = null;
+        try {
+            byte[] xml = onlinePreferences(String.valueOf(preferences.get("stdout")));
+            staged = File.createTempFile(".google-online-", ".xml", context.getNoBackupFilesDir());
+            try (FileOutputStream out = new FileOutputStream(staged)) {
+                out.write(xml);
+                out.flush();
+                out.getFD().sync();
+            }
+            android.system.Os.chmod(staged.getAbsolutePath(), 0600);
+            command = command.substring(0, command.indexOf("pre;am force-stop"))
+                + "pre;"
+                + "a=" + RootHelper.shellQuote(staged.getAbsolutePath()) + ";"
+                + "test -f $a;test ! -L $a;test $(stat -c %h $a) = 1;"
+                + "test $(stat -c %u $a) = " + android.os.Process.myUid() + ";"
+                + "for z in $d $s;do if [ ! -e $z ];then mkdir $z;fi;chown $u:$gr $z;chmod 700 $z;done;"
+                + "rm -f $m $c $cb;sync -f $x;sync -f $s;"
+                + "cp $a $qt;chown $u:$gr $qt;chmod 660 $qt;restorecon $qt;sync -f $qt;"
+                + "mv -f $qt $q;sync -f $q;sync -f $s;rm -f $qb;sync -f $s;"
+                + "export ANDROID_DATA=/data ANDROID_ROOT=/system"
+                + " ANDROID_TZDATA_ROOT=/apex/com.android.tzdata"
+                + " ANDROID_I18N_ROOT=/apex/com.android.i18n;"
+                + "if [ -f $b ];then"
+                + " if [ \"$(/system/bin/sqlite3 $b \"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='main';\")\" = 1 ];then"
+                + "  /system/bin/sqlite3 $b " + RootHelper.shellQuote(gservicesMainSql) + ";fi;"
+                + " if [ \"$(/system/bin/sqlite3 $b \"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='overrides';\")\" = 1 ];then"
+                + "  /system/bin/sqlite3 $b " + RootHelper.shellQuote(gservicesOverridesSql) + ";fi;"
+                + " rm -f $b-journal $b-wal $b-shm;chown $u:$gr $b;chmod 660 $b;"
+                + " restorecon $b >/dev/null 2>&1 || true;sync -f $b;fi;"
+                + "if [ -f $g ];then"
+                + " if [ \"$(/system/bin/sqlite3 $g \"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='registrations';\")\" = 1 ];then"
+                + "  /system/bin/sqlite3 $g " + RootHelper.shellQuote(gcmSql) + ";fi;"
+                + " rm -f $g-journal $g-wal $g-shm;chown $u:$gr $g;chmod 660 $g;"
+                + " restorecon $g >/dev/null 2>&1 || true;sync -f $g;fi;"
+                + "sync -f $d;rm -f $mt;printf '%s\\n' '" + ONLINE_CHECKIN_MODE + "' >$mt;"
+                + "chown 0:0 $mt;chmod 600 $mt;sync -f $mt;mv -f $mt $md;sync -f $x;"
+                + "[ \"$(stat -c %h:%u:%g:%a $md)\" = 1:0:0:600 ]";
+            return RootHelper.exec(command);
+        } catch (Exception failed) {
+            return failure("google_online_checkin_failed");
+        } finally {
+            if (staged != null) staged.delete();
         }
     }
 
@@ -288,7 +646,15 @@ final class GoogleIdentityManager implements AutoCloseable {
         boolean offlineSeeded = Boolean.TRUE.equals(seedState.get("seeded"));
         String seededGsf = offlineSeeded
                 ? (String) seedState.get("gsfAndroidId") : null;
-        if (offlineSeeded) {
+        boolean onlineCheckin = false;
+        if (!offlineSeeded) {
+            Map<String, Object> modeState = onlineCheckinModeState();
+            if (!Boolean.TRUE.equals(modeState.get("ok"))) {
+                return failure(errorCode(modeState, "google_identity_unavailable"));
+            }
+            onlineCheckin = Boolean.TRUE.equals(modeState.get("onlineCheckin"));
+        }
+        if (offlineSeeded || onlineCheckin) {
             Map<String, Object> surface = RootHelper.googleProviderSurface();
             if (!Boolean.TRUE.equals(surface.get("pinned"))) {
                 return failure(errorCode(surface, "google_identity_unavailable"));
@@ -299,14 +665,15 @@ final class GoogleIdentityManager implements AutoCloseable {
             if (binder == null) {
                 return failure("google_identity_service_unavailable");
             }
-            if (offlineSeeded) {
+            if (offlineSeeded || onlineCheckin) {
                 // The exact provider guard ran before bind/start.  Only the
                 // pinned MemoryAdvertisingIdConfiguration is mutated here.
                 setAdTrackingLimitedGlobally(binder, false);
             }
             String advertisingId = readAdvertisingId(binder);
             if (!wellFormedAdvertisingId(advertisingId)
-                    || offlineSeeded && EMPTY_AD_ID.equals(advertisingId)) {
+                    || (offlineSeeded || onlineCheckin)
+                            && EMPTY_AD_ID.equals(advertisingId)) {
                 return failure("google_identity_advertising_id_invalid");
             }
             String gsfAndroidId = readGsfAndroidId();
@@ -317,6 +684,9 @@ final class GoogleIdentityManager implements AutoCloseable {
             if (offlineSeeded
                     && (!gsfPresent || seededGsf == null || !seededGsf.equals(gsfAndroidId))) {
                 return failure("google_identity_gsf_id_invalid");
+            }
+            if (onlineCheckin && !onlineCheckinDurable(gsfAndroidId)) {
+                return failure("google_online_checkin_failed");
             }
             Map<String, Object> result = success(
                     advertisingId, gsfPresent ? gsfAndroidId : null, offlineSeeded);

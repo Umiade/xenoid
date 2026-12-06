@@ -21,6 +21,12 @@ IDENTITY_SCHEMA = "dev.xenoid.device-identity/v1"
 STATE_FILENAME = "device-identity.json"
 REGENERATE_SCHEMA = "dev.xenoid.device-regenerate/v3"
 REGENERATE_FILENAME = "device-regenerate-v3.json"
+GOOGLE_IDENTITY_MODE_OFFLINE = "offline-seeded"
+GOOGLE_IDENTITY_MODE_ONLINE = "online-checkin"
+GOOGLE_IDENTITY_MODES = frozenset({
+    GOOGLE_IDENTITY_MODE_OFFLINE,
+    GOOGLE_IDENTITY_MODE_ONLINE,
+})
 _LEGACY_JOURNAL_MARKERS = (
     "device-regenerate.json",
     "device-regenerate-v2.json",
@@ -71,6 +77,14 @@ _REGENERATION_KEYS = {
     "updatedAt",
     "restartRequestedUserspaceEpoch",
     "restartCompletedUserspaceEpoch",
+    "googleIdentityMode",
+    "observedOnlineGsfDigest",
+    "onlineCheckinRequested",
+}
+_LEGACY_V3_REGENERATION_KEYS = _REGENERATION_KEYS - {
+    "googleIdentityMode",
+    "observedOnlineGsfDigest",
+    "onlineCheckinRequested",
 }
 _REGENERATION_BEFORE_KEYS = {
     "containerId",
@@ -548,7 +562,11 @@ class RegenerationJournal:
         return self.load() is not None
 
     def validate(self, raw: Mapping[str, Any]) -> dict[str, Any]:
-        if not isinstance(raw, Mapping) or set(raw) != _REGENERATION_KEYS:
+        if (
+            not isinstance(raw, Mapping)
+            or set(raw) != _REGENERATION_KEYS
+            and set(raw) != _LEGACY_V3_REGENERATION_KEYS
+        ):
             raise IdentityError(
                 "device_regeneration_state_invalid",
                 "invalid device regeneration journal",
@@ -600,6 +618,54 @@ class RegenerationJournal:
                 "device_regeneration_state_invalid",
                 "invalid device regeneration userspace epoch",
             )
+        google_identity_mode = raw.get(
+            "googleIdentityMode",
+            GOOGLE_IDENTITY_MODE_OFFLINE,
+        )
+        if not isinstance(google_identity_mode, str) or google_identity_mode not in GOOGLE_IDENTITY_MODES:
+            raise IdentityError(
+                "device_regeneration_state_invalid",
+                "invalid device regeneration Google identity mode",
+            )
+        online_requested = raw.get("onlineCheckinRequested", False)
+        if not isinstance(online_requested, bool) or (google_identity_mode == GOOGLE_IDENTITY_MODE_OFFLINE and online_requested):
+            raise IdentityError("device_regeneration_state_invalid", "invalid online check-in request commitment")
+        if online_requested and phase not in {"soft_rebooted", "google_reset", "verified", "committed"}:
+            raise IdentityError("device_regeneration_state_invalid", "online check-in cannot precede the soft reboot")
+        observed_online_gsf = raw.get("observedOnlineGsfDigest", "")
+        if not isinstance(observed_online_gsf, str) or (
+            observed_online_gsf != ""
+            and _EPOCH.fullmatch(observed_online_gsf) is None
+        ):
+            raise IdentityError(
+                "device_regeneration_state_invalid",
+                "invalid device regeneration online GSF digest",
+            )
+        if (
+            google_identity_mode == GOOGLE_IDENTITY_MODE_OFFLINE
+            and observed_online_gsf != ""
+        ):
+            raise IdentityError(
+                "device_regeneration_state_invalid",
+                "offline regeneration journal cannot record an online GSF digest",
+            )
+        if (
+            observed_online_gsf != ""
+            and (not online_requested or observed_online_gsf == before["gsfAndroidIdDigest"])
+        ):
+            raise IdentityError(
+                "device_regeneration_state_invalid",
+                "online regeneration GSF digest did not rotate from before-state",
+            )
+        if (
+            google_identity_mode == GOOGLE_IDENTITY_MODE_ONLINE
+            and phase in {"google_reset", "verified", "committed"}
+            and observed_online_gsf == ""
+        ):
+            raise IdentityError(
+                "device_regeneration_state_invalid",
+                "online regeneration requires a committed server GSF digest before completion",
+            )
         return {
             "schema": REGENERATE_SCHEMA,
             "instanceId": self.context.instance_id,
@@ -611,6 +677,9 @@ class RegenerationJournal:
             "updatedAt": updated_at,
             "restartRequestedUserspaceEpoch": restart_requested_userspace,
             "restartCompletedUserspaceEpoch": restart_completed_userspace,
+            "googleIdentityMode": google_identity_mode,
+            "observedOnlineGsfDigest": observed_online_gsf,
+            "onlineCheckinRequested": online_requested,
         }
 
     def prepare(
@@ -618,11 +687,18 @@ class RegenerationJournal:
         transaction_id: str,
         before: Mapping[str, Any],
         target: Mapping[str, Any],
+        *,
+        google_identity_mode: str = GOOGLE_IDENTITY_MODE_OFFLINE,
     ) -> dict[str, Any]:
         if self.load() is not None:
             raise IdentityError(
                 "device_regeneration_state_invalid",
                 "device regeneration journal already exists",
+            )
+        if google_identity_mode not in GOOGLE_IDENTITY_MODES:
+            raise IdentityError(
+                "device_regeneration_state_invalid",
+                "invalid device regeneration Google identity mode",
             )
         transaction = _regeneration_text(transaction_id, _TRANSACTION)
         now = _now()
@@ -638,9 +714,11 @@ class RegenerationJournal:
                 "updatedAt": now,
                 "restartRequestedUserspaceEpoch": "",
                 "restartCompletedUserspaceEpoch": "",
+                "googleIdentityMode": google_identity_mode,
+                "observedOnlineGsfDigest": "",
+                "onlineCheckinRequested": False,
             }
         )
-
     def advance(self, phase: str, **updates: Any) -> dict[str, Any]:
         state = self.load()
         if state is None:
@@ -661,11 +739,31 @@ class RegenerationJournal:
                 "device regeneration phase transition is not monotonic",
             )
         unknown = set(updates) - _REGENERATION_KEYS
-        if unknown or {"schema", "instanceId", "transactionId", "before", "target", "createdAt"} & set(updates):
+        immutable = {
+            "schema",
+            "instanceId",
+            "transactionId",
+            "before",
+            "target",
+            "createdAt",
+            "googleIdentityMode",
+        }
+        if unknown or immutable & set(updates):
             raise IdentityError(
                 "device_regeneration_state_invalid",
                 "invalid device regeneration journal update",
             )
+        if (
+            "observedOnlineGsfDigest" in updates
+            and state["observedOnlineGsfDigest"]
+            and updates["observedOnlineGsfDigest"] != state["observedOnlineGsfDigest"]
+        ):
+            raise IdentityError(
+                "device_regeneration_state_invalid",
+                "committed online GSF digest cannot be modified",
+            )
+        if state["onlineCheckinRequested"] and updates.get("onlineCheckinRequested") is False:
+            raise IdentityError("device_regeneration_state_invalid", "online check-in request cannot be revoked")
         return self._write(
             {
                 **state,

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "../xenoid-hide/xenoid_policy.h"
 #include <dlfcn.h>
 #include <dirent.h>
 #include <errno.h>
@@ -178,20 +179,6 @@ static long profile_cpu_frequency(int cpu, int maximum) {
       leaf, maximum ? maximums[cpu] : minimums[cpu], 1, 10000000);
 }
 
-static unsigned long long profile_memory_bytes(const char *leaf, unsigned long long fallback) {
-  long value = profile_long_value(leaf, (long)fallback, 0, (long)(1ULL << 50));
-  return (unsigned long long)value;
-}
-
-static unsigned long long profile_total_memory_bytes(void) {
-  const unsigned long long fallback = 12ULL * 1024ULL * 1024ULL * 1024ULL;
-  unsigned long long bytes = profile_memory_bytes("memory_totalBytes", fallback);
-  unsigned long long kib = profile_memory_bytes("memory_totalKiB", fallback / 1024ULL);
-  if (kib < 1048576ULL || kib > (1ULL << 40) || bytes != kib * 1024ULL) {
-    return fallback;
-  }
-  return bytes;
-}
 
 static char *load_boot_id(void) {
   char p[512];
@@ -251,9 +238,14 @@ static uint64_t load_statfs_fsid(void) {
 } while(0)
 
 static int line_hidden(const char *l) {
-  static const char *tcp_ports[]={":15B3",":69A2",":69A3",":494D",":494E",":494F",":90ED",":9999",NULL};
-  static const char *markers[]={"xenoid","libxenoid","shim",".fs64",".netd-helper","frida","gum-js-loop","gmain","gdbus","magisk","zygisk","xposed","lsposed","/su","/system/xbin/su","docker","containerd","overlayfs","upperdir=","workdir=","lowerdir=","/var/lib/","xenoid-overlay","xenoid-data","virtio","xen","vbox","vmw","/data/local/tmp","/data/asan","asan.","OpenStack","KVM","QEMU","PCI Bus","PCI-MSIX","virtio-pci","xen_","amd_","epyc","jdwp","libadbconnection","@jdwp",NULL};
-  return str_contains_any(l,tcp_ports) || str_contains_any(l,markers);
+  static const char *control_ports[]={":494D",":494E",":494F",":90ED",":9999",NULL};
+  static const char *markers[]={
+    "xenoid", "shim", ".netd-helper", "docker", "containerd", "overlayfs", "upperdir=", "workdir=",
+    "lowerdir=", "/var/lib/", "virtio", "xen", "vbox", "vmw", "/data/asan", "asan.",
+    "OpenStack", "KVM", "QEMU", "PCI Bus", "PCI-MSIX", "amd_", "epyc", NULL
+  };
+  return str_contains_any(l, control_ports) || str_contains_any(l, markers) ||
+         xenoid_policy_line_hidden(xenoid_policy_current(), l);
 }
 
 static int is_maps_text_path(const char *path) {
@@ -418,11 +410,9 @@ static int is_environ_file(const char *p){ return p && strstr(p,"/environ"); }
 static int is_limits_file(const char *p){ return p && strstr(p,"/limits"); }
 static const char *fake_limits_text(void){ return "Limit                     Soft Limit           Hard Limit           Units     \nMax cpu time              unlimited            unlimited            seconds   \nMax file size             unlimited            unlimited            bytes     \nMax data size             unlimited            unlimited            bytes     \nMax stack size            8388608              8388608              bytes     \nMax core file size        0                    0                    bytes     \nMax resident set          unlimited            unlimited            bytes     \nMax processes             32768                32768                processes \nMax open files            32768                32768                files     \nMax locked memory         8388608              8388608              bytes     \nMax address space         unlimited            unlimited            bytes     \n"; }
 
-static int is_kernel_text(const char *p){ return p && (strcmp(p,"/proc/interrupts")==0 || strcmp(p,"/proc/iomem")==0 || strcmp(p,"/proc/ioports")==0 || strcmp(p,"/proc/kallsyms")==0); }
+static int is_kernel_text(const char *p){ return p && (!strcmp(p,"/proc/ioports") || !strcmp(p,"/proc/kallsyms")); }
 static const char *fake_kernel_text(const char *p){
   if(!p) return "";
-  if(strcmp(p,"/proc/interrupts")==0) return "           CPU0       CPU1       CPU2       CPU3\n 17:       1024          0          0          0     GICv3  30 Level     arch_timer\n 45:        128          0          0          0     GICv3  98 Level     msm_serial\n 88:       4096          0          0          0     GICv3 204 Level     kgsl-3d0\n";
-  if(strcmp(p,"/proc/iomem")==0) return "00000000-00000fff : reserved\n80000000-ffffffff : System RAM\n  80200000-82ffffff : Kernel code\n";
   if(strcmp(p,"/proc/ioports")==0) return "0000-0000 : reserved\n";
   if(strcmp(p,"/proc/kallsyms")==0) return "0000000000000000 T _text\n0000000000000000 T start_kernel\n0000000000000000 T rest_init\n";
   return "";
@@ -431,7 +421,7 @@ static const char *fake_kernel_text(const char *p){
 static int is_proc_net_file(const char*p){ return p && strstr(p,"/net/") && (strstr(p,"/tcp") || strstr(p,"/udp") || strstr(p,"/unix") || strstr(p,"/raw")); }
 static int is_tcp(const char*p){ return p&&(strcmp(p,"/proc/net/tcp")==0||strcmp(p,"/proc/net/tcp6")==0); }
 static int is_proc_filter_file(const char*p){
-  return p&&(strcmp(p,"/proc/net/tcp")==0||strcmp(p,"/proc/net/tcp6")==0||strstr(p,"/maps")||strstr(p,"/smaps")||strstr(p,"/mountinfo")||strstr(p,"/mounts")||strstr(p,"/cgroup")||strstr(p,"/comm")||strcmp(p,"/proc/modules")==0||strcmp(p,"/proc/interrupts")==0||strcmp(p,"/proc/iomem")==0||strcmp(p,"/proc/ioports")==0||strcmp(p,"/proc/kallsyms")==0||strstr(p,"/cmdline")||strstr(p,"/status"));
+  return p&&(strcmp(p,"/proc/net/tcp")==0||strcmp(p,"/proc/net/tcp6")==0||strstr(p,"/maps")||strstr(p,"/smaps")||strstr(p,"/mountinfo")||strstr(p,"/mounts")||strstr(p,"/cgroup")||strstr(p,"/comm")||strcmp(p,"/proc/modules")==0||strstr(p,"/cmdline")||strstr(p,"/status"));
 }
 static int proc_pid_from_path(const char *path);
 static int hidden_proc_pid(int pid);
@@ -753,22 +743,22 @@ struct dirent *readdir(DIR *dirp) { readdir_t real=(readdir_t)dlsym(RTLD_NEXT,"r
 long sysconf(int name) {
   if (xenoid_reader_is_app_uid()
       && (name == _SC_NPROCESSORS_CONF || name == _SC_NPROCESSORS_ONLN)) return 8;
-#ifdef _SC_PHYS_PAGES
-  if (xenoid_reader_is_app_uid() && name == _SC_PHYS_PAGES) {
-    return (long)(profile_total_memory_bytes() / 4096ULL);
-  }
-#endif
-#ifdef _SC_AVPHYS_PAGES
-  if (xenoid_reader_is_app_uid() && name == _SC_AVPHYS_PAGES) {
-    return (long)(profile_total_memory_bytes() / 2ULL / 4096ULL);
+#if defined(__linux__)
+  /* The kernel owns the memory view, including direct syscalls. Some libc
+     sysconf implementations use a different host counter for AVPHYS. */
+  if (name == _SC_PHYS_PAGES || name == _SC_AVPHYS_PAGES) {
+    struct sysinfo info;
+    if (sysinfo(&info)) return -1;
+    return (long)((unsigned long long)(name == _SC_PHYS_PAGES ? info.totalram : info.freeram)
+                  * info.mem_unit / getpagesize());
   }
 #endif
   sysconf_t real=(sysconf_t)dlsym(RTLD_NEXT,"sysconf");
   return real?real(name):-1;
 }
 
-/* libc-level hooks for the surfaces the kernel module left to userland:
-   affinity / sysinfo / statfs — safe, proven LD_PRELOAD territory. */
+/* libc-level affinity and statfs interposition. Memory and IRQ telemetry
+   come from the same kernel producers for libc and syscall callers. */
 #if defined(__linux__)
 typedef int (*sched_getaffinity_t)(pid_t, size_t, cpu_set_t *);
 int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask) {
@@ -782,25 +772,6 @@ int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask) {
   return real?real(pid,cpusetsize,mask):-1;
 }
 
-typedef int (*sysinfo_t)(struct sysinfo *);
-int sysinfo(struct sysinfo *info) {
-  sysinfo_t real=(sysinfo_t)dlsym(RTLD_NEXT,"sysinfo");
-  int r=real?real(info):-1;
-  if(r==0 && info && xenoid_reader_is_app_uid()){
-    unsigned long long total = profile_total_memory_bytes();
-    unsigned long long swap = profile_memory_bytes("memory_swapBytes", 0);
-    info->totalram = (unsigned long)total;
-    info->freeram = (unsigned long)(total / 2ULL);
-    info->sharedram = (unsigned long)(total / 48ULL);
-    info->bufferram = (unsigned long)(total / 96ULL);
-    info->totalswap = (unsigned long)swap;
-    info->freeswap = (unsigned long)swap;
-    info->totalhigh = 0;
-    info->freehigh = 0;
-    info->mem_unit = 1;
-  }
-  return r;
-}
 
 typedef int (*statfs_t)(const char *, struct statfs *);
 #define XENOID_EXT4_SUPER_MAGIC 0xEF53
@@ -974,6 +945,9 @@ int dl_iterate_phdr(int (*callback)(struct dl_phdr_info*, size_t, void*), void *
    environments contain only effective runtime configuration. */
 extern char **environ;
 __attribute__((constructor)) static void xenoid_shim_scrub_preload(void) {
+#ifndef XENOID_COMBINED_SHIM
+  (void)xenoid_policy_current();
+#endif
   zygote_identity_scope = getenv("ANDROID_SOCKET_zygote") != NULL;
   if (zygote_identity_scope) {
     cached_boot_id = load_boot_id();
@@ -1008,8 +982,12 @@ static const struct xenoid_prop_kv xenoid_prop_spoofs[] = {
   {NULL,NULL}};
 static const char *xenoid_prop_spoof(const char *name) {
   if (!name) return NULL;
-  if (!xenoid_reader_is_app_uid()
-      && (!strcmp(name, "ro.crypto.state") || !strcmp(name, "ro.crypto.type"))) {
+  if (xenoid_reader_is_app_uid()) {
+    const struct xenoid_hide_policy *policy = xenoid_policy_current();
+    const char *override = xenoid_policy_property(policy, name);
+    if (override) return override;
+    if (!policy->hide_adb && xenoid_policy_adb_property(name)) return NULL;
+  } else if (!strcmp(name, "ro.crypto.state") || !strcmp(name, "ro.crypto.type")) {
     return NULL;
   }
   for (int i = 0; xenoid_prop_spoofs[i].k; i++) if (!strcmp(name, xenoid_prop_spoofs[i].k)) return xenoid_prop_spoofs[i].v;

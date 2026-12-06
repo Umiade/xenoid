@@ -17,6 +17,11 @@ A successful `up` means the runtime, daemon, device profile, protection, storage
 - Persistent Android 13 `arm64-v8a` instances backed by redroid `64only`.
 - Idempotent, resumable convergence with content-addressed artifacts and runtime images.
 - Coherent Pixel 6 Pro (`raven`) identity across framework, property, HAL, procfs, sysfs, filesystem, cellular, and raw-syscall surfaces.
+- Configurable guest/DRM graphics, CPU/memory/PID limits, and app-scoped Mali-G78 GLES/Vulkan query identity.
+- Dynamic Tensor telemetry, touch-coupled IMU, audio/GNSS/fingerprint HALs, and Camera2 autofocus/FULL support.
+- On-device H.264/Opus streaming with an authenticated zero-dependency Web Console, low-latency input, and selector automation.
+- Crash-safe data snapshots/clones, transactional signed OTA, and bounded multi-instance fleet orchestration.
+- App/logcat/JDWP debugging, host network conditioning, CI instrumentation, zero-footprint PCAP, reversible system CA, and opt-in Frida sessions with verified cleanup.
 - Independent country, locale, timezone, SIM, carrier, APN, and LTE-cell profiles.
 - Fail-closed global proxying for SOCKS5, HTTP(S), Clash, URI lists, and subscriptions.
 - Token-gated root operations without an application-visible `su` path.
@@ -118,7 +123,7 @@ deleting.
 ./xenoid device regenerate
 ```
 
-`device regenerate` rotates device, SIM, boot, storage, Google, and application identity in place — one soft reboot, no container recreation — while preserving user data and installed applications. It accepts `--dry-run`, not `--skip-build`; `up --skip-build` remains available. Completed microG regeneration uses `googleIdentityMode=offline-seeded`, so FCM registration and delivery are unavailable.
+`device regenerate` rotates device, SIM, boot, storage, Google, and application identity in place — one soft reboot, no container recreation — while preserving user data and installed applications. Default `offline-seeded` mode disables microG check-in (`cloudMessaging=unsupported`); pass `--google-identity-mode online-checkin` to obtain a fresh server-assigned GSF ID and retain active FCM.
 
 ### Global Proxy
 
@@ -134,7 +139,34 @@ chmod 600 /path/to/proxy-source
 
 Secrets do not belong in command arguments. Proxy failure retains quarantine instead of silently exposing direct egress.
 
-### Root, Applications, Camera, and Inspection
+### Web Console, Snapshots, Fleet, and Debugging
+
+```bash
+# Built-in zero-dependency Web Console (fleet matrix wall + 60fps H.264 workbench)
+./xenoid console --bind 127.0.0.1 --port 8765 --open-browser
+
+# Fast screenshots, selector UI automation, snapshots, and data-bearing clones
+./xenoid screenshot --out /tmp/screen.png
+./xenoid ui dump
+./xenoid snapshot create clean-baseline
+./xenoid --instance phone-b init --from default --clone-data
+./xenoid fleet status --all --concurrency 4
+
+# Developer debugging, host network shaping, and CI instrumentation
+./xenoid app list --third-party
+./xenoid logcat --package com.example.app --lines 200
+./xenoid network profile lte-poor
+./xenoid test instrument app.apk test.apk --junit-out /tmp/junit.xml
+
+# Zero-footprint host PCAP, reversible system CA, and opt-in Frida
+./xenoid capture start --bpf "tcp port 443"
+./xenoid capture stop --out /tmp/trace.pcap
+./xenoid inspect ca-install /path/to/ca.pem
+./xenoid frida install && ./xenoid frida start --random-port
+./xenoid inspect cleanup
+```
+
+### Root, Applications, and Camera
 
 ```bash
 ./xenoid root status
@@ -146,12 +178,6 @@ Secrets do not belong in command arguments. Proxy failure retains quarantine ins
 
 ./xenoid camera set photo /path/to/image.png
 ./xenoid camera status --check
-
-python -m pip install frida-tools
-./xenoid frida install
-./xenoid frida start
-./xenoid frida load-script com.example.app frida/scripts/xenoid-default.js --spawn
-./xenoid frida stop
 ```
 
 ### Google Services

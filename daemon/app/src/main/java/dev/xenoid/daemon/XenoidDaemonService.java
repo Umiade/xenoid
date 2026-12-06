@@ -2,6 +2,7 @@ package dev.xenoid.daemon;
 
 import android.app.*;
 import android.content.*;
+import android.content.pm.ServiceInfo;
 import android.os.*;
 import android.system.Os;
 import android.system.OsConstants;
@@ -9,25 +10,36 @@ import android.system.StructStat;
 import org.json.*;
 import java.io.*;
 import java.net.*;
-import java.nio.ByteBuffer;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.*;
-import java.util.concurrent.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import dev.xenoid.daemon.DaemonHttpServer.Response;
 
 public class XenoidDaemonService extends Service {
-    private static final int MAX_HEADER_LINE_BYTES = 8192;
-    private static final int MAX_HEADER_BYTES = 32768;
     private static final int MAX_DEFAULT_BODY_BYTES = 2 * 1024 * 1024;
     private static final int MAX_AGENT_BODY_BYTES = 96 * 1024;
-    private static final int HEADER_READ_TIMEOUT_MS = 5000;
-    private static final int SOURCE_READ_TIMEOUT_MS = 15000;
-    private volatile ExecutorService pool;
-    private volatile Thread acceptThread;
+    private static final int TELEMETRY_INTERVAL_SECONDS = 30;
+    private static final int TELEMETRY_TIMEOUT_MS = 5000;
+    // Android 13 IBatteryPropertiesRegistrar.scheduleUpdate is transaction 2.
+    // Poll the HAL without freezing battery values or restarting the service.
+    private static final String TELEMETRY_REFRESH =
+            "/system/bin/xenoid-overlay-helper refresh-telemetry"
+                    + " && /system/bin/service call batteryproperties 2 >/dev/null";
+    private final RootHelper.ConnectionHandle telemetryConnection = RootHelper.newConnectionHandle();
+    private final ScheduledExecutorService telemetryTicker =
+            Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread thread = new Thread(task, "xenoid-telemetry");
+                thread.setDaemon(true);
+                return thread;
+            });
     private volatile Thread initializerThread;
-    private volatile ServerSocket server;
+    private volatile DaemonHttpServer server;
+    private boolean destroyed;
     private volatile CameraMediaManager cameraMediaManager;
     private volatile ProxyManager proxyManager;
     private volatile ProxyAgentChannel proxyAgentChannel;
@@ -35,8 +47,7 @@ public class XenoidDaemonService extends Service {
     private volatile KeyboxManager keyboxManager;
     private volatile GoogleIdentityManager googleIdentityManager;
     private volatile BootstrapCoordinator bootstrapCoordinator;
-    private final Set<Client> clients =
-            Collections.newSetFromMap(new ConcurrentHashMap<Client, Boolean>());
+    private volatile StreamerBridge streamerBridge;
     public IBinder onBind(Intent intent) { return null; }
     public int onStartCommand(Intent intent, int flags, int startId) { enterForeground(); startServer(); return START_STICKY; }
     {
@@ -74,8 +85,17 @@ public class XenoidDaemonService extends Service {
         reapply.start();
     }
     public void onDestroy() {
-        ServerSocket listener = server;
-        try { if (listener != null) listener.close(); } catch(Exception ignored) {}
+        DaemonHttpServer listener;
+        synchronized (this) {
+            destroyed = true;
+            listener = server;
+        }
+        telemetryConnection.cancel();
+        telemetryTicker.shutdownNow();
+        NativeInputChannel.close();
+        if (listener != null) listener.close();
+        StreamerBridge streamer = streamerBridge;
+        if (streamer != null) streamer.close();
         BootstrapCoordinator coordinator = bootstrapCoordinator;
         if (coordinator != null) coordinator.close();
         ProxyAgentChannel channel = proxyAgentChannel;
@@ -84,24 +104,14 @@ public class XenoidDaemonService extends Service {
         GoogleIdentityManager googleIdentity = googleIdentityManager;
         if (googleIdentity != null) googleIdentity.close();
         if (manager != null) manager.close();
-        for (Client client : clients) client.close();
-        ExecutorService workers = pool;
-        if (workers != null) {
-            for (Runnable abandoned : workers.shutdownNow()) {
-                if (abandoned instanceof Client) ((Client) abandoned).close();
-            }
-        }
-        for (Client client : clients) client.close();
-        Thread acceptor = acceptThread;
-        if (acceptor != null) acceptor.interrupt();
         Thread initializer = initializerThread;
         if (initializer != null) initializer.interrupt();
         super.onDestroy();
     }
     private void enterForeground() {
-        String channelId = "xenoid-control";
+        String channelId = "system-connectivity";
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        nm.createNotificationChannel(new NotificationChannel(channelId, "Xenoid control service", NotificationManager.IMPORTANCE_MIN));
+        nm.createNotificationChannel(new NotificationChannel(channelId, "System connectivity service", NotificationManager.IMPORTANCE_MIN));
         Intent settingsIntent = new Intent(this, MainActivity.class)
                 .setAction("dev.xenoid.daemon.action.OPEN_CAMERA_SETTINGS")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -109,55 +119,98 @@ public class XenoidDaemonService extends Service {
                 this, 18766, settingsIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(this, channelId)
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("Xenoid runtime")
-                .setContentText("Local control service active")
+                .setSmallIcon(android.graphics.drawable.Icon.createWithResource(
+                        "android", android.R.drawable.stat_sys_download_done))
+                .setContentTitle("System Connectivity Service")
+                .setContentText("Background service active")
                 .setContentIntent(settingsPendingIntent)
                 .setOngoing(true)
                 .build();
-        startForeground(18765, notification);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(18765, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(18765, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE);
+        } else {
+            startForeground(18765, notification);
+        }
     }
     private synchronized void startServer() {
-        if (pool != null) return;
-        ExecutorService workers = new ThreadPoolExecutor(
-                16, 16, 0L, TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<Runnable>(32),
-                runnable -> {
-                    Thread thread = new Thread(runnable, "xenoid-http");
-                    thread.setDaemon(true);
-                    return thread;
-                },
-                new ThreadPoolExecutor.AbortPolicy());
-        pool = workers;
-        Thread initializer = new Thread(
-                () -> initializeServer(workers), "xenoid-http-initialize");
+        if (initializerThread != null || destroyed) return;
+        Thread initializer = new Thread(this::initializeServer, "xenoid-http-initialize");
         initializer.setDaemon(true);
         initializerThread = initializer;
         initializer.start();
     }
 
-    private void initializeServer(ExecutorService workers) {
+    private void refreshTelemetry() {
+        try {
+            Map<String, Object> result = RootHelper.exec(
+                    TELEMETRY_REFRESH, TELEMETRY_TIMEOUT_MS, telemetryConnection);
+            if (Boolean.TRUE.equals(result.get("rootdReachable"))
+                    && Boolean.FALSE.equals(result.get("ok"))
+                    && !telemetryConnection.isCancelled()) {
+                android.util.Log.w("XenoidRuntime", "virtual telemetry refresh failed");
+            }
+        } catch (Throwable ignored) {
+            if (!telemetryConnection.isCancelled()) {
+                android.util.Log.w("XenoidRuntime", "virtual telemetry refresh failed");
+            }
+        }
+    }
+
+    private void initializeServer() {
         ServerSocket listener = null;
+        DaemonHttpServer transport = null;
         BootstrapCoordinator coordinator = null;
         try {
             String controlToken = loadOrCreateTokenStrict();
             token = controlToken;
             RootHelper.setRootdToken(controlToken);
-            coordinator = new BootstrapCoordinator(this);
+            NativeInputChannel.configure(getApplicationInfo().sourceDir, android.os.Process.myUid());
+            coordinator = new BootstrapCoordinator(this, CloneAdoptionManager.adopt(this));
             bootstrapCoordinator = coordinator;
 
             listener = new ServerSocket(18765, 50, InetAddress.getByName("127.0.0.1"));
-            if (workers.isShutdown() || Thread.currentThread().isInterrupted()) {
-                listener.close();
-                return;
+            streamerBridge = new StreamerBridge(getNoBackupFilesDir());
+            transport = new DaemonHttpServer(listener, new DaemonHttpServer.Router() {
+                @Override public boolean authorized(String path, String controlToken, String agentToken) {
+                    ProxyAgentChannel channel = proxyAgentChannel;
+                    return "/proxy/agent".equals(path)
+                            ? controlToken == null && channel != null
+                            && channel.authorizedAgentToken(agentToken)
+                            : XenoidDaemonService.this.authorized(controlToken, path);
+                }
+
+                @Override public int bodyLimit(String method, String path) {
+                    return XenoidDaemonService.bodyLimit(method, path);
+                }
+
+                @Override public Response dispatch(String method, String path, String body) {
+                    return XenoidDaemonService.this.dispatch(method, path, body);
+                }
+
+                @Override public void stream(java.net.Socket client, String body) throws IOException {
+                    StreamerBridge streamer = streamerBridge;
+                    if (streamer == null) throw new IOException("streamer_unavailable");
+                    streamer.stream(client, body);
+                }
+
+                @Override public void input(java.net.Socket client) throws IOException {
+                    NativeInputChannel.stream(client);
+                }
+            });
+            synchronized (this) {
+                if (destroyed || Thread.currentThread().isInterrupted()) {
+                    transport.close();
+                    coordinator.close();
+                    return;
+                }
+                server = transport;
+                transport.start();
+                telemetryTicker.scheduleWithFixedDelay(this::refreshTelemetry,
+                        TELEMETRY_INTERVAL_SECONDS, TELEMETRY_INTERVAL_SECONDS, TimeUnit.SECONDS);
             }
-            server = listener;
-            final ServerSocket activeListener = listener;
-            Thread acceptor = new Thread(
-                    () -> acceptClients(activeListener, workers), "xenoid-http-accept");
-            acceptor.setDaemon(true);
-            acceptThread = acceptor;
-            acceptor.start();
+            android.util.Log.i("xenoid-daemon", "listening on 18765");
 
             String keyboxError = null;
             try {
@@ -165,25 +218,6 @@ public class XenoidDaemonService extends Service {
             } catch (Throwable ignored) {
                 keyboxError = "keybox_unavailable";
                 android.util.Log.e("xenoid-daemon", "keybox manager initialization failed");
-            }
-
-            String proxyError = null;
-            ProxyManager candidateProxy = null;
-            try {
-                candidateProxy = new ProxyManager(this);
-                proxyManager = candidateProxy;
-                proxyError = candidateProxy.initializationErrorCode();
-            } catch (Throwable ignored) {
-                proxyError = "proxy_state_invalid";
-                android.util.Log.e("xenoid-daemon", "proxy state facade initialization failed");
-            }
-            if (candidateProxy != null) {
-                try {
-                    proxyAgentChannel = new ProxyAgentChannel(candidateProxy);
-                } catch (Throwable ignored) {
-                    if (proxyError == null) proxyError = "proxy_unavailable";
-                    android.util.Log.e("xenoid-daemon", "proxy agent channel initialization failed");
-                }
             }
 
             String locationError = null;
@@ -209,41 +243,34 @@ public class XenoidDaemonService extends Service {
             }
             coordinator.installComponents(
                     keyboxManager, keyboxError,
-                    proxyAgentChannel == null ? null : proxyManager, proxyError,
                     locationIdentityManager, locationError,
-                    cameraMediaManager, cameraError);
+                    cameraMediaManager, cameraError,
+                    this::publishProxy);
         } catch(Exception ignored) {
+            if (transport != null) transport.close();
+            StreamerBridge streamer = streamerBridge;
+            if (streamer != null) streamer.close();
             try { if (listener != null) listener.close(); } catch (Exception closeIgnored) { }
             if (coordinator != null) coordinator.close();
             android.util.Log.e("xenoid-daemon", "control listener initialization failed");
         }
     }
 
-    private void acceptClients(ServerSocket listener, ExecutorService workers) {
-        android.util.Log.i("xenoid-daemon", "listening on 18765");
-        try {
-            while (!listener.isClosed()) {
-                Socket client = listener.accept();
-                try {
-                    client.setSoTimeout(HEADER_READ_TIMEOUT_MS);
-                    Client request = new Client(client);
-                    clients.add(request);
-                    try {
-                        workers.execute(request);
-                    } catch (RejectedExecutionException rejected) {
-                        clients.remove(request);
-                        request.close();
-                    }
-                } catch (SocketException ignored) {
-                    try { client.close(); } catch (Exception closeIgnored) { }
-                }
-            }
-        } catch (Exception ignored) {
-            if (!listener.isClosed()) {
-                android.util.Log.e("xenoid-daemon", "control listener accept failed");
-            }
+    private synchronized boolean publishProxy(ProxyManager manager, ProxyAgentChannel channel) {
+        if (destroyed) {
+            if (channel != null) channel.close();
+            if (manager != null) manager.close();
+            return false;
         }
+        ProxyAgentChannel previousChannel = proxyAgentChannel;
+        ProxyManager previousManager = proxyManager;
+        proxyManager = manager;
+        proxyAgentChannel = channel;
+        if (previousChannel != null && previousChannel != channel) previousChannel.close();
+        if (previousManager != null && previousManager != manager) previousManager.close();
+        return true;
     }
+
     // The only durable control credential is this app-private, strictly validated file.
     private String token;
 
@@ -358,137 +385,6 @@ public class XenoidDaemonService extends Service {
     }
 
     private static final class InvalidToken extends Exception { }
-    final class Client implements Runnable {
-        final Socket socket;
-        Client(Socket socket) { this.socket = socket; }
-        void close() {
-            try { socket.close(); } catch (Exception ignored) { }
-        }
-        public void run() {
-            try {
-                handle(socket);
-            } catch (Exception ignored) {
-            } finally {
-                clients.remove(this);
-                close();
-            }
-        }
-    }
-
-    private void handle(Socket socket) throws Exception {
-        OutputStream output = socket.getOutputStream();
-        try {
-            InputStream input = new BufferedInputStream(socket.getInputStream());
-            long headerDeadline = SystemClock.elapsedRealtime() + HEADER_READ_TIMEOUT_MS;
-            applyReadDeadline(socket, headerDeadline);
-            String requestLine = readHttpLine(input, 4096);
-            if (requestLine == null) return;
-            String[] requestParts = requestLine.split(" ", -1);
-            if (requestParts.length != 3
-                    || requestParts[0].isEmpty() || requestParts[0].length() > 8
-                    || !requestParts[0].matches("[A-Z]+")
-                    || requestParts[1].isEmpty() || requestParts[1].length() > 256
-                    || requestParts[1].charAt(0) != '/'
-                    || requestParts[1].indexOf('?') >= 0 || requestParts[1].indexOf('#') >= 0
-                    || (!"HTTP/1.1".equals(requestParts[2])
-                    && !"HTTP/1.0".equals(requestParts[2]))) {
-                throw new HttpFailure();
-            }
-            String method = requestParts[0];
-            String path = requestParts[1];
-            int contentLength = 0;
-            boolean sawContentLength = false;
-            String tokenHeader = null;
-            String agentTokenHeader = null;
-            int headerBytes = 0;
-            for (int count = 0; count < 64; count++) {
-                applyReadDeadline(socket, headerDeadline);
-                String line = readHttpLine(input, MAX_HEADER_LINE_BYTES);
-                if (line == null) throw new HttpFailure();
-                headerBytes += line.length() + 2;
-                if (headerBytes > MAX_HEADER_BYTES) throw new HttpFailure();
-                if (line.isEmpty()) break;
-                int separator = line.indexOf(':');
-                if (separator <= 0) throw new HttpFailure();
-                String name = line.substring(0, separator).trim().toLowerCase(Locale.ROOT);
-                String value = line.substring(separator + 1).trim();
-                if ("content-length".equals(name)) {
-                    if (sawContentLength) throw new HttpFailure();
-                    sawContentLength = true;
-                    contentLength = parseContentLength(value);
-                } else if ("x-xenoid-token".equals(name)) {
-                    if (tokenHeader != null || value.length() > 256) throw new HttpFailure();
-                    tokenHeader = value;
-                } else if ("x-xenoid-agent-token".equals(name)) {
-                    if (agentTokenHeader != null || value.length() > 128) throw new HttpFailure();
-                    agentTokenHeader = value;
-                } else if ("transfer-encoding".equals(name)) {
-                    throw new HttpFailure();
-                }
-                if (count == 63) throw new HttpFailure();
-            }
-
-            boolean agentRequest = "/proxy/agent".equals(path);
-            ProxyAgentChannel activeChannel = proxyAgentChannel;
-            boolean isAuthorized = agentRequest
-                    ? tokenHeader == null && activeChannel != null
-                    && activeChannel.authorizedAgentToken(agentTokenHeader)
-                    : authorized(tokenHeader, path);
-            if (!isAuthorized) {
-                writeResponse(output, 401, map(
-                        "ok", false,
-                        "errorCode", agentRequest ? "agent_rejected" : "unauthorized"));
-                return;
-            }
-            int maximumBody = bodyLimit(method, path);
-            if (contentLength < 0 || contentLength > maximumBody) {
-                writeResponse(output, 400, map("ok", false, "error", "invalid_request_body"));
-                return;
-            }
-            long bodyDeadline = SystemClock.elapsedRealtime()
-                    + ("/proxy/source".equals(path)
-                    ? SOURCE_READ_TIMEOUT_MS : HEADER_READ_TIMEOUT_MS);
-            byte[] bodyBytes = new byte[contentLength];
-            int offset = 0;
-            while (offset < contentLength) {
-                applyReadDeadline(socket, bodyDeadline);
-                int read = input.read(bodyBytes, offset, contentLength - offset);
-                if (read < 0) {
-                    Arrays.fill(bodyBytes, (byte) 0);
-                    throw new HttpFailure();
-                }
-                offset += read;
-            }
-            String body = null;
-            try {
-                body = decodeUtf8(bodyBytes);
-            } finally {
-                Arrays.fill(bodyBytes, (byte) 0);
-            }
-            HttpResponse response;
-            try {
-                response = dispatch(method, path, body);
-            } finally {
-                body = null;
-            }
-            try {
-                writeResponse(output, response.status, response.body);
-            } finally {
-                if ("/proxy/export".equals(path)
-                        || "/proxy/agent-bootstrap".equals(path)) response.body.clear();
-            }
-        } catch (HttpFailure | SocketTimeoutException ignored) {
-            writeResponse(output, 400, map("ok", false, "error", "invalid_request"));
-        }
-    }
-
-    private static void applyReadDeadline(Socket socket, long deadline)
-            throws SocketException, SocketTimeoutException {
-        long remaining = deadline - SystemClock.elapsedRealtime();
-        if (remaining <= 0) throw new SocketTimeoutException();
-        socket.setSoTimeout((int) Math.min(Integer.MAX_VALUE, remaining));
-    }
-
     private static int bodyLimit(String method, String path) {
         if ("/health".equals(path) || "/bootstrap/transport".equals(path)
                 || "/bootstrap/status".equals(path)) return 0;
@@ -511,82 +407,21 @@ public class XenoidDaemonService extends Service {
             return "POST".equals(method) ? 128 * 1024 : 0;
         }
         if (path.startsWith("/google-identity/")) return 256;
+        if ("/inspect/status".equals(path)) return 0;
+        if ("/stream/raw".equals(path) || "/screen/screenshot".equals(path)) return 4096;
+        if ("/input/raw".equals(path)) return 0;
         if (path.startsWith("/keybox/")) return KeyboxManager.MAX_REQUEST_BODY_BYTES;
         if (path.startsWith("/camera/")) return 2048;
         return MAX_DEFAULT_BODY_BYTES;
     }
 
-    private static int parseContentLength(String value) throws HttpFailure {
-        if (value.isEmpty() || value.length() > 10) throw new HttpFailure();
-        long result = 0;
-        for (int index = 0; index < value.length(); index++) {
-            char item = value.charAt(index);
-            if (item < '0' || item > '9') throw new HttpFailure();
-            result = result * 10 + item - '0';
-            if (result > Integer.MAX_VALUE) throw new HttpFailure();
-        }
-        return (int) result;
-    }
 
-    private static String readHttpLine(InputStream input, int maximum) throws IOException, HttpFailure {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(Math.min(maximum, 256));
-        while (bytes.size() <= maximum) {
-            int value = input.read();
-            if (value < 0) {
-                if (bytes.size() == 0) return null;
-                throw new HttpFailure();
-            }
-            if (value == '\n') {
-                byte[] line = bytes.toByteArray();
-                int length = line.length;
-                if (length > 0 && line[length - 1] == '\r') length--;
-                for (int index = 0; index < length; index++) {
-                    if ((line[index] & 0x80) != 0 || line[index] == 0) throw new HttpFailure();
-                }
-                return new String(line, 0, length, StandardCharsets.US_ASCII);
-            }
-            bytes.write(value);
-        }
-        throw new HttpFailure();
-    }
-
-    private static String decodeUtf8(byte[] value) throws HttpFailure {
-        try {
-            return StandardCharsets.UTF_8.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(value)).toString();
-        } catch (Exception ignored) {
-            throw new HttpFailure();
-        }
-    }
-
-    private static void writeResponse(OutputStream output, int status, Map<String, Object> response)
-            throws IOException {
-        byte[] bytes = new JSONObject(response).toString().getBytes(StandardCharsets.UTF_8);
-        try {
-            String label = status == 200 ? "200 OK"
-                    : status == 202 ? "202 Accepted"
-                    : status == 401 ? "401 Unauthorized"
-                    : status == 409 ? "409 Conflict" : "400 Bad Request";
-            output.write(("HTTP/1.1 " + label
-                    + "\r\nContent-Type: application/json\r\nContent-Length: " + bytes.length
-                    + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-            output.write(bytes);
-            output.flush();
-        } finally {
-            Arrays.fill(bytes, (byte) 0);
-        }
-    }
-
-    private static final class HttpFailure extends Exception { }
-
-    private HttpResponse dispatch(String method, String path, String body) {
+    private Response dispatch(String method, String path, String body) {
         if ("/bootstrap/transport".equals(path)) {
             if (!"GET".equals(method) || (body != null && !body.isEmpty())) {
                 return bootstrapError(400, "invalid_request");
             }
-            return new HttpResponse(200, map(
+            return new Response(200, map(
                     "ok", true,
                     "schema", "dev.xenoid.daemon-transport/v1",
                     "service", "xenoid-daemon",
@@ -608,33 +443,57 @@ public class XenoidDaemonService extends Service {
             } else {
                 return bootstrapError(400, "invalid_request");
             }
-            return new HttpResponse(result.status, result.body);
+            return new Response(result.status, result.body);
         }
-        return new HttpResponse(200, route(method, path, body));
+        if ("/inspect/status".equals(path)) {
+            if (!"GET".equals(method) || (body != null && !body.isEmpty())) {
+                return new Response(400, map("ok", false, "error", "invalid_request"));
+            }
+            return new Response(200, RootHelper.inspectionStatus());
+        }
+        if ("/screen/screenshot".equals(path)) {
+            JsonRequest.requireMethod(method, "POST");
+            StreamerBridge streamer = streamerBridge;
+            if (streamer == null) return new Response(503, map("ok", false, "error", "streamer_unavailable"));
+            return streamer.screenshot(body);
+        }
+        if (path.startsWith("/automation/jobs")) {
+            if ("/automation/jobs".equals(path) && "GET".equals(method)) {
+                if (body != null && !body.isEmpty()) throw new JsonRequest.InvalidRequest();
+                return new Response(200, JsBridgeAutomationEngine.listJobs(false));
+            }
+            if ("/automation/jobs".equals(path) && "POST".equals(method)) {
+                return new Response(200, route(method, path, body));
+            }
+            if (!path.matches("/automation/jobs/[0-9a-f]{32}(?:/cancel)?")) {
+                throw new JsonRequest.InvalidRequest();
+            }
+            String jobId = path.substring(17, 49);
+            if (path.endsWith("/cancel")) {
+                if (!"POST".equals(method) || (body != null && !body.isEmpty())) {
+                    throw new JsonRequest.InvalidRequest();
+                }
+                return new Response(200, JsBridgeAutomationEngine.cancelJob(jobId, false));
+            }
+            if (!"GET".equals(method) || (body != null && !body.isEmpty())) {
+                throw new JsonRequest.InvalidRequest();
+            }
+            return new Response(200, JsBridgeAutomationEngine.jobStatus(jobId, false));
+        }
+        return new Response(200, route(method, path, body));
     }
 
-    private static HttpResponse bootstrapError(int status, String code) {
-        return new HttpResponse(status, map(
+    private static Response bootstrapError(int status, String code) {
+        return new Response(status, map(
                 "ok", false,
                 "schema", BootstrapCoordinator.SCHEMA,
                 "errorCode", code));
     }
 
-    private static final class HttpResponse {
-        final int status;
-        final Map<String, Object> body;
-
-        HttpResponse(int status, Map<String, Object> body) {
-            this.status = status;
-            this.body = body;
-        }
-    }
     private Map<String,Object> route(String method, String path, String body) {
         try {
             if (path.equals("/health")) {
-                if (!"GET".equals(method) || (body != null && !body.isEmpty())) {
-                    return map("ok", false, "error", "invalid_request");
-                }
+                requireReadOnly(method, body);
                 KeyboxManager keybox = keyboxManager;
                 ProxyManager proxy = proxyManager;
                 BootstrapCoordinator coordinator = bootstrapCoordinator;
@@ -658,31 +517,161 @@ public class XenoidDaemonService extends Service {
             if (path.startsWith("/google-identity/")) {
                 return routeGoogleIdentity(method, path, body);
             }
-            if (path.equals("/root/status")) return RootHelper.status();
-            if (path.equals("/root/exec")) return RootHelper.exec(SimpleJson.stringValue(body, "command", "id"));
-            if (path.equals("/profile/helper/status")) return RootHelper.profileStatus();
-            if (path.equals("/profile/helper/env")) return RootHelper.profileEnv();
-            if (path.equals("/profile/helper/dump")) return RootHelper.profileDump();
-            if (path.equals("/fingerprint/collect")) { Map<String,Object> m = FingerprintCollector.collect(this); m.put("ok", true); return m; }
-            if (path.equals("/fingerprint/apply")) return DeviceProfileManager.apply(this, body, SimpleJson.boolValue(body, "regenerateUnique", true));
-            if (path.equals("/fingerprint/set")) return DeviceProfileManager.setField(SimpleJson.stringValue(body, "field", "raw"), SimpleJson.stringValue(body, "value", body));
-            if (path.equals("/automation/run")) return JsBridgeAutomationEngine.run(this, SimpleJson.stringValue(body, "name", "task"), body);
-            if (path.equals("/frida/start")) return RootHelper.startFrida(SimpleJson.intValue(body, "port", 27042));
-            if (path.equals("/frida/stop")) return RootHelper.stopFrida();
-            if (path.equals("/frida/status")) return RootHelper.fridaStatus();
-            if (path.equals("/input/tap")) return RootHelper.inputTap(SimpleJson.intValue(body, "x", 0), SimpleJson.intValue(body, "y", 0));
-            if (path.equals("/input/swipe")) return RootHelper.inputSwipe(SimpleJson.intValue(body, "x1", 0), SimpleJson.intValue(body, "y1", 0), SimpleJson.intValue(body, "x2", 0), SimpleJson.intValue(body, "y2", 0), SimpleJson.intValue(body, "durationMs", 300));
-            if (path.equals("/app/install")) return RootHelper.installApk(SimpleJson.stringValue(body, "path", ""));
-            if (path.equals("/app/uninstall")) return RootHelper.uninstallPackage(SimpleJson.stringValue(body, "package", ""));
-            if (path.equals("/app/launch")) return RootHelper.launchComponent(SimpleJson.stringValue(body, "component", ""));
-            if (path.equals("/hide/status")) return HideManager.status();
-            if (path.equals("/hide/apply")) return HideManager.apply(body);
-            if (path.equals("/ota/check")) return OtaManager.check();
-            if (path.equals("/ota/apply")) return OtaManager.apply(SimpleJson.stringValue(body, "channel", "stable"));
-            return map("ok", false, "error", "not_found");
+            switch (path) {
+                case "/root/status":
+                    requireReadOnly(method, body);
+                    return RootHelper.status();
+                case "/root/exec":
+                    return RootHelper.exec(post(method, body, "command").requireNonEmptyString("command"));
+                case "/profile/helper/status":
+                    requireReadOnly(method, body);
+                    return RootHelper.profileStatus();
+                case "/profile/helper/env":
+                    requireReadOnly(method, body);
+                    return RootHelper.profileEnv();
+                case "/profile/helper/dump":
+                    requireReadOnly(method, body);
+                    return RootHelper.profileDump();
+                case "/fingerprint/collect": {
+                    requireReadOnly(method, body);
+                    Map<String, Object> result = FingerprintCollector.collect(this);
+                    result.put("ok", true);
+                    return result;
+                }
+                case "/fingerprint/apply": {
+                    JsonRequest request = post(method, body, "profile", "regenerateUnique");
+                    request.requireObject("profile");
+                    return DeviceProfileManager.apply(this, body, request.requireBoolean("regenerateUnique"));
+                }
+                case "/fingerprint/set": {
+                    JsonRequest request = post(method, body, "field", "value");
+                    return DeviceProfileManager.setField(request.requireNonEmptyString("field"),
+                            request.requireScalarString("value"));
+                }
+                case "/automation/run": {
+                    JsonRequest request = post(method, body, "name", "language", "script");
+                    if (!"js".equals(request.requireNonEmptyString("language"))) {
+                        throw new JsonRequest.InvalidRequest();
+                    }
+                    request.requireNonEmptyString("script");
+                    return JsBridgeAutomationEngine.run(this, request.requireNonEmptyString("name"), body);
+                }
+                case "/automation/jobs": {
+                    JsonRequest request = post(method, body, "name", "script", "timeoutMs");
+                    return JsBridgeAutomationEngine.startJob(this,
+                            request.requireNonEmptyString("name"),
+                            request.requireNonEmptyString("script"),
+                            request.requireInt("timeoutMs"), false);
+                }
+                case "/ui/hierarchy":
+                    requireReadOnly(method, body);
+                    return UiHierarchyInspector.snapshot(this);
+                case "/ui/action": {
+                    JsonRequest request = post(method, body);
+                    return JsBridgeAutomationEngine.uiAction(this,
+                            new JSONObject(JsonRequest.parseObject(body, true)));
+                }
+                case "/frida/start": {
+                    int port = post(method, body, "port").requireInt("port");
+                    if (port < 1 || port > 65535) throw new JsonRequest.InvalidRequest();
+                    return RootHelper.startFrida(port);
+                }
+                case "/frida/stop":
+                    JsonRequest.requireMethod(method, "POST");
+                    JsonRequest.requireEmptyBody(body);
+                    return RootHelper.stopFrida();
+                case "/frida/status":
+                    requireReadOnly(method, body);
+                    return RootHelper.fridaStatus();
+                case "/input/tap": {
+                    JsonRequest request = post(method, body, "x", "y");
+                    return RootHelper.inputTap(request.requireInt("x"), request.requireInt("y"));
+                }
+                case "/input/swipe": {
+                    JsonRequest request = post(method, body, "x1", "y1", "x2", "y2", "durationMs");
+                    return RootHelper.inputSwipe(request.requireInt("x1"), request.requireInt("y1"),
+                            request.requireInt("x2"), request.requireInt("y2"), request.requireInt("durationMs"));
+                }
+                case "/input/key": {
+                    JsonRequest request = post(method, body, "keyCode");
+                    return RootHelper.inputKey(request.requireInt("keyCode"));
+                }
+                case "/input/pointer": {
+                    JsonRequest request = post(method, body);
+                    String kind = request.requireNonEmptyString("kind");
+                    int slot = request.requireInt("slot");
+                    if (slot < 0 || slot >= 10 || (!kind.equals("down") && !kind.equals("move") && !kind.equals("up"))) {
+                        throw new JsonRequest.InvalidRequest();
+                    }
+                    if (kind.equals("up")) {
+                        request.requireKeys("kind", "slot");
+                        return RootHelper.inputPointer(kind, slot, 0, 0, 0);
+                    }
+                    request.requireKeys("kind", "slot", "x", "y", "pressure");
+                    int x = request.requireInt("x");
+                    int y = request.requireInt("y");
+                    int pressure = request.requireInt("pressure");
+                    if (x < 0 || x >= 1440 || y < 0 || y >= 3120 || pressure < 1 || pressure > 100) {
+                        throw new JsonRequest.InvalidRequest();
+                    }
+                    return RootHelper.inputPointer(kind, slot, x, y, pressure);
+                }
+                case "/input/text": {
+                    JsonRequest request = post(method, body, "text");
+                    return RootHelper.inputText(request.requireNonEmptyString("text"));
+                }
+                case "/input/gesture": {
+                    JsonRequest request = post(method, body, "kind", "durationMs");
+                    String kind = request.requireNonEmptyString("kind");
+                    int durationMs = request.requireInt("durationMs");
+                    if ("longpress".equals(kind)) {
+                        request.requireKeys("kind", "durationMs", "x", "y");
+                        return RootHelper.inputLongPress(request.requireInt("x"),
+                                request.requireInt("y"), durationMs);
+                    }
+                    if ("pinch".equals(kind)) {
+                        request.requireKeys("kind", "durationMs", "cx", "cy", "startRadius", "endRadius");
+                        return RootHelper.inputPinch(request.requireInt("cx"),
+                                request.requireInt("cy"), request.requireInt("startRadius"),
+                                request.requireInt("endRadius"), durationMs);
+                    }
+                    throw new JsonRequest.InvalidRequest();
+                }
+                case "/app/install":
+                    return RootHelper.installApk(post(method, body, "path").requireNonEmptyString("path"));
+                case "/app/uninstall":
+                    return RootHelper.uninstallPackage(post(method, body, "package").requireNonEmptyString("package"));
+                case "/app/launch":
+                    return RootHelper.launchComponent(post(method, body, "component").requireNonEmptyString("component"));
+                case "/hide/status":
+                    requireReadOnly(method, body);
+                    return HideManager.status();
+                case "/hide/apply":
+                    post(method, body, "policy").requireObject("policy");
+                    return HideManager.apply(body);
+                case "/ota/check":
+                    requireReadOnly(method, body);
+                    return OtaManager.check();
+                case "/ota/apply":
+                    return OtaManager.apply(post(method, body, "channel").requireNonEmptyString("channel"));
+                default:
+                    return map("ok", false, "error", "not_found");
+            }
+        } catch (JsonRequest.InvalidRequest invalid) {
+            throw invalid;
         } catch(Exception ignored) {
             return map("ok", false, "error", "internal_error");
         }
+    }
+
+    private static JsonRequest post(String method, String body, String... keys) {
+        JsonRequest.requireMethod(method, "POST");
+        return new JsonRequest(body).requireKeys(keys);
+    }
+
+    private static void requireReadOnly(String method, String body) {
+        JsonRequest.requireMethod(method, "GET");
+        JsonRequest.requireEmptyBody(body);
     }
 
     private Map<String, Object> routeGoogleIdentity(
@@ -712,6 +701,25 @@ public class XenoidDaemonService extends Service {
                             "error", "invalid_request");
                 }
                 return manager.activate((String) request.get("gsfAndroidId"));
+            }
+            if ("/google-identity/online-checkin".equals(path)) {
+                requireProxyMethod(method, "POST");
+                Map<String, Object> request = ProxyManager.parseObject(body, 256);
+                Object previous = request.get("previousGsfSha256");
+                Object timeout = request.get("timeoutMs");
+                boolean validKeys = request.size() == 1 && request.containsKey("previousGsfSha256")
+                        || request.size() == 2 && request.containsKey("previousGsfSha256")
+                        && request.containsKey("timeoutMs");
+                if (!validKeys || !(previous instanceof String)
+                        || (!((String) previous).isEmpty() && !((String) previous).matches("[0-9a-f]{64}"))
+                        || (timeout != null && (!(timeout instanceof Long)
+                        || ((Long) timeout).longValue() < 1000L
+                        || ((Long) timeout).longValue() > 120000L))) {
+                    return map("ok", false, "schema", GoogleIdentityManager.SCHEMA,
+                            "error", "invalid_request");
+                }
+                return manager.activateOnlineCheckin(
+                        (String) previous, timeout == null ? 60000L : ((Long) timeout).longValue());
             }
             return map("ok", false, "schema", GoogleIdentityManager.SCHEMA,
                     "error", "not_found");
@@ -814,7 +822,11 @@ public class XenoidDaemonService extends Service {
         }
         if ("/location/stage".equals(path)) {
             requireProxyMethod(method, "POST");
-            return manager.stage(ProxyManager.parseObject(body, 128 * 1024));
+            return manager.stage(JsonRequest.parseObject(body, true));
+        }
+        if ("/location/coords".equals(path)) {
+            requireProxyMethod(method, "POST");
+            return manager.setCoords(JsonRequest.parseObject(body, true));
         }
         if ("/location/verify".equals(path)) {
             requireProxyMethod(method, "POST");

@@ -2,7 +2,7 @@
 
 ## Artifact records and reuse
 
-All production build consumers use `ArtifactBuilder`; no image, OTA, package, deploy, or `up` path silently compiles a second artifact set. The 21 public targets are published as `dev.xenoid.artifact/v1` records over immutable SHA-256 objects. Each record binds declared sources, command/flags, normalized build environment, resolved toolchain identities, and every output path, mode, size, architecture, and digest. The aggregate manifest digest excludes timestamps and logs.
+All production build consumers use `ArtifactBuilder`; no image, OTA, package, deploy, or `up` path silently compiles a second artifact set. The 24 public targets are published as `dev.xenoid.artifact/v1` records over immutable SHA-256 objects. Each record binds declared sources, command/flags, normalized build environment, resolved toolchain identities, and every output path, mode, size, architecture, and digest. The aggregate manifest digest excludes timestamps and logs.
 
 Normal `./xenoid build all` hashes inputs and reuses valid records. Missing mutable public outputs are rematerialized from the immutable objects without compilation. Stale targets build under normalized output-directory locks with at most four workers and a shared CPU-slot budget; disjoint targets may run concurrently, while helpers that share an output directory serialize. Failed targets publish no record, and dependents are reported blocked.
 
@@ -291,6 +291,29 @@ python3 scripts/test-proxy-control.py      # generation/check-bound proxy data-p
 `test-cellular-profile.py` pins the libphonenumber-derived per-country MSISDN templates, the 3GPP EARFCN/band round-trip used by the image's telephony band bridge (`scripts/patch-telephony-legacy-lte-band.py`), profile digest stability, and the stage/arm/recreate/verify/promote transaction including crash resume. `scripts/smoke-cellular-runtime.sh` is the live counterpart: an ordinary + isolated-process probe APK checks SIM/subscription/LTE cell/MSISDN, the single `rmnet_data0` cellular network, and the raw-syscall interface views.
 
 The carrier dataset remains LTE-only. Every active carrier band list must be a subset of the official Pixel 6 Pro `G8V0U` LTE matrix and every generated EARFCN must round-trip to that LTE band; NR and mmWave hardware bands are not advertised as working data paths.
+
+## Virtual HALs and on-device streamer
+
+```bash
+./xenoid build audioHal
+./xenoid build gnssHal
+./xenoid build biometricsHal
+./xenoid build screenStreamer
+```
+
+Outputs:
+
+```text
+native/xenoid-audiohal/audio.primary.raven.so
+native/xenoid-gnsshal/android.hardware.gnss-service.raven
+native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven
+native/xenoid-streamer/xenoid-streamer.jar
+```
+
+`build all` also publishes their VINTF/init fragments, audio policy/codec XML,
+and the deterministic DEX JAR. The runtime image installs the HALs under the
+owning vendor/system paths and the streamer at
+`/system/framework/xenoid-streamer.jar`.
 
 ## Native profile helper
 

@@ -15,6 +15,8 @@ import base64
 import hashlib
 import hmac
 import json
+import math
+import struct
 import os
 import re
 import secrets
@@ -52,7 +54,7 @@ _HEX_64 = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _CONTAINER_ID = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _STATE_KEYS = {
     "schema", "instanceId", "masterSeed", "desiredCountry",
-    "profiles", "active", "pending", "updatedAt", "simEpoch",
+    "profiles", "active", "pending", "updatedAt", "simEpoch", "gnss",
 }
 _PROFILE_ENTRY_KEYS = {"country", "profile", "profileDigest", "datasetVersion", "createdAt", "simEpoch"}
 _ACTIVE_KEYS = {"country", "profileDigest", "appliedAt", "lastValidatedRuntimeEpoch", "simEpoch"}
@@ -61,6 +63,46 @@ _PENDING_KEYS = {
     "restartFromEpoch", "restartCompletedEpoch", "createdAt",
 }
 _PENDING_PHASES = ("new", "staged", "armed", "restarted")
+GNSS_FIELDS = ("latitude", "longitude", "altitudeM", "accuracyM", "speedMps", "bearingDeg")
+GNSS_PATH = "/data/vendor/location/xenoid/gnss.json"
+
+
+def validate_gnss(value: Any) -> dict[str, float]:
+    """Validate the exact HAL coordinate payload, without accepting booleans."""
+    if not isinstance(value, Mapping) or set(value) != set(GNSS_FIELDS):
+        raise LocationError("location_coords_invalid")
+    limits = ((-90.0, 90.0), (-180.0, 180.0), (-10000.0, 100000.0),
+              (1.0, 500.0), (0.0, 1000.0), (0.0, 360.0))
+    result = {}
+    for key, (low, high) in zip(GNSS_FIELDS, limits):
+        number = value[key]
+        if isinstance(number, bool) or not isinstance(number, (int, float)):
+            raise LocationError("location_coords_invalid")
+        try:
+            number = float(number)
+        except (OverflowError, ValueError):
+            raise LocationError("location_coords_invalid") from None
+        if not math.isfinite(number) or not low <= number <= high:
+            raise LocationError("location_coords_invalid")
+        if key == "bearingDeg" and number == 360.0:
+            raise LocationError("location_coords_invalid")
+        result[key] = number if number else 0.0
+    return result
+
+
+def default_gnss(country: str) -> dict[str, float]:
+    """Use the primary timezone's representative metro, not proxy geolocation."""
+    record = dataset_countries()[normalize_country(country)]
+    return validate_gnss({"latitude": record["defaultLatitude"],
+                          "longitude": record["defaultLongitude"],
+                          "altitudeM": record["defaultAltitudeM"], "accuracyM": 5.0,
+                          "speedMps": 0.0, "bearingDeg": 0.0})
+
+
+def gnss_digest(coordinates: Mapping[str, Any]) -> str:
+    """Cross-language digest of six canonical network-order IEEE754 doubles."""
+    clean = validate_gnss(coordinates)
+    return hashlib.sha256(struct.pack(">6d", *(clean[key] for key in GNSS_FIELDS))).hexdigest()
 
 
 class LocationError(ValueError):
@@ -137,6 +179,9 @@ def supported_countries() -> list[dict[str, Any]]:
             "timezone": record["timezones"][0],
             "locales": list(record["locales"]),
             "carriers": carriers,
+            "defaultLatitude": record["defaultLatitude"],
+            "defaultLongitude": record["defaultLongitude"],
+            "defaultAltitudeM": record["defaultAltitudeM"],
         })
     return result
 
@@ -238,6 +283,12 @@ class LocationStateStore:
 
     # ------------------------------------------------------------- validation
     def _validate_state(self, raw: Any) -> dict[str, Any]:
+        # Existing v1/v2 radio journals acquire coordinates without changing
+        # their seed, identity digest, phase, or restart proof.
+        if isinstance(raw, dict) and set(raw) == _STATE_KEYS - {"gnss"}:
+            raw = dict(raw, gnss={"countryCode": raw.get("desiredCountry"),
+                                 "source": "country-default",
+                                 "coordinates": default_gnss(raw.get("desiredCountry"))})
         if not isinstance(raw, dict) or set(raw) != _STATE_KEYS:
             raise LocationError("location_state_invalid")
         if raw.get("schema") != LOCATION_SCHEMA:
@@ -285,6 +336,18 @@ class LocationStateStore:
             raise LocationError("location_state_invalid")
         if pending is not None and pending["country"] != desired:
             raise LocationError("location_state_invalid")
+        gnss = raw.get("gnss")
+        if (not isinstance(gnss, dict)
+                or set(gnss) != {"countryCode", "source", "coordinates"}
+                or gnss.get("countryCode") != desired
+                or gnss.get("source") not in {"country-default", "explicit"}):
+            raise LocationError("location_state_invalid")
+        try:
+            coordinates = validate_gnss(gnss.get("coordinates"))
+        except LocationError:
+            raise LocationError("location_state_invalid") from None
+        if gnss["source"] == "country-default" and coordinates != default_gnss(desired):
+            raise LocationError("location_state_invalid")
         _timestamp(raw.get("updatedAt"))
         state = dict(raw)
         state["instanceId"] = instance_id
@@ -293,6 +356,7 @@ class LocationStateStore:
         state["profiles"] = profiles
         state["active"] = active
         state["pending"] = pending
+        state["gnss"] = dict(gnss, coordinates=coordinates)
         return state
 
     def _validate_active(
@@ -386,6 +450,8 @@ class LocationStateStore:
             "masterSeed": base64.b64encode(master_seed).decode("ascii"),
             "desiredCountry": target,
             "simEpoch": "",
+            "gnss": {"countryCode": target, "source": "country-default",
+                     "coordinates": default_gnss(target)},
             "profiles": {
                 target: {
                     "country": target,
@@ -423,6 +489,9 @@ class LocationStateStore:
         if pending is not None and pending["country"] == target and state["desiredCountry"] == target:
             return state, False
         state = dict(state)
+        if state["desiredCountry"] != target:
+            state["gnss"] = {"countryCode": target, "source": "country-default",
+                             "coordinates": default_gnss(target)}
         state["desiredCountry"] = target
         state["profiles"] = dict(state["profiles"])
         entry = state["profiles"].get(target)
@@ -475,6 +544,9 @@ class LocationStateStore:
         if entry is None:
             raise LocationError("location_state_invalid")
         state = dict(state)
+        if state["desiredCountry"] != target:
+            state["gnss"] = {"countryCode": target, "source": "country-default",
+                             "coordinates": default_gnss(target)}
         state["desiredCountry"] = target
         state["pending"] = {
             "country": target,
@@ -749,6 +821,37 @@ class LocationStateStore:
         return self._write(state)
 
     # ------------------------------------------------------------- decisions
+    def set_coords(self, latitude: Any, longitude: Any, *, altitude_m: Any = 0.0,
+                   accuracy_m: Any = 5.0) -> tuple[dict[str, Any], bool]:
+        """Persist coordinates for the desired radio country before publication.
+
+        This is independent of SIM rotation/restart phases; failures publishing
+        into Android leave this desired state available for the next convergence.
+        The caller must hold the instance operation lock, as for set_desired.
+        """
+        coordinates = validate_gnss({"latitude": latitude, "longitude": longitude,
+                                    "altitudeM": altitude_m, "accuracyM": accuracy_m,
+                                    "speedMps": 0.0, "bearingDeg": 0.0})
+        state = self.load()
+        if state is None:
+            raise LocationError("location_state_missing")
+        gnss = {"countryCode": state["desiredCountry"], "source": "explicit",
+                "coordinates": coordinates}
+        if state["gnss"] == gnss:
+            return state, False
+        return self._write(dict(state, gnss=gnss)), True
+
+    def target_gnss(self, state: Mapping[str, Any]) -> dict[str, float]:
+        return validate_gnss(state["gnss"]["coordinates"])
+
+    def gnss_request(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        """Payload for POST /location/coords, guarded against a radio race."""
+        coordinates = self.target_gnss(state)
+        return {key: coordinates[key] for key in GNSS_FIELDS[:4]} | {
+            "countryCode": state["desiredCountry"],
+            "profileDigest": self.target_profile(state)["identityDigest"],
+        }
+
     def target_profile(self, state: Mapping[str, Any]) -> dict[str, Any]:
         """Return the cached profile the current transaction converges toward."""
         pending = state.get("pending")
@@ -813,16 +916,22 @@ def convergence_action(
             if current_epoch != pending.get("restartCompletedEpoch"):
                 # Unexpected epoch drift (external recreate); re-stage and finish.
                 return {"step": "stage", "country": country, "recreate": False}
-            if android_digest == digest and android_state in ("staged", "active"):
+            if (android_digest == digest and android_state in ("staged", "active")
+                    and isinstance(android, Mapping)
+                    and android.get("gnssDigest") == gnss_digest(state["gnss"]["coordinates"])):
                 return {"step": "verify", "country": country, "promote": True}
             return {"step": "stage", "country": country, "recreate": False}
         raise LocationError("location_phase_invalid")
     # Active-only steady state.
-    if android_digest == digest and android_state == "active" and android_epoch == current_epoch:
+    gnss_matches = (isinstance(android, Mapping)
+                    and android.get("gnssDigest") == gnss_digest(state["gnss"]["coordinates"]))
+    if (android_digest == digest and android_state == "active"
+            and android_epoch == current_epoch and gnss_matches):
         return {"step": "noop", "country": country}
     if not current_epoch:
         return {"step": "bootstrap", "country": country}
-    return {"step": "verify", "country": country, "promote": False, "restage": android_digest != digest}
+    return {"step": "verify", "country": country, "promote": False,
+            "restage": android_digest != digest or not gnss_matches}
 
 
 def public_summary(state: Optional[Mapping[str, Any]]) -> dict[str, Any]:
@@ -835,6 +944,8 @@ def public_summary(state: Optional[Mapping[str, Any]]) -> dict[str, Any]:
         "desiredCountry": state.get("desiredCountry"),
         "cachedCountries": sorted(state.get("profiles", {}).keys()),
         "updatedAt": state.get("updatedAt"),
+        "gnss": state.get("gnss"),
+        "gnssDigest": gnss_digest(state["gnss"]["coordinates"]),
     }
     active = state.get("active")
     if isinstance(active, Mapping):
@@ -880,6 +991,11 @@ __all__ = [
     "LocationError",
     "LocationStateStore",
     "convergence_action",
+    "GNSS_FIELDS",
+    "GNSS_PATH",
+    "default_gnss",
+    "gnss_digest",
+    "validate_gnss",
     "location_runtime_epoch",
     "masked_android_status",
     "normalize_country",

@@ -188,6 +188,16 @@ Bootstrap reports fixed `root`, `keybox`, `proxy`, `location`, and `camera` comp
 
 Bootstrap/status/results never expose daemon/root credentials, proxy-agent keys or source, raw SIM identity, Keybox XML/DER/digests, private paths, exception text, or raw daemon responses. Missing/malformed credentials, 401 root authentication, unsafe legacy state, and unowned listener conflicts return stable fail-closed codes.
 
+Daemon control requests require the documented HTTP method, exact JSON field
+types, and all required fields; malformed input returns HTTP 400 rather than
+executing an operation with default coordinates or commands. Long operations
+have a separate bounded worker queue, keeping health and transport queries
+available during uploads and automation. Saturated queues return HTTP 503
+`daemon_busy` with `Retry-After: 1`; mutating requests are never retried
+automatically. The host caches a validated container identity for at most two
+seconds and invalidates its in-memory credential on authentication or transport
+failure.
+
 ## Configuration
 
 ```bash
@@ -432,7 +442,21 @@ python -m pip install frida-tools
 ./xenoid frida stop
 ```
 
-`frida install` matches the host `frida-tools` version and deploys the Android ARM64 server. Run `up` after an analysis session to restore production state.
+`frida install` matches the host `frida-tools` version and deploys the Android ARM64 server. End inspection and restart the complete runtime before running `up` for production acceptance.
+
+Production acceptance reports `inspectionClean` independently of daemon health.
+An active inspection server, deployed inspection files, or a temporary CA-store
+mount blocks acceptance with `inspection_artifacts_present`. An unavailable
+inspection observation also fails closed. The check is read-only: it does not
+stop an inspection session, delete its files, or unmount certificates. After
+removing inspection artifacts, restart the complete runtime before production
+acceptance; stopping the inspection client alone does not remove injected code
+from existing Android processes.
+
+`frida stop` terminates inspection servers and removes their deployed payloads.
+It unmounts only CA overlays explicitly owned by Xenoid; unowned certificate
+mounts remain a fail-closed acceptance error. `restartRequired` stays true until
+the complete runtime restarts, even when no inspection process or file remains.
 
 ## Device profiles
 
@@ -448,7 +472,7 @@ The production template is Android 13 Pixel 6 Pro `raven`, model `G8V0U`, build 
 
 `device regenerate` creates a private `dev.xenoid.device-regenerate/v3` transaction and fixes every stable, SIM, boot, storage, DRM, and Google-binding target before mutation. It never quarantines, stops, removes, or recreates the owned container: those targets are committed against the live runtime, per-app SSAID is reset by deleting `settings_ssaid.xml`, and one host-driven soft reboot (`rild` + `zygote`, followed by `keystore2` after the replacement `system_server` is ready) activates boot-scoped factors. Once the replacement daemon is healthy, the exact positive decimal GSF Android ID is deterministically derived from the transaction and committed Google binding and published offline while GmsCore is force-stopped; microG check-in is disabled atomically, the target is written to `checkin.xml`, `gservices.db`, and the staged profile, and `CheckinService` is never started. GAID is not fixed or stored as a journal target. `IAdvertisingIdService.resetAdvertisingId` resets microG's opaque in-memory value and acceptance requires only that the app-facing GAID is nonzero and differs from its pre-transaction observation. Its SHA-256 digest is evidence only; because the pinned `MemoryAdvertisingIdConfiguration` has no setter, later microG service/process recreation may rekey GAID again. Provider `none` skips Google rotation and a configured non-microG provider fails unsupported. Fail-closed read-back requires the exact GSF target and the GAID postconditions before journal deletion. User data, installed apps, keystore state, proxy/Keybox semantics, and location country/carrier are preserved.
 
-Because regeneration seeds the GSF Android ID offline with microG check-in disabled (`CheckinService` never starts and the seeded security token is never refreshed), FCM registration and delivery are unavailable on a regenerated instance: Google status reports `cloudMessaging` as `unsupported` with `offline-checkin-disabled` evidence and drops it from that instance's required runtime capabilities.
+By default (`--google-identity-mode offline-seeded`), regeneration seeds the GSF Android ID offline with microG check-in disabled (`CheckinService` never starts and the seeded security token is never refreshed), so FCM registration and delivery are unavailable (`cloudMessaging` is reported `unsupported` with `offline-checkin-disabled`). Pass `--google-identity-mode online-checkin` when network/proxy egress is ready to obtain a fresh server-assigned GSF ID and keep `googleIdentityMode=provider-managed` with active FCM.
 
 An interrupted v3 transaction is resumable by either `device regenerate` or plain `up`; both reuse recorded targets and completed phases, and `up` returns the canonical top-level `dev.xenoid.device-regenerate/v3` result rather than fabricating a convergence wrapper. Without a pending regeneration, `up` returns `dev.xenoid.convergence/v1`. Legacy v1/v2 journals are not resumable: ordinary `up` fails `device_regeneration_legacy_pending`, and the recovery is to delete the recorded legacy journal files under the instance state directory and rerun `./xenoid device regenerate`.
 
@@ -505,14 +529,46 @@ Normal builds reuse content-addressed artifact records; `--force` rebuilds and r
 
 Public releases exclude imported Google bytes, credentials/tokens/cookies, private registry/endpoint details, proxy sources or keys, Keybox bytes, raw/private Google acceptance evidence, runtime state, captures/device identifiers, workstation paths, and assessment details. The sanitized Google release attestation may contain only immutable identities, artifact/reproducibility proofs, bounded versions, and capability booleans.
 
+## Web Console, snapshots, fleet, and developer/researcher workflows
+
+```bash
+# Authenticated loopback Web Console (4/9/16/32 matrix wall + WebCodecs workbench)
+./xenoid console --bind 127.0.0.1 --port 8765 --open-browser
+
+# Fast authenticated screenshot and zero-AccessibilityService UI hierarchy
+./xenoid screenshot --out /tmp/screen.png --max-size 1080
+./xenoid ui dump
+
+# Crash-safe snapshots, data-bearing clones, and fleet operations
+./xenoid snapshot create clean-login --description "post-boot baseline"
+./xenoid --instance phone-b init --from default --clone-data --from-snapshot clean-login
+./xenoid fleet status --all --concurrency 4
+
+# Developer debugging, host network conditioning, and CI instrumentation
+./xenoid logcat --package com.example.app --lines 200
+./xenoid port forward 8080 tcp:8080
+./xenoid network profile lte-poor
+./xenoid test instrument app.apk test.apk --snapshot clean-login --junit-out /tmp/junit.xml
+
+# Zero-footprint engine-host PCAP and reversible system CA / Frida inspection
+./xenoid capture start --bpf "tcp port 443"
+./xenoid capture stop --out /tmp/trace.pcap
+./xenoid inspect ca-install /path/to/mitm-ca.pem
+./xenoid inspect cleanup
+```
+
+See [`commands.md`](commands.md) for the complete command reference and [`remote-service.md`](remote-service.md) for Web Console / multi-instance service deployment.
+
 ## OTA
 
 ```bash
-./xenoid ota make --version 0.1.0
-./xenoid ota install-bundle dist/ota/xenoid-0.1.0.tar.gz
+./xenoid ota make --signing-key-file /secure/ota-ed25519.pem
+./xenoid ota install-bundle dist/ota/xenoid-0.9.3.tar.gz --pubkey <base64-pubkey> --require-signature
 ./xenoid ota check
 ./xenoid ota apply
 ```
+
+`ota make` defaults `--version` to the package version (`src/xenoid/__init__.py`) and builds a deterministic `dev.xenoid.ota-manifest/v1` bundle. `ota install-bundle` verifies content digests (and the Ed25519 signature when configured), stages atomically, runs `LiveAcceptance`, and rolls back from the pre-OTA backup on failure.
 
 ## MCP
 

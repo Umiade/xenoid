@@ -100,6 +100,8 @@ static __always_inline bool path_hidden(const char *path)
 		return false;
 	if (path_has_dotdot_component(path) ||
 	    contains(path, "socket/adbd") ||
+	    contains(path, "/dev/socket/.inputd") ||
+	    contains(path, "/dev/socket/.xenoid_audio_tap") ||
 	    contains(path, "/data/system/.core/"))
 		return true;
 	return contains(path, "magisk") ||
@@ -109,6 +111,8 @@ static __always_inline bool path_hidden(const char *path)
 	       contains(path, "frida") ||
 	       contains(path, "gum-js-loop") ||
 	       contains(path, "xenoid-") ||
+	       contains(path, "/xenoid") ||
+	       contains(path, "persist_staging") ||
 	       contains(path, "libxenoid") ||
 	       contains(path, ".fs64") ||
 	       contains(path, ".netd-helper") ||

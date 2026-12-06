@@ -7,6 +7,7 @@
 
 #include "camera_types.h"
 #include "camera_source.h"
+#include "camera_gain_locks.h"
 
 namespace camera_provider {
 
@@ -81,8 +82,8 @@ class CameraRenderer final {
     static SceneState makeSceneState(const RequestSettings& settings,
                                      const FrameTiming& timing,
                                      int64_t frameNumber);
-    NaturalState makeNaturalState(const FrameTiming& timing,
-                                  int64_t frameNumber) const;
+    NaturalState makeNaturalState(const RequestSettings& settings,
+                                  const FrameTiming& timing, int64_t frameNumber);
     static Rgb scenePixel(const SceneState& state, uint32_t normalizedX,
                           uint32_t normalizedY);
     static Rgb sampleSource(const SourceFrame& source, int64_t sourceX,
@@ -123,6 +124,7 @@ class CameraRenderer final {
     bool sensorOrientationValid_ = false;
     ScratchIdentity renderedIdentity_;
     bool scratchValid_ = false;
+    CameraGainLocks gainLocks_;
 };
 
 inline void CameraRenderer::releaseScratch() {
@@ -132,6 +134,7 @@ inline void CameraRenderer::releaseScratch() {
     std::vector<uint8_t>().swap(rgbaScratch_);
     renderedIdentity_ = ScratchIdentity{};
     scratchValid_ = false;
+    gainLocks_.reset();
 }
 
 }  // namespace camera_provider

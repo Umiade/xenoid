@@ -194,8 +194,36 @@ APPS_FILTER_ANCHOR = """    if-nez v3, :cond_5
     invoke-interface {p1}, Lcom/android/server/pm/pkg/PackageState;->isSystem()Z
 """
 
+APPS_FILTER_CONTROL_PATCHED = """    if-nez v3, :cond_5
+
+    const v3, 0x1869f
+
+    invoke-static {p1, v3}, Lcom/android/server/pm/ComputerEngine;->xenoidShouldFilterControlPackage(Lcom/android/server/pm/pkg/PackageState;I)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_xenoid_ctrl_not_fq
+
+    goto :cond_4
+
+    :cond_xenoid_ctrl_not_fq
+    .line 525
+    invoke-interface {p1}, Lcom/android/server/pm/pkg/PackageState;->isSystem()Z
+"""
+
 APPS_FILTER_PATCHED = """    if-nez v3, :cond_5
 
+    const v3, 0x1869f
+
+    invoke-static {p1, v3}, Lcom/android/server/pm/ComputerEngine;->xenoidShouldFilterControlPackage(Lcom/android/server/pm/pkg/PackageState;I)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_xenoid_ctrl_not_fq
+
+    goto :cond_4
+
+    :cond_xenoid_ctrl_not_fq
     invoke-static {v0}, Lcom/android/server/pm/ComputerEngine;->xenoidIsMicrogGmsForceQueryable(Lcom/android/server/pm/parsing/pkg/AndroidPackage;)Z
 
     move-result v3
@@ -204,6 +232,132 @@ APPS_FILTER_PATCHED = """    if-nez v3, :cond_5
 
     .line 525
     invoke-interface {p1}, Lcom/android/server/pm/pkg/PackageState;->isSystem()Z
+"""
+
+APPS_FILTER_BASE_ANCHOR = """    if-lt v0, v1, :cond_6
+
+    .line 321
+    invoke-interface {p4}, Lcom/android/server/pm/pkg/PackageState;->getAppId()I
+"""
+
+APPS_FILTER_BASE_PATCHED = """    if-lt v0, v1, :cond_6
+
+    invoke-static {p4, p2}, Lcom/android/server/pm/ComputerEngine;->xenoidShouldFilterControlPackage(Lcom/android/server/pm/pkg/PackageState;I)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_xenoid_ctrl_visible
+
+    invoke-static {p3}, Lcom/android/server/pm/ComputerEngine;->xenoidCallerCanSeeControlPackage(Ljava/lang/Object;)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_xenoid_ctrl_block
+
+    return v2
+
+    :cond_xenoid_ctrl_block
+    const/4 v3, 0x1
+
+    return v3
+
+    :cond_xenoid_ctrl_visible
+    .line 321
+    invoke-interface {p4}, Lcom/android/server/pm/pkg/PackageState;->getAppId()I
+"""
+
+CONTROL_PACKAGE_HELPER_METHODS = """
+.method public static xenoidShouldFilterControlPackage(Lcom/android/server/pm/pkg/PackageState;I)Z
+    .locals 3
+
+    const/4 v0, 0x0
+
+    if-nez p0, :cond_xenoid_ctrl_nonnull
+
+    return v0
+
+    :cond_xenoid_ctrl_nonnull
+    invoke-interface {p0}, Lcom/android/server/pm/pkg/PackageState;->getPackageName()Ljava/lang/String;
+
+    move-result-object v1
+
+    const-string v2, "dev.xenoid.daemon"
+
+    invoke-virtual {v2, v1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v1
+
+    if-nez v1, :cond_xenoid_ctrl_match
+
+    return v0
+
+    :cond_xenoid_ctrl_match
+    invoke-static {p1}, Landroid/os/UserHandle;->getAppId(I)I
+
+    move-result v1
+
+    const/16 v2, 0x2710
+
+    if-lt v1, v2, :cond_xenoid_ctrl_allow
+
+    invoke-interface {p0}, Lcom/android/server/pm/pkg/PackageState;->getAppId()I
+
+    move-result v2
+
+    if-eq v1, v2, :cond_xenoid_ctrl_allow
+
+    const/4 v0, 0x1
+
+    return v0
+
+    :cond_xenoid_ctrl_allow
+    return v0
+.end method
+
+.method public static xenoidCallerCanSeeControlPackage(Ljava/lang/Object;)Z
+    .locals 3
+
+    const/4 v0, 0x0
+
+    instance-of v1, p0, Lcom/android/server/pm/pkg/PackageState;
+
+    if-nez v1, :cond_xenoid_caller_pkg
+
+    return v0
+
+    :cond_xenoid_caller_pkg
+    check-cast p0, Lcom/android/server/pm/pkg/PackageState;
+
+    invoke-interface {p0}, Lcom/android/server/pm/pkg/PackageState;->isSystem()Z
+
+    move-result v1
+
+    if-nez v1, :cond_xenoid_caller_sys
+
+    return v0
+
+    :cond_xenoid_caller_sys
+    invoke-interface {p0}, Lcom/android/server/pm/pkg/PackageState;->isPrivileged()Z
+
+    move-result v1
+
+    if-nez v1, :cond_xenoid_caller_priv
+
+    return v0
+
+    :cond_xenoid_caller_priv
+    invoke-interface {p0}, Lcom/android/server/pm/pkg/PackageState;->getPackageName()Ljava/lang/String;
+
+    move-result-object v1
+
+    const-string v2, "com.google.android.gms"
+
+    invoke-virtual {v2, v1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v0
+
+    return v0
+.end method
 """
 
 MICROG_HELPER_METHODS = """
@@ -378,6 +532,16 @@ def main() -> int:
         data_smali = decoded / "smali_classes2/com/android/server/pm/Installer$Batch.smali"
         _replace_once(data_smali, APP_DATA_ORIGINAL, APP_DATA_REPLACEMENT, "app-data recovery")
 
+        ownership_smali.write_text(
+            ownership_smali.read_text() + CONTROL_PACKAGE_HELPER_METHODS
+        )
+        _replace_once(
+            decoded / "smali_classes2/com/android/server/pm/AppsFilterBase.smali",
+            APPS_FILTER_BASE_ANCHOR,
+            APPS_FILTER_BASE_PATCHED,
+            "control-package visibility filter",
+        )
+
         if args.google_provider == "microg":
             _replace_once(
                 ownership_smali,
@@ -392,6 +556,13 @@ def main() -> int:
                 APPS_FILTER_PATCHED,
                 "forceQueryable signature predicate",
             )
+        else:
+            _replace_once(
+                decoded / "smali_classes2/com/android/server/pm/AppsFilterImpl.smali",
+                APPS_FILTER_ANCHOR,
+                APPS_FILTER_CONTROL_PATCHED,
+                "control-package forceQueryable exclusion",
+            )
 
         run_apktool(["b", "-f", "-o", str(staged), str(decoded)])
         canonicalize_zip(staged, canonical)
@@ -402,6 +573,8 @@ def main() -> int:
         checks = (
             b"getIsolatedOwner" in dex,
             b"Failed to restorecon /data/" in dex,
+            b"xenoidShouldFilterControlPackage" in dex,
+            b"xenoidCallerCanSeeControlPackage" in dex,
         )
         if args.google_provider == "microg":
             checks += (

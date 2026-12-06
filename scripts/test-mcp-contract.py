@@ -52,6 +52,7 @@ class FakeContext:
 
 class FakeManager:
     def __init__(self) -> None:
+        self.context = FakeContext()
         self.calls: list[tuple] = []
         self.operation_lock_held = False
 
@@ -127,6 +128,21 @@ def keybox_is_trusted_local_cli_only() -> None:
         require(str(exc) == "unknown tool: xenoid_keybox_status", "unstable MCP denial")
     else:
         raise AssertionError("unregistered keybox MCP operation was callable")
+
+
+def screenshot_replaces_blocking_viewer() -> None:
+    catalog = {entry["name"] for entry in mcp_server.tools()}
+    require("xenoid_screenshot" in catalog, "screenshot capture missing from MCP discovery")
+    require("xenoid_view" not in catalog, "blocking viewer still advertised over MCP")
+    with mock.patch.object(mcp_server, "_refresh_stdio_runtime") as resolve:
+        try:
+            mcp_server._call_stdio_tool(FakeRuntime(), "xenoid_view", {})
+        except ValueError as exc:
+            require(str(exc) == "unknown tool: xenoid_view", "removed viewer has an unexpected error")
+        else:
+            raise AssertionError("removed viewer was still callable")
+    resolve.assert_not_called()
+
 
 def google_services_enable_defaults_to_microg_release() -> None:
     catalog = {entry["name"]: entry for entry in mcp_server.tools()}
@@ -774,9 +790,127 @@ def runtime_image_tool_uses_content_addressed_builder() -> None:
     ], "runtime image MCP did not dispatch to shared builder APIs")
 
 
+def m4_research_tools_enforce_schemas_locks_and_redaction() -> None:
+    from xenoid import remote_service
+
+    catalog = {entry["name"]: entry for entry in mcp_server.tools()}
+    expected_read = {
+        "xenoid_app_list",
+        "xenoid_app_info",
+        "xenoid_logcat",
+        "xenoid_port_list",
+        "xenoid_jdwp_list",
+        "xenoid_network_status",
+        "xenoid_capture_status",
+        "xenoid_inspect_status",
+    }
+    expected_mutate = {
+        "xenoid_app_stop",
+        "xenoid_app_clear",
+        "xenoid_app_grant",
+        "xenoid_app_revoke",
+        "xenoid_port_forward",
+        "xenoid_port_reverse",
+        "xenoid_port_remove",
+        "xenoid_port_clear",
+        "xenoid_port_reconcile",
+        "xenoid_jdwp_set",
+        "xenoid_jdwp_clear",
+        "xenoid_jdwp_attach",
+        "xenoid_jdwp_detach",
+        "xenoid_network_profile",
+        "xenoid_network_clear",
+        "xenoid_capture_start",
+        "xenoid_capture_stop",
+        "xenoid_inspect_cleanup",
+    }
+    for name in sorted(expected_read | expected_mutate):
+        require(name in catalog, f"missing M4 MCP tool: {name}")
+    require(
+        expected_read <= mcp_server._STDIO_READ_ONLY_TOOLS,
+        "read-only M4 tools missing from _STDIO_READ_ONLY_TOOLS",
+    )
+    require(
+        not (expected_mutate & mcp_server._STDIO_READ_ONLY_TOOLS),
+        "mutating M4 tools must not be in _STDIO_READ_ONLY_TOOLS",
+    )
+    logcat_schema = catalog["xenoid_logcat"]["inputSchema"]["properties"]
+    require(logcat_schema["lines"]["maximum"] == 2000, "xenoid_logcat lines cap must be 2000")
+    require("follow" not in logcat_schema, "xenoid_logcat MCP must not expose follow")
+    require(
+        "outPath" not in catalog["xenoid_capture_stop"]["inputSchema"]["properties"],
+        "xenoid_capture_stop MCP must not accept raw host outPath",
+    )
+    require("xenoid_inspect_ca_install" not in catalog, "host-path CA install must remain CLI-only")
+
+    policies = remote_service._active_remote_tool_policies(catalog)
+    for name, expected_scope in (
+        ("xenoid_app_list", "read"),
+        ("xenoid_app_info", "read"),
+        ("xenoid_app_stop", "control"),
+        ("xenoid_app_clear", "control"),
+        ("xenoid_app_grant", "control"),
+        ("xenoid_app_revoke", "control"),
+        ("xenoid_logcat", "read"),
+        ("xenoid_inspect_status", "inspect"),
+        ("xenoid_inspect_cleanup", "inspect"),
+        ("xenoid_capture_status", "inspect"),
+        ("xenoid_capture_start", "inspect"),
+        ("xenoid_capture_stop", "inspect"),
+    ):
+        require(name in policies, f"M4 tool {name} not activated in remote policies")
+        require(policies[name].scope == expected_scope, f"unexpected remote scope for {name}")
+        filtered = remote_service._filtered_schema(catalog[name], policies[name])
+        require(filtered["additionalProperties"] is False, f"remote schema open for {name}")
+
+    runtime = mcp_server.MCPRuntime(
+        FakeContext(),
+        object(),
+        object(),
+        FakeManager(),
+        object(),
+    )
+    locked: list[Path] = []
+
+    @contextlib.contextmanager
+    def fake_lock(path: Path):
+        locked.append(path)
+        yield
+
+    for read_name in ("xenoid_app_list", "xenoid_logcat", "xenoid_port_list", "xenoid_inspect_status"):
+        locked.clear()
+        with mock.patch.object(mcp_server, "_refresh_stdio_runtime", return_value=runtime), \
+             mock.patch.object(mcp_server, "instance_operation_lock", side_effect=fake_lock), \
+             mock.patch.object(mcp_server, "call_tool", return_value={"ok": True}):
+            mcp_server._call_stdio_tool(runtime, read_name, {})
+        require(not locked, f"read-only M4 tool {read_name} acquired mutation lock")
+
+    for mutate_name, mutate_args in (
+        ("xenoid_app_clear", {"package": "com.example.app"}),
+        ("xenoid_port_forward", {"localPort": 9090, "remote": "tcp:9090"}),
+        ("xenoid_network_profile", {"profile": "3g"}),
+        ("xenoid_capture_start", {"filter": "tcp port 443"}),
+        ("xenoid_inspect_cleanup", {}),
+    ):
+        locked.clear()
+        with mock.patch.object(mcp_server, "_refresh_stdio_runtime", side_effect=[runtime, runtime]), \
+             mock.patch.object(mcp_server, "instance_operation_lock", side_effect=fake_lock), \
+             mock.patch.object(mcp_server, "call_tool", return_value={"ok": True}):
+            mcp_server._call_stdio_tool(runtime, mutate_name, mutate_args)
+        require(locked == [FakeContext.state_root], f"mutating M4 tool {mutate_name} missed lock")
+
+    for bad_args in ({"lines": 2001}, {"lines": True}, {"follow": True}):
+        try:
+            mcp_server.call_tool(runtime, "xenoid_logcat", bad_args)
+        except Exception as exc:
+            require(getattr(exc, "code", None) == "invalid_request_schema", f"unexpected error for {bad_args}")
+        else:
+            raise AssertionError(f"xenoid_logcat accepted invalid args: {bad_args}")
+
 def main() -> int:
     cases = (
         keybox_is_trusted_local_cli_only,
+        screenshot_replaces_blocking_viewer,
         google_services_enable_defaults_to_microg_release,
         proxy_unreadable_discard_is_explicit,
         netctl_dispatches_to_runtime_manager,
@@ -786,6 +920,7 @@ def main() -> int:
         remote_command_deadline_bounds_unset_subprocesses,
         versions_are_path_safe_before_side_effects,
         runtime_image_tool_uses_content_addressed_builder,
+        m4_research_tools_enforce_schemas_locks_and_redaction,
     )
     completed = []
     for case in cases:

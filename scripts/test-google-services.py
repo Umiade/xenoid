@@ -1302,12 +1302,141 @@ def test_updated_system_component_uses_public_flag() -> None:
     rotated_signer = "b" * 64
     manager._adb_shell_text = adb_shell
     manager._adb_read_file_bytes = lambda *args, **kwargs: b"signed-apk"
-    manager._apk_signer_history = lambda apk: [rotated_signer]
+    manager._apk_signer_history = lambda apk: pinned_history + [rotated_signer]
     record = manager._microg_component_record(spec, component)
     assert record["ok"] is True
     assert record["updatedSystemApp"] is True
     assert record["signerSha256"] == rotated_signer
     assert record["signerSha256"] != pinned_history[0]
+    for history in (pinned_history, pinned_history + ["c" * 64, rotated_signer]):
+        manager._apk_signer_history = lambda apk, history=history: history
+        accepted = manager._microg_component_record(spec, component)
+        assert accepted["ok"] is True and accepted["signerSha256"] == history[-1]
+    for history in (None, [], [rotated_signer], [rotated_signer] + pinned_history,
+                    pinned_history + pinned_history, pinned_history + ["not-a-digest"]):
+        manager._apk_signer_history = lambda apk, history=history: history
+        assert manager._microg_component_record(spec, component)["ok"] is False
+
+
+def test_apksigner_chronological_lineage_and_api33_selection() -> None:
+    manager = object.__new__(backend_module.RuntimeManager)
+    old, middle, new = "a" * 64, "b" * 64, "c" * 64
+    verify = (
+        "Verified using v3.1 scheme (APK Signature Scheme v3.1): true\n"
+        f"Signer (minSdkVersion=33, maxSdkVersion=2147483647) certificate SHA-256 digest: {new}\n"
+        f"Signer (minSdkVersion=24, maxSdkVersion=32) certificate SHA-256 digest: {old}\n"
+    )
+    lineage = "\n".join(f"Signer #{i} in lineage certificate SHA-256 digest: {value}" for i, value in enumerate((old, middle, new), 1))
+    for reordered in (verify, "\n".join(reversed(verify.splitlines()))):
+        with mock.patch.object(backend_module, "which", return_value="apksigner"), mock.patch.object(
+            backend_module, "run", side_effect=[SimpleNamespace(returncode=0, stdout=reordered), SimpleNamespace(returncode=0, stdout=lineage)]
+        ):
+            assert manager._apk_signer_history(b"synthetic") == [old, middle, new]
+    assert manager._parse_apksigner_lineage_output("\n".join(reversed(lineage.splitlines()))) is None
+    assert manager._parse_apksigner_verify_output(f"Signer #1 certificate SHA-256 digest: {old}\nSigner #2 certificate SHA-256 digest: {new}")[0] is None
+    with mock.patch.object(backend_module, "which", return_value="apksigner"), mock.patch.object(
+        backend_module, "run", side_effect=[SimpleNamespace(returncode=0, stdout=verify), SimpleNamespace(returncode=0, stdout=lineage.replace(new, "d" * 64))]
+    ):
+        assert manager._apk_signer_history(b"synthetic") is None
+    future = verify.replace("minSdkVersion=33", "minSdkVersion=34").replace("maxSdkVersion=32", "maxSdkVersion=33")
+    with mock.patch.object(backend_module, "which", return_value="apksigner"), mock.patch.object(
+        backend_module, "run", side_effect=[SimpleNamespace(returncode=0, stdout=future), SimpleNamespace(returncode=0, stdout=lineage)]
+    ):
+        assert manager._apk_signer_history(b"synthetic") == [old]
+
+
+def test_play_store_rollback_is_verified_and_scoped() -> None:
+    spec = gs.load_release_spec(ROOT, gs.MICROG_PLAY_RELEASE)
+    component = spec.component("playStoreSeed")
+    updated = {"ok": False, "codePath": "/data/app/store/base.apk", "updatedSystemApp": True}
+    factory = {"ok": True, "codePath": component["runtimePath"], "updatedSystemApp": False, "versionCode": component["versionCode"]}
+    manager = object.__new__(backend_module.RuntimeManager)
+    manager.cfg = SimpleNamespace(google_services_provider="microg")
+    manager.google_runtime_spec = lambda *_a, **_kw: spec
+    manager._owned_container_record = lambda: ({"State": {"Running": True}}, None)
+    manager.adb = mock.Mock(return_value={"ok": True, "stdout": "Success\n"})
+    manager._microg_component_record = mock.Mock(side_effect=[updated, factory])
+    manager._device_file_sha256 = lambda _path: component["sha256"]
+    assert manager.rollback_google_play_store()["rolledBack"] is True
+    assert manager.adb.call_args.args[0] == ["shell", "pm", "uninstall", "com.android.vending"]
+    manager._microg_component_record = mock.Mock(return_value=factory)
+    manager.adb.reset_mock()
+    assert manager.rollback_google_play_store()["unchanged"] is True
+    assert not manager.adb.called
+    manager._microg_component_record = mock.Mock(side_effect=[updated, updated])
+    assert manager.rollback_google_play_store()["ok"] is False
+    manager.cfg.google_services_provider = "none"
+    assert manager.rollback_google_play_store()["error"] == "google_services_rollback_unsupported"
+    manager.cfg.google_services_provider = "microg"
+    manager._device_file_sha256 = lambda _path: "invalid"
+    manager.adb.reset_mock()
+    assert manager.rollback_google_play_store()["error"] == "google_services_store_factory_invalid"
+    assert not manager.adb.called
+
+
+def test_google_convergence_rolls_back_only_failed_store_updates() -> None:
+    spec = gs.load_release_spec(ROOT, gs.MICROG_PLAY_RELEASE)
+    bad = {
+        "ok": False, "error": "google_services_runtime_not_ready",
+        "components": {"playStoreSeed": {"updatedSystemApp": True, "codePath": "/data/app/store/base.apk", "signerSha256": None}},
+        "checks": {"components": {"ok": False}},
+    }
+    manager = object.__new__(backend_module.RuntimeManager)
+    manager._convergence_action_name = lambda _action: "reconcile"
+    manager.google_runtime_spec = lambda *_args, **_kwargs: spec
+    manager._google_binding_preflight = lambda _spec: {}
+    manager._begin_google_binding = lambda *_args: {}
+    manager._commit_google_binding = lambda _binding: None
+    manager.google_services_bootstrap_gate = mock.Mock(side_effect=[bad, {"ok": True}])
+    manager.rollback_google_play_store = mock.Mock(return_value={"ok": True, "rolledBack": True})
+    assert manager.reconcile_google("reconcile")["ok"] is True
+    healthy_store = {
+        **bad, "components": {"playStoreSeed": {"updatedSystemApp": True, "codePath": "/data/app/store/base.apk", "signerSha256": "a" * 64, "processState": "failed"}},
+        "checks": {"components": {"ok": True}, "processStability": {"ok": False, "code": "google_services_process_unstable"}},
+    }
+    manager.google_services_bootstrap_gate = mock.Mock(return_value=healthy_store)
+    manager.rollback_google_play_store.reset_mock()
+    assert manager.reconcile_google("reconcile")["ok"] is False
+    assert not manager.rollback_google_play_store.called
+
+
+def test_online_identity_commitment_and_cli_modes() -> None:
+    old_gsf, new_gsf, old_ad, new_ad = "1" * 64, "2" * 64, "3" * 64, "4" * 64
+    response = {"ok": True, "gsfAndroidIdPresent": True, "offlineSeeded": False,
+                "gsfAndroidIdSha256": new_gsf, "advertisingIdSha256": new_ad}
+    client = SimpleNamespace(google_identity_inspect=mock.Mock(return_value=response), google_identity_status=mock.Mock(return_value=response))
+    manager = SimpleNamespace(cfg=SimpleNamespace(google_services_provider="microg"),
+                              daemon_client=lambda **_kwargs: client,
+                              activate_google_online_checkin=mock.Mock(return_value=response))
+    state = {"googleIdentityMode": "online-checkin", "onlineCheckinRequested": True,
+             "observedOnlineGsfDigest": "", "before": {"gsfAndroidIdDigest": old_gsf, "advertisingIdDigest": old_ad}}
+    success = xenoid_cli._regeneration_google_identity(manager, state, activate=True)
+    assert success["ok"] and success["googleIdentityMode"] == "provider-managed"
+    assert manager.activate_google_online_checkin.call_count == 1
+    state["observedOnlineGsfDigest"] = new_gsf
+    assert xenoid_cli._regeneration_google_identity(manager, state, activate=True)["ok"]
+    assert manager.activate_google_online_checkin.call_count == 1
+    client.google_identity_status.return_value = {**response, "gsfAndroidIdSha256": "5" * 64}
+    assert not xenoid_cli._regeneration_google_identity(manager, state, activate=True)["ok"]
+    assert manager.activate_google_online_checkin.call_count == 1
+    state["observedOnlineGsfDigest"] = ""
+    manager.activate_google_online_checkin.return_value = {"ok": False, "error": "google_online_checkin_failed"}
+    assert xenoid_cli._regeneration_google_identity(manager, state, activate=True)["error"] == "google_online_checkin_failed"
+    assert not client.google_identity_inspect.called
+    manager.activate_google_online_checkin.side_effect = KeyboardInterrupt
+    try:
+        xenoid_cli._regeneration_google_identity(manager, state, activate=True)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("interruption was accepted")
+    parser = xenoid_cli.build_parser()
+    args = parser.parse_args(["device", "regenerate", "--google-identity-mode", "online-checkin"])
+    assert args.google_identity_mode == "online-checkin"
+    assert parser.parse_args(["device", "regenerate"]).google_identity_mode is None
+    assert parser.parse_args(["google-services", "rollback-store"]).func == xenoid_cli.cmd_google_services_rollback_store
+    manager.cfg.google_services_provider = "none"
+    assert xenoid_cli._regeneration_google_preflight(manager, "1" * 32, "online-checkin")["ok"] is False
 
 def test_google_signature_policy_uses_live_image() -> None:
     image_id = "sha256:" + "1" * 64
@@ -1596,6 +1725,10 @@ def main() -> int:
     test_regeneration_snapshot_uses_passive_inspect_only()
     test_apk_signer_history_uses_bounded_runner()
     test_updated_system_component_uses_public_flag()
+    test_apksigner_chronological_lineage_and_api33_selection()
+    test_play_store_rollback_is_verified_and_scoped()
+    test_google_convergence_rolls_back_only_failed_store_updates()
+    test_online_identity_commitment_and_cli_modes()
     test_google_signature_policy_uses_live_image()
     test_google_identity_response_contract()
     test_canonical_v2_runtime_context_copy()

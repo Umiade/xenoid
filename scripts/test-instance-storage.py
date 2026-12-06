@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+import base64
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1461,6 +1463,154 @@ def delete_refuses_foreign_engine_resources() -> None:
             result = runtime.delete_owned_runtime()
         require(result["ok"] is False and result["error"] == "resource_conflict")
         require(context.config_path.is_file())
+
+@contract_case("freshCanonicalSeedsAreStableAndBoundToFirstEpoch")
+def fresh_canonical_seeds_are_stable() -> None:
+    with roots() as (project, state), fixed_uuids(ID_A, TX_A):
+        context, cfg, lease = initialize(project, state, "phone-a")
+        canonical = project / "examples/fingerprints/pixel-raven-android13.json"
+        canonical.parent.mkdir(parents=True)
+        canonical.write_bytes((ROOT / "examples/fingerprints/pixel-raven-android13.json").read_bytes())
+        runtime = FakeRuntime(context, cfg, lease)
+        first = runtime._prepare_fresh_data_seed()
+        second = runtime._prepare_fresh_data_seed()
+        require(first == second)
+        effective = json.loads(base64.b64decode(first["effectiveJsonB64"]))
+        require(effective["ids"]["boot_id"] == first["bootId"])
+        require(int(first["statfsFsid"], 16) != 0)
+        runtime._finalize_fresh_location_preseed()
+        runtime._finalize_fresh_location_preseed()
+        from xenoid.location import LocationStateStore, convergence_action, location_runtime_epoch
+        loc = LocationStateStore(context.state_root).load()
+        require(loc["pending"]["phase"] == "armed")
+        epoch = location_runtime_epoch("c" * 64)
+        require(convergence_action(loc, None, epoch)["step"] == "resume")
+        store = device_identity.DeviceIdentityStore(context)
+        _, boot = store.prepare_epoch("c" * 64)
+        require(boot["bootId"] == first["bootId"])
+        persist = base64.b64decode(first["persistPropsB64"])
+        require(b"persist.sys.locale" in persist and b"persist.sys.timezone" in persist)
+
+
+@contract_case("onlineJournalRejectsIncompleteCommitAndPreservesServerDigest")
+def online_journal_commitment() -> None:
+    with roots() as (project, state), fixed_uuids(ID_A, TX_A):
+        context, _, _ = initialize(project, state, "phone-a")
+        _, _, offline = prepare_regeneration_journal(context)
+        path = context.state_root / device_identity.REGENERATE_FILENAME
+        path.unlink()
+        journal = device_identity.RegenerationJournal(context)
+        online = journal.prepare(offline["transactionId"], offline["before"], offline["target"], google_identity_mode="online-checkin")
+        for phase in device_identity.REGENERATION_PHASES[1:7]:
+            online = journal.advance(phase)
+        original = path.read_bytes()
+        try:
+            journal.advance("google_reset")
+        except device_identity.IdentityError:
+            require(path.read_bytes() == original)
+        else:
+            raise ContractFailure
+        online = journal.advance("soft_rebooted", onlineCheckinRequested=True)
+        digest = "e" * 64
+        online = journal.advance("google_reset", observedOnlineGsfDigest=digest)
+        require(device_identity.RegenerationJournal(context).load()["observedOnlineGsfDigest"] == digest)
+        for updates in ({"observedOnlineGsfDigest": "f" * 64}, {"onlineCheckinRequested": False}, {"googleIdentityMode": "offline-seeded"}):
+            original = path.read_bytes()
+            try:
+                journal.advance("google_reset", **updates)
+            except device_identity.IdentityError:
+                require(path.read_bytes() == original)
+            else:
+                raise ContractFailure
+        from xenoid import cli
+        args = SimpleNamespace(context=context, google_identity_mode="offline-seeded")
+        with mock.patch.object(cli, "runtime", return_value=object()):
+            try:
+                cli._execute_device_regeneration_locked(args)
+            except device_identity.IdentityError as exc:
+                require(exc.code == "device_regeneration_mode_mismatch")
+            else:
+                raise ContractFailure
+
+
+@contract_case("onlineRegenerationFailureInterruptionAndResumeKeepJournalAndQuarantine")
+def online_regeneration_failure_and_resume() -> None:
+    from xenoid import cli
+    with roots() as (project, home), fixed_uuids(ID_A, TX_A):
+        context, cfg, lease = initialize(project, home, "phone-a")
+        old_journal, identity, offline = prepare_regeneration_journal(context)
+        old_journal.path.unlink()
+        journal = device_identity.RegenerationJournal(context)
+        state = journal.prepare(offline["transactionId"], offline["before"], offline["target"], google_identity_mode="online-checkin")
+        for phase in device_identity.REGENERATION_PHASES[1:7]:
+            state = journal.advance(phase)
+        identity.commit_regeneration_stable(state["transactionId"])
+        identity.prepare_epoch(state["before"]["containerId"])
+        identity.mark_applied(state["before"]["containerEpoch"])
+        identity.stage_regeneration_boot(state["target"]["bootId"])
+        identity.mark_applied(state["before"]["containerEpoch"])
+        evidence = context.state_root / "custom.js"
+        evidence.write_text("preserve private user evidence")
+        observed = {"response": {"ok": False}}
+        action = {"outcome": "deadline"}
+        counts = {"checkin": 0, "quarantine": 0}
+        def activate(**kwargs: Any) -> dict[str, Any]:
+            counts["checkin"] += 1
+            require(kwargs["timeout_sec"] == 60.0)
+            if action["outcome"] == "interrupted":
+                raise KeyboardInterrupt
+            if action["outcome"] == "deadline":
+                return {"ok": False, "error": "google_online_checkin_failed"}
+            observed["response"] = {
+                "ok": True, "offlineSeeded": False, "gsfAndroidIdPresent": True,
+                "gsfAndroidIdSha256": "a" * 64, "advertisingIdSha256": "b" * 64,
+            }
+            return observed["response"]
+        def quarantine() -> dict[str, Any]:
+            counts["quarantine"] += 1
+            return {"ok": True}
+        client = SimpleNamespace(
+            google_identity_inspect=lambda **_kw: observed["response"],
+            google_identity_status=lambda **_kw: observed["response"],
+        )
+        manager = SimpleNamespace(
+            cfg=cfg, context=context, lease=lease,
+            ensure_engine_started=lambda: {"ok": True},
+            maintain_shared_protection=lambda **_kw: {"ok": True},
+            ensure_regeneration_runtime=lambda *_args: {"ok": True},
+            reconcile_bootstrap=lambda: {"ok": True},
+            assert_regeneration_single_user=lambda: None,
+            daemon_client=lambda **_kw: client,
+            activate_google_online_checkin=activate,
+            reconcile_google=lambda *_args: {"ok": True, "googleIdentityMode": "provider-managed"},
+            reconcile_proxy_desired=lambda: {"ok": True},
+            quarantine_proxy_for_lifecycle=quarantine,
+            clear_regeneration_restart_receipt=lambda *_args: None,
+        )
+        args = SimpleNamespace(context=context, google_identity_mode=None)
+        def verify(_manager: Any, _store: Any, current: Any) -> dict[str, Any]:
+            return {"snapshot": {}, "googleIdentity": cli._regeneration_google_identity(manager, current, activate=False)}
+        with mock.patch.object(cli, "runtime", return_value=manager), mock.patch.object(
+            cli, "_rehydrate_regeneration_target", return_value={"ok": True}
+        ), mock.patch.object(cli, "_verify_regeneration_target_state", side_effect=verify):
+            failed = cli._execute_device_regeneration(args)
+            require(not failed["ok"] and failed["error"] == "google_online_checkin_failed")
+            retained = journal.load()
+            require(retained["phase"] == "soft_rebooted" and retained["onlineCheckinRequested"])
+            require(retained["observedOnlineGsfDigest"] == "" and counts["quarantine"] == 1)
+            action["outcome"] = "interrupted"
+            try:
+                cli._execute_device_regeneration(args)
+            except KeyboardInterrupt:
+                require(journal.load()["phase"] == "soft_rebooted" and counts["quarantine"] == 2)
+            else:
+                raise ContractFailure
+            action["outcome"] = "success"
+            succeeded = cli._execute_device_regeneration(args)
+            require(succeeded["ok"] and journal.load() is None)
+            require(counts["checkin"] == 3 and counts["quarantine"] == 2)
+            require(evidence.read_text() == "preserve private user evidence")
+
 
 def main() -> int:
     failures: list[str] = []

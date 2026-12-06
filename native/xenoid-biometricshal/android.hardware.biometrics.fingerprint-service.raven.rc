@@ -1,0 +1,5 @@
+service vendor.fingerprint-hal-aidl /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.raven
+    class hal
+    user system
+    group system input
+    interface aidl android.hardware.biometrics.fingerprint.IFingerprint/default

@@ -11,6 +11,35 @@ Xenoid 的所有重要变更都记录在此。格式遵循
 
 ### 新增
 
+- 新增 `gpu_mode`、DRM render node、60/120 Hz、CPU、内存、共享内存与 PID 限制配置。
+  Linux DRM 使用 redroid host 渲染器，请求设备不存在时 fail closed；macOS 保持
+  guest 渲染。应用 GLES/Vulkan 查询呈现一致的 Mali-G78 身份，同时保留真实
+  渲染器与 feature 能力。
+- 新增动态 Tensor 中断/内存/电池/温度 telemetry、触控联动 IMU、Raven
+  audio/GNSS/fingerprint HAL、Camera2 自动对焦/FULL metadata 及对应硬件
+  feature 声明；这些组件统一进入内容寻址 artifact 与运行时镜像发布路径。
+
+- 新增设备端 H.264/Opus DEX 流媒体、认证截图、有界 XNDS 分发和零依赖浏览器
+  控制台。控制台在现有 remote service 终止 RFC 6455，执行 read/control/admin
+  scope，支持 fleet 视图、触控/按键/文本输入、selector 自动化和有界上传。
+  已认证 WebSocket 流运行在独立流池中（默认 32 路）并支持被动 ping/pong 保活，
+  Web UI 默认提供 `16` 并发 / `600 req/min`（MCP-only 维持 `8` / `120`），通过
+  `/v1/instances` 下发限额与 `/v1/fleet/status` 批量遥测，并在刷新与握手进行中的
+  密度/搜索切换时就地复用 tile 与流。
+- 控制面反检测加固：在 `AppsFilterImpl`/`ComputerEngine` 中对 `appId >= 10000`
+  过滤 `dev.xenoid.daemon`、移出 `LAUNCHER` 并改用 `specialUse` 前台服务，去品牌化
+  `init.gs101.rc`/`libril-gs101.so`/`/mnt/vendor/persist_staging`，内核 `filldir64`
+  拦截原始 `getdents64` 枚举，完整执行 `dev.xenoid.hide/v1` 策略，支持预种单次启动
+  收敛、Phonesky v3 签名谱系兼容与 `rollback-store`，以及 `--google-identity-mode online-checkin`。
+- 新增崩溃安全实例快照、数据克隆（认证 proxy-state adoption 与固定 operation ID
+  身份轮换）、有界 fleet 编排，以及签名事务 OTA（备份、LiveAcceptance、回滚和
+  恢复对象保留）。
+
+- 新增开发与研究工作流：结构化应用管理、有界/流式 logcat、forward/reverse
+  ADB 与 JDWP 会话、宿主网络整形、确定性 CI instrumentation（JUnit/失败产物）、
+  engine-host PCAP、可逆系统 CA overlay，以及 opt-in Frida 会话（持久清理、完整
+  运行时重启和宿主状态重放）。
+
 - `proxy set|import|subscribe --no-ipv6`：面向无 IPv6 出口节点的纯 IPv4
   代理模式。`ipv6Allowed` 标志端到端持久化（宿主 CLI、daemon 状态存储、
   agent、引擎）；引擎不再发布 IPv6 监听器，设备 IPv6 流量先计量再在

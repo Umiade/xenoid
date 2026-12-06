@@ -56,9 +56,13 @@ _No parameters._
 Collect Docker/ADB runtime logs
   - `outDir` (string)
 
-### `xenoid_view`
-Open scrcpy for Xenoid Android target
-_No parameters._
+### `xenoid_screenshot`
+Capture the current Android display through the authenticated on-device streamer and return an MCP `image` content block, bounded to 4 MiB.
+  - `maxSize` (integer): output long-edge size, 64–3120; default `1080`
+  - `format` (string): `png` or `jpeg`; default `png`
+  - `quality` (integer): JPEG quality, 1–100; default `85`
+
+This is the headless replacement for interactive scrcpy. It never starts a blocking viewer or a Frida session.
 
 ### `xenoid_runtime_context`
 Create a canonical custom redroid context from validated artifact/object records.
@@ -160,6 +164,13 @@ Show masked host and Android location identity state.
 Select the device location country and converge SIM, carrier, LTE cell, locale, and timezone. A country change recreates the owned container exactly once; selecting the current country is a no-op.
   - `countryCode` (string) **(required)**: ISO 3166-1 alpha-2 code from `xenoid_location_list`
 
+### `xenoid_location_set_coords`
+Persist and publish GNSS coordinates without changing the selected country profile.
+  - `latitude` (number) **(required)**: `-90..90`
+  - `longitude` (number) **(required)**: `-180..180`
+  - `altitudeM` (number)
+  - `accuracyM` (number): `1..500`
+
 
 ### `xenoid_root_status`
 Check the authenticated loopback root helper status.
@@ -187,6 +198,10 @@ Apply device fingerprint profile through daemon
 Set one fingerprint field through daemon
   - `field` (string) **(required)**
   - `value` (any) **(required)**
+
+### `xenoid_device_regenerate`
+Rotate every per-device uniqueness factor (IDs, SIM, boot, storage, DRM `deviceUniqueId`, per-app SSAID, GAID/GSF, Bluetooth address) in place across one soft reboot without recreating the container.
+  - `googleIdentityMode` (string): `offline-seeded` (default) or `online-checkin`
 
 ### `xenoid_device_generate_frida`
 Generate Frida profile spoof script from fingerprint profile
@@ -216,6 +231,24 @@ _No parameters._
 ### `xenoid_profile_helper_dump`
 Dump staged effective profile through daemon
 _No parameters._
+
+## Camera
+
+### `xenoid_camera_status`
+Show the virtual camera source and self-test status.
+_No parameters._
+
+### `xenoid_camera_settings`
+Select the virtual camera rendering mode.
+  - `mode` (string) **(required)**: `naturalized` or `faithful`
+
+### `xenoid_camera_self_test_start`
+Start a fresh ordinary-app Camera2 capture self-test.
+_No parameters._
+
+### `xenoid_camera_clear`
+Clear a stored camera source.
+  - `kind` (string) **(required)**: `photo`, `video`, or `all`
 
 
 ## Frida
@@ -282,6 +315,53 @@ Swipe using daemon low-level input API
   - `y2` (integer) **(required)**
   - `durationMs` (integer)
 
+### `xenoid_input_longpress`
+Inject a sustained touch through the native input driver.
+  - `x` (integer) **(required)**
+  - `y` (integer) **(required)**
+  - `durationMs` (integer)
+
+### `xenoid_input_pinch`
+Inject a two-contact pinch through the native input driver.
+  - `cx`, `cy`, `startRadius`, `endRadius` (integer) **(required)**
+  - `durationMs` (integer)
+
+### `xenoid_input_key`
+Inject a Linux input keycode through the profile-matched key device.
+  - `keyCode` (integer) **(required)**
+
+### `xenoid_input_text`
+Inject Unicode text through the UID-1000 `InputManager` bridge; no Android shell `input` process is spawned.
+  - `text` (string) **(required)**
+
+### `xenoid_ui_dump`
+Return a bounded `dev.xenoid.ui-hierarchy/v1` snapshot, including rotation-correct bounds and selector fields. Password-node text and descriptions are redacted.
+_No parameters._
+
+### `xenoid_ui_action`
+Resolve and perform a selector/device action against the live hierarchy.
+  - `op` (string) **(required)**: `find`, `waitFor`, `exists`, `tap`, `longPress`, `inputText`, `scroll`, `key`, `back`, or `home`
+  - `selector` (object): `text`, `textContains`, `id`, `desc`, `className`, or `index`
+  - Additional action-specific `text`, `timeoutMs`, `durationMs`, `direction`, or `keyCode` fields
+
+### `xenoid_automation_jobs`
+List bounded asynchronous automation job summaries without retaining source or secret output.
+_No parameters._
+
+### `xenoid_automation_job_start`
+Start an asynchronous JavaScript automation job.
+  - `name` (string) **(required)**
+  - `script` (string) **(required)**
+  - `timeoutMs` (integer): 1000–1800000
+
+### `xenoid_automation_job_status`
+Read one asynchronous job summary.
+  - `jobId` (string): 32 lowercase hexadecimal characters **(required)**
+
+### `xenoid_automation_job_cancel`
+Cancel one active asynchronous job.
+  - `jobId` (string): 32 lowercase hexadecimal characters **(required)**
+
 ### `xenoid_automation_plan`
 Parse Xenoid JS automation task into ordered calls
   - `scriptPath` (string) **(required)**
@@ -294,6 +374,47 @@ Run/plan Xenoid JS automation task with host JS runner
 ### `xenoid_automation_run`
 Run Xenoid JS automation task
   - `scriptPath` (string) **(required)**
+
+
+## Fleet, snapshots & clones
+
+### `xenoid_fleet_status`
+Report converged runtime state for authorized instances with bounded per-instance failure isolation.
+  - `instances` (array of strings): optional instance names/UUIDs; stdio is always restricted to the fixed instance
+  - `allInstances` (boolean): expand only instances allowed by the caller's grant
+
+### `xenoid_fleet_run`
+Execute a bounded lifecycle, install, location, snapshot-create, or restricted asynchronous automation action across authorized instances.
+  - `action` (string) **(required)**: `up`, `stop`, `install`, `location`, `run`, or `snapshot`
+  - `instances` (array of strings): up to 32 authorized targets
+  - `allInstances` (boolean)
+  - `concurrency` (integer): 1–8
+  - Action-specific `name`, `country`, `operation`, `description`, `script`, `timeoutMs`, or guest APK path fields
+
+Remote automation uses restricted asynchronous jobs, never the privileged synchronous automation endpoint. Memory pressure and per-instance failures do not abort healthy siblings.
+
+### `xenoid_snapshot_list`
+List committed data-bearing snapshots for the fixed instance.
+_No parameters._
+
+### `xenoid_snapshot_create`
+Quiesce Android, copy the owned data image with crash journaling, and resume the runtime before committing metadata.
+  - `name` (string) **(required)**: `[a-z0-9][a-z0-9._-]{0,62}`
+  - `description` (string): optional, bounded
+
+### `xenoid_snapshot_restore`
+Restore a verified snapshot with a retained rollback image and full convergence acceptance. This operation is destructive.
+  - `name` (string) **(required)**
+
+### `xenoid_snapshot_delete`
+Delete an owned snapshot image and its metadata. This operation is destructive.
+  - `name` (string) **(required)**
+
+### `xenoid_storage_prune_backups`
+Reclaim the verified legacy migration backup after committed-state verification.
+_No parameters._
+
+Data-bearing clones are created with `xenoid init --from SOURCE --clone-data`; their first `xenoid_up` performs authenticated proxy-state adoption and fixed-operation-ID identity regeneration rather than reusing source GSF/SSAID/device credentials.
 
 
 ## Hide / overlay / network identity
@@ -370,6 +491,137 @@ Uninstall package through daemon
 ### `xenoid_app_launch`
 Launch component through daemon
   - `component` (string) **(required)**
+
+### `xenoid_app_list`
+List installed Android packages (excluding the control daemon) with UID and version metadata.
+  - `filter` (string): optional substring filter
+  - `thirdParty` (boolean)
+  - `system` (boolean)
+
+### `xenoid_app_info`
+Inspect package metadata, permissions, activities, data directory, and signing certificate SHA-256.
+  - `package` (string) **(required)**
+
+### `xenoid_app_stop`
+Force-stop an installed package.
+  - `package` (string) **(required)**
+
+### `xenoid_app_clear`
+Clear an application's data without changing device identity.
+  - `package` (string) **(required)**
+
+### `xenoid_app_grant`
+Grant a runtime permission to an application package.
+  - `package` (string) **(required)**
+  - `permission` (string) **(required)**
+
+### `xenoid_app_revoke`
+Revoke a runtime permission from an application package.
+  - `package` (string) **(required)**
+  - `permission` (string) **(required)**
+
+## Debugging, network conditioning, and inspection
+
+### `xenoid_logcat`
+Read bounded redacted Android logcat entries (up to 2000 lines).
+  - `package` (string)
+  - `tag` (string)
+  - `level` (string): `V`, `D`, `I`, `W`, `E`, or `F`
+  - `lines` (integer): up to 2000
+
+### `xenoid_port_list`
+List persisted and live ADB port forward and reverse rules.
+_No parameters._
+
+### `xenoid_port_forward`
+Create and persist an instance-scoped ADB port forward.
+  - `localPort` (integer) **(required)**
+  - `remote` (string) **(required)**
+  - `rebind` (boolean)
+
+### `xenoid_port_reverse`
+Create and persist an instance-scoped ADB reverse forward.
+  - `guestPort` (integer) **(required)**
+  - `hostPort` (integer) **(required)**
+  - `rebind` (boolean)
+
+### `xenoid_port_remove`
+Remove one persisted ADB port forward or reverse rule.
+  - `direction` (string) **(required)**: `forward` or `reverse`
+  - `port` (integer) **(required)**
+
+### `xenoid_port_clear`
+Clear user-managed ADB port forward and reverse rules.
+  - `includeReverse` (boolean)
+
+### `xenoid_port_reconcile`
+Re-apply persisted ADB port forward and reverse desired state.
+_No parameters._
+
+### `xenoid_jdwp_list`
+List debuggable JDWP processes (excluding the control daemon) and active sessions.
+_No parameters._
+
+### `xenoid_jdwp_set`
+Configure Android debug-app settings for a target package.
+  - `package` (string) **(required)**
+  - `wait` (boolean)
+  - `persistent` (boolean)
+
+### `xenoid_jdwp_clear`
+Clear Android debug-app configuration.
+_No parameters._
+
+### `xenoid_jdwp_attach`
+Attach a local TCP port to a debuggable JDWP package or PID.
+  - `target` (string) **(required)**
+  - `localPort` (integer) **(required)**
+  - `waitForDebugger` (boolean)
+
+### `xenoid_jdwp_detach`
+Detach one or all active JDWP forwarding sessions.
+  - `sessionId` (string)
+  - `localPort` (integer)
+  - `clearDebugApp` (boolean)
+
+### `xenoid_network_status`
+Inspect host-side network shaping status for this instance.
+  - `interface` (string)
+
+### `xenoid_network_profile`
+Apply a host-side `tc netem` network conditioning profile on the engine host interface (zero guest footprint).
+  - `profile` (string) **(required)**: `normal`, `5g`, `lte`, `lte-poor`, `3g`, `lossy`, `offline`, or `custom`
+  - `delayMs`, `jitterMs`, `lossPct`, `rateKbps` (number)
+  - `offline` (boolean)
+  - `interface` (string)
+
+### `xenoid_network_clear`
+Clear host-side network shaping back to `normal`.
+  - `interface` (string)
+
+### `xenoid_capture_status`
+Inspect zero-footprint host-side packet capture status.
+_No parameters._
+
+### `xenoid_capture_start`
+Start bounded host-side PCAP capture on the instance host interface.
+  - `filter` / `bpf` (string)
+  - `durationSec` (integer)
+  - `maxMb` (integer)
+  - `interface` (string)
+
+### `xenoid_capture_stop`
+Stop host-side PCAP capture and finalize verified capture metadata.
+  - `captureId` (string)
+  - `purge` (boolean)
+
+### `xenoid_inspect_status`
+Inspect reversible Frida, system CA overlay, `restartRequired`, and `inspectionClean` status.
+_No parameters._
+
+### `xenoid_inspect_cleanup`
+Stop Frida, remove artifacts and CA overlays, restart the runtime if required, and verify `inspectionClean`.
+_No parameters._
 
 ### `xenoid_ota_make`
 Create local Xenoid OTA bundle

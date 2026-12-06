@@ -17,13 +17,27 @@ if [[ "$ACTION" =~ ^(publish|install)$ ]]; then [[ "$ARTIFACT_SHA" =~ ^[0-9a-f]{
 SSH=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new); [[ -z "$SSH_PORT" ]] || SSH+=(-p "$SSH_PORT"); [[ -z "$SSH_TARGET" ]] || SSH+=("$SSH_TARGET")
 WATCHDOG='cap=$1; shift; parent=$PPID; target=$$; (trap "" TERM; while kill -0 "$parent" 2>/dev/null && sudo -n test -f "$cap" 2>/dev/null; do sleep 0.1; done; kill -TERM -- -"$target" 2>/dev/null || true; sleep 5; kill -KILL -- -"$target" 2>/dev/null || true) & watcher=$!; set +e; "$@"; rc=$?; set -e; kill -KILL "$watcher" 2>/dev/null || true; wait "$watcher" 2>/dev/null || true; exit "$rc"'
 host() { case "$MODE" in colima) colima ssh -- setsid --wait sh -c "$WATCHDOG" xenoid-protection "$CAP_PATH" "$@";; ssh) local c; printf -v c '%q ' setsid --wait sh -c "$WATCHDOG" xenoid-protection "$CAP_PATH" "$@"; "${SSH[@]}" "$c";; local) setsid --wait sh -c "$WATCHDOG" xenoid-protection "$CAP_PATH" "$@";; esac; }; host_root() { host sudo -n "$@"; }
-CAP="${XENOID_SHARED_PROTECTION_CAPABILITY:-}"; CAP_PATH="/run/xenoid/shared-protection-capabilities/$CAP"; [[ "$CAP" =~ ^[0-9a-f]{64}$ ]] && host_root test -f "$CAP_PATH" && host_root test ! -L "$CAP_PATH" && [[ "$(host_root stat -c '%u:%g:%a:%h' "$CAP_PATH")" == 0:0:600:1 ]] || { echo '{"ok":false,"error":"shared_protection_lock_lost"}'; exit 1; }
+CAP="${XENOID_SHARED_PROTECTION_CAPABILITY:-}"; CAP_PATH="/run/xenoid/shared-protection-capabilities/$CAP"; [[ "$CAP" =~ ^[0-9a-f]{64}$ ]] || { echo '{"ok":false,"error":"shared_protection_lock_lost"}'; exit 1; }
 active_count() { host_root sh -c "command -v docker >/dev/null 2>&1 && docker ps -q --filter label=dev.xenoid.owner=xenoid | wc -l" | tr -d ' '; }
 loaded_build_id() { host_root sh -c "od -An -tx1 /sys/module/xenoid_kmod/notes/.note.gnu.build-id 2>/dev/null | tr -d ' \n' | tail -c 40"; }
 require_zero_active() { local n; n="$(active_count)" || { echo '{"ok":false,"error":"shared_protection_ownership_ambiguous"}'; exit 1; }; [[ "$n" == 0 ]] || { echo '{"ok":false,"error":"shared_protection_in_use"}'; exit 1; }; }
 BASE=/var/lib/xenoid/shared-protection; STAGE_PARENT="$BASE/staging/kmod"; STAGE="$STAGE_PARENT/$TRANSACTION"; STAGED="$STAGE/xenoid_kmod.ko"; BUILD_PARENT="$BASE/build/kmod"; BUILD="$BUILD_PARENT/$INPUT_DIGEST"; BUILD_OUTPUT="$BUILD/xenoid_kmod.ko"; ARTIFACT_DIR="$BASE/artifacts/kmod/$INPUT_DIGEST"; ARTIFACT="$ARTIFACT_DIR/xenoid_kmod.ko"
 safe_dir() { local p="$1" mode="$2" expected="${2#0}"; if host_root test -e "$p"; then host_root test -d "$p" && host_root test ! -L "$p" && [[ "$(host_root stat -c '%u:%g:%a' "$p")" == "0:0:$expected" ]]; else host_root install -d -o root -g root -m "$mode" "$p"; fi; }
-safe_dir /var/lib/xenoid 0755 || { echo '{"ok":false,"error":"shared_protection_artifact_invalid"}'; exit 1; }; for d in "$BASE" "$BASE/staging" "$STAGE_PARENT" "$BASE/build" "$BUILD_PARENT"; do safe_dir "$d" 0700 || { echo '{"ok":false,"error":"shared_protection_artifact_invalid"}'; exit 1; }; done
+host_root sh -c '
+set -eu
+cap=$1; shift
+test -f "$cap" && test ! -L "$cap" && test "$(stat -c "%u:%g:%a:%h" "$cap")" = 0:0:600:1 || exit 2
+safe_dir() {
+  p=$1; mode=$2
+  if [ -e "$p" ] || [ -L "$p" ]; then
+    test -d "$p" && test ! -L "$p" && test "$(stat -c "%u:%g:%a" "$p")" = "0:0:$mode"
+  else
+    install -d -o root -g root -m "$mode" "$p"
+  fi
+}
+safe_dir /var/lib/xenoid 755
+for directory do safe_dir "$directory" 700; done
+' xenoid-protection-prepare "$CAP_PATH" "$BASE" "$BASE/staging" "$STAGE_PARENT" "$BASE/build" "$BUILD_PARENT" || { echo '{"ok":false,"error":"shared_protection_artifact_invalid"}'; exit 1; }
 if [[ "$DRY" == 1 ]]; then printf '{"ok":true,"schema":"dev.xenoid.protection-build/v1","component":"kmod","action":"%s","dryRun":true}\n' "$ACTION"; exit 0; fi
 if [[ "$ACTION" == unload ]]; then [[ "$MAINTENANCE" == 1 ]] || { echo '{"ok":false,"error":"shared_protection_maintenance_required"}'; exit 2; }; require_zero_active; host_root rmmod xenoid_kmod 2>/dev/null || true; host test ! -d /sys/module/xenoid_kmod || { echo '{"ok":false,"error":"shared_protection_unload_unverified"}'; exit 1; }; echo '{"ok":true,"schema":"dev.xenoid.protection-deploy/v1","component":"kmod","loaded":false}'; exit 0; fi
 if [[ "$ACTION" == stage ]]; then
@@ -33,7 +47,12 @@ if [[ "$ACTION" == stage ]]; then
     host_root rm -rf --one-file-system "$BUILD"
   fi
   host_root install -d -o root -g root -m 0700 "$STAGE" "$BUILD"
-  for name in Makefile xenoid_kmod.c; do host_root sh -c "umask 077; cat > '$BUILD/$name'" < "$SRC/$name"; host_root chmod 0600 "$BUILD/$name"; done
+  tar -C "$SRC" -cf - Makefile xenoid_kmod.c xenoid_telemetry.h xenoid_dirent.h | host_root sh -c '
+    set -eu
+    umask 077
+    tar -xf - --no-same-owner -C "$1" Makefile xenoid_kmod.c xenoid_telemetry.h xenoid_dirent.h
+    chmod 0600 "$1/Makefile" "$1/xenoid_kmod.c" "$1/xenoid_telemetry.h" "$1/xenoid_dirent.h"
+  ' xenoid-protection-sources "$BUILD"
   # A VM kernel upgrade leaves /lib/modules/$(uname -r)/build missing until the
   # matching headers package is installed; install it on apt-managed engine
   # hosts (colima VM, ssh targets) the same way ensure_binder installs

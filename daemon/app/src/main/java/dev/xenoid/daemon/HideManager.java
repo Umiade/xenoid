@@ -1,9 +1,14 @@
 package dev.xenoid.daemon;
 
 import java.util.*;
-import java.util.regex.*;
+import java.nio.charset.StandardCharsets;
+import org.json.JSONObject;
 
 final class HideManager {
+    private static final String DIRECTORY = "/data/local/tmp/xenoid-hide";
+    private static final String POLICY = DIRECTORY + "/policy.json";
+    private static final String HELPER = "/data/local/tmp/xenoid-hide-helper";
+
     static Map<String,Object> status() {
         Map<String,Object> nativeStatus = RootHelper.exec(
                 "test -x /data/local/tmp/xenoid-hide-helper && " +
@@ -31,69 +36,93 @@ final class HideManager {
     }
 
     static Map<String,Object> apply(String rawJson) {
-        Map<String,Object> out = new LinkedHashMap<>();
-        out.put("accepted", true);
-        out.put("policyVersion", "dev.xenoid.hide/v1");
+        JSONObject supplied = new JsonRequest(rawJson).requireKeys("policy").requireObject("policy");
+        if (supplied.length() == 0) {
+            Map<String, Object> stored = RootHelper.exec("set -eu; if [ -e " + POLICY
+                    + " ] || [ -L " + POLICY + " ]; then test ! -L " + POLICY
+                    + "; test -f " + POLICY + "; cat " + POLICY + "; else printf '{}'; fi");
+            if (!actionOk(stored)) return failure("hide_policy_unavailable");
+            supplied = unwrapStoredPolicy(
+                    new JSONObject(JsonRequest.parseObject(String.valueOf(stored.get("stdout")), true)));
+        }
+        HidePolicy policy = HidePolicy.parse(supplied);
         List<Object> actions = new ArrayList<>();
         List<String> failures = new ArrayList<>();
-
-        addAction(actions, failures, "runtime-properties",
-                "setprop ro.boot.verifiedbootstate green 2>/dev/null || true; " +
-                "setprop ro.boot.flash.locked 1 2>/dev/null || true; " +
-                "setprop ro.boot.vbmeta.device_state locked 2>/dev/null || true; " +
-                "setprop ro.boot.veritymode enforcing 2>/dev/null || true; " +
-                "setprop ro.boot.mode normal 2>/dev/null || true; " +
-                "setprop ro.oem_unlock_supported 1 2>/dev/null || true; " +
-                "setprop sys.oem_unlock_allowed 0 2>/dev/null || true; " +
-                "setprop ro.boot.warranty_bit 0 2>/dev/null || true; " +
-                "setprop ro.warranty_bit 0 2>/dev/null || true",
-                false);
-        addAction(actions, failures, "property-area",
-                "if [ -x /system/bin/xenoid-prop-area ]; then " +
-                "/system/bin/xenoid-prop-area --identity; " +
-                "elif [ -x /data/local/tmp/xenoid-prop-area ]; then " +
-                "/data/local/tmp/xenoid-prop-area --identity; else exit 127; fi " +
-                ">/data/local/tmp/xenoid-prop-area.log 2>&1",
-                true);
-        addAction(actions, failures, "property-verification",
-                "test \"$(getprop ro.boot.verifiedbootstate)\" = green && " +
-                "test \"$(getprop ro.boot.flash.locked)\" = 1 && " +
-                "test \"$(getprop ro.boot.vbmeta.device_state)\" = locked && " +
-                "test \"$(getprop ro.boot.veritymode)\" = enforcing",
-                true);
-        addAction(actions, failures, "policy-stage",
-                "mkdir -p /data/local/tmp/xenoid-hide && printf %s " +
-                RootHelper.shellQuote(rawJson == null ? "{}" : rawJson) +
-                " > /data/local/tmp/xenoid-hide/policy.json",
-                true);
-        for (String pkg : packageDenylist(rawJson)) {
-            addAction(actions, failures, "package:" + pkg,
-                    "if pm path " + RootHelper.shellQuote(pkg) + " >/dev/null 2>&1; then " +
-                    "pm hide --user 0 " + RootHelper.shellQuote(pkg) + " 2>/dev/null || " +
-                    "pm suspend --user 0 " + RootHelper.shellQuote(pkg) + " 2>/dev/null; fi",
-                    true);
+        if (!stagePolicy(policy, actions, failures)) {
+            return result(actions, failures, false);
         }
-        addAction(actions, failures, "native-helper",
-                "test -x /data/local/tmp/xenoid-hide-helper && " +
-                "/data/local/tmp/xenoid-hide-helper apply /data/local/tmp/xenoid-hide/policy.json",
-                true);
+        addAction(actions, failures, "native-helper", HELPER + " apply " + POLICY, true);
+        addAction(actions, failures, "property-area",
+                "if [ -x /system/bin/xenoid-prop-area ]; then "
+                + "/system/bin/xenoid-prop-area --identity --policy " + POLICY + "; "
+                + "elif [ -x /data/local/tmp/xenoid-prop-area ]; then "
+                + "/data/local/tmp/xenoid-prop-area --identity --policy " + POLICY
+                + "; else exit 127; fi >/data/local/tmp/xenoid-prop-area.log 2>&1", true);
+        addAction(actions, failures, "property-verification",
+                "test \"$(getprop ro.boot.verifiedbootstate)\" = green && "
+                + "test \"$(getprop ro.boot.flash.locked)\" = 1 && "
+                + "test \"$(getprop ro.boot.vbmeta.device_state)\" = locked && "
+                + "test \"$(getprop ro.boot.veritymode)\" = enforcing", true);
+        for (String pkg : policy.packageDenylist()) {
+            addAction(actions, failures, "package-policy",
+                    "if pm path " + RootHelper.shellQuote(pkg) + " >/dev/null 2>&1; then "
+                    + "pm hide --user 0 " + RootHelper.shellQuote(pkg) + " >/dev/null 2>&1 || "
+                    + "pm suspend --user 0 " + RootHelper.shellQuote(pkg) + " >/dev/null 2>&1; fi", true);
+        }
         addAction(actions, failures, "overlay",
-                "test -x /system/bin/xenoid-overlay-helper && " +
-                "/system/bin/xenoid-overlay-helper apply " +
-                ">/data/local/tmp/xenoid-overlay.log 2>&1",
-                true);
-        addAction(actions, failures, "native-verification",
-                "/data/local/tmp/xenoid-hide-helper status",
-                true);
-        addAction(actions, failures, "overlay-verification",
-                "/system/bin/xenoid-overlay-helper status-json",
-                true);
+                "/system/bin/xenoid-overlay-helper apply >/data/local/tmp/xenoid-overlay.log 2>&1", true);
+        addAction(actions, failures, "native-verification", HELPER + " status", true);
+        addAction(actions, failures, "overlay-verification", "/system/bin/xenoid-overlay-helper status-json", true);
+        return result(actions, failures, true);
+    }
 
-        out.put("actions", actions);
-        out.put("failures", failures);
-        out.put("ok", failures.isEmpty());
-        if (!failures.isEmpty()) out.put("error", "required protection actions failed");
-        return out;
+    static JSONObject unwrapStoredPolicy(JSONObject stored) {
+        if (stored.length() == 1 && stored.has("policy")) {
+            Object inner = stored.opt("policy");
+            if (inner instanceof JSONObject) return (JSONObject) inner;
+        }
+        return stored;
+    }
+
+    private static Map<String, Object> failure(String error) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("ok", false);
+        result.put("error", error);
+        return result;
+    }
+
+    private static Map<String, Object> result(List<Object> actions, List<String> failures, boolean staged) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("ok", failures.isEmpty());
+        result.put("accepted", staged);
+        result.put("policyVersion", HidePolicy.SCHEMA);
+        result.put("restartRequired", staged);
+        result.put("actions", actions);
+        result.put("failures", failures);
+        if (!failures.isEmpty()) result.put("error", "hide_apply_failed");
+        return result;
+    }
+
+    private static boolean stagePolicy(HidePolicy policy, List<Object> actions, List<String> failures) {
+        String staging = DIRECTORY + "/.policy-" + UUID.randomUUID().toString().replace("-", "") + ".json";
+        String encoded = Base64.getEncoder().encodeToString(policy.canonicalJson().getBytes(StandardCharsets.UTF_8));
+        addAction(actions, failures, "policy-prepare", "set -eu; test ! -L " + DIRECTORY
+                + "; mkdir -p " + DIRECTORY + "; chown 0:0 " + DIRECTORY + "; chmod 755 " + DIRECTORY
+                + "; umask 077; set -C; : > " + staging, true);
+        if (!failures.isEmpty()) return false;
+        try {
+            // Bound each command below rootd's 4096-byte limit, including JSON/shell framing.
+            for (int offset = 0; offset < encoded.length(); offset += 2048) {
+                String chunk = encoded.substring(offset, Math.min(offset + 2048, encoded.length()));
+                addAction(actions, failures, "policy-write", "set -eu; set -o pipefail; printf %s "
+                        + RootHelper.shellQuote(chunk) + " | base64 -d >> " + staging, true);
+                if (!failures.isEmpty()) return false;
+            }
+            addAction(actions, failures, "policy-publish", HELPER + " publish " + staging, true);
+            return failures.isEmpty();
+        } finally {
+            addAction(actions, failures, "policy-cleanup", "rm -f -- " + staging, true);
+        }
     }
 
     private static boolean actionOk(Map<String,Object> result) {
@@ -103,25 +132,13 @@ final class HideManager {
     private static void addAction(List<Object> actions, List<String> failures,
                                   String name, String command, boolean required) {
         Map<String,Object> result = RootHelper.exec(command);
-        result.put("name", name);
-        result.put("required", required);
-        actions.add(result);
+        Map<String, Object> action = new LinkedHashMap<>();
+        action.put("name", name);
+        action.put("ok", actionOk(result));
+        action.put("required", required);
+        if (!actionOk(result)) action.put("error", "hide_action_failed");
+        actions.add(action);
         if (required && !actionOk(result)) failures.add(name);
     }
 
-    private static List<String> packageDenylist(String rawJson) {
-        List<String> out = new ArrayList<>();
-        String s = rawJson == null ? "" : rawJson;
-        Matcher arr = Pattern.compile("\"packageDenylist\"\\s*:\\s*\\[(.*?)\\]", Pattern.DOTALL).matcher(s);
-        if (arr.find()) {
-            Matcher item = Pattern.compile("\"([^\"]+)\"").matcher(arr.group(1));
-            while (item.find()) out.add(item.group(1));
-        }
-        if (out.isEmpty()) {
-            out.add("com.topjohnwu.magisk");
-            out.add("org.lsposed.manager");
-            out.add("re.frida.server");
-        }
-        return out;
-    }
 }

@@ -30,6 +30,11 @@ import java.util.Map;
 /** JVM-only crash/recovery contracts for the package-private desired-state store. */
 public final class ProxyStateStoreTest {
     private static final String INSTANCE = "123e4567-e89b-42d3-a456-426614174000";
+    private static final String CLONE = "223e4567-e89b-42d3-a456-426614174000";
+    private static final String THIRD = "323e4567-e89b-42d3-a456-426614174000";
+    private static final String CLONE_OP = "0123456789abcdef0123456789abcdef";
+    private static final ProxyStateStore.Source DISABLED_CLONE_SOURCE = new ProxyStateStore.Source(
+            "subscription", "http://example.invalid/profile", "selected-node", true, true, false);
     private static final ProxyStateStore.Source FIRST = new ProxyStateStore.Source(
             "endpoint", "socks5://first.invalid:1080", "first", true, false, true);
     private static final ProxyStateStore.Source SECOND = new ProxyStateStore.Source(
@@ -521,6 +526,160 @@ public final class ProxyStateStoreTest {
         assertTrue(recoveredKeys.size() > clearKeys.size());
         assertEquals(keyboxMarker, fixture.keys.keyboxMarker);
     }
+
+    @Test
+    public void cloneKeepsDisabledSourceFlagsAndRebindsExistingCiphertext() throws Exception {
+        Fixture fixture = configuredFixture();
+        fixture.store.update(INSTANCE, false, DISABLED_CLONE_SOURCE);
+        Map<String, Object> oldPointer = parse(fixture.fs.bytes(fixture.activeFile()));
+        File oldKey = new File(fixture.keysDirectory(), oldPointer.get("keyId") + ".key");
+        File oldState = new File(fixture.statesDirectory(), oldPointer.get("stateId") + ".json");
+        Map<String, Object> oldEnvelope = parse(fixture.fs.bytes(oldState));
+
+        CloneAdoptionManager.Marker marker = cloneMarker(INSTANCE, CLONE, CLONE_OP);
+        assertState(fixture.store.adoptClone(marker), CLONE, 3, false, DISABLED_CLONE_SOURCE);
+        byte[] finalPointer = fixture.fs.bytes(fixture.activeFile());
+        Map<String, Object> pointer = parse(finalPointer);
+        Map<String, Object> envelope = parse(fixture.fs.bytes(new File(
+                fixture.statesDirectory(), pointer.get("stateId") + ".json")));
+        assertNotEquals(oldPointer.get("keyId"), pointer.get("keyId"));
+        assertNotEquals(oldEnvelope.get("sourceCiphertext"), envelope.get("sourceCiphertext"));
+        assertEquals(CLONE, envelope.get("instanceId"));
+        assertFalse(fixture.fs.exists(oldKey));
+        assertNoEvidenceContains(fixture, DISABLED_CLONE_SOURCE.value);
+
+        int afterAdoption = fixture.keys.counter;
+        assertState(fixture.restart().adoptClone(marker), CLONE, 3, false, DISABLED_CLONE_SOURCE);
+        assertState(fixture.restart().load(), CLONE, 3, false, DISABLED_CLONE_SOURCE);
+        assertEquals(afterAdoption, fixture.keys.counter);
+        assertArrayEquals(finalPointer, fixture.fs.bytes(fixture.activeFile()));
+        expectCode("proxy_state_invalid", () -> fixture.restart().bindInstance(INSTANCE));
+    }
+
+    @Test
+    public void cloneResumesEveryProxyCommitBoundaryWithSameConfig() throws Exception {
+        Fixture before = configuredFixture();
+        CloneAdoptionManager.Marker marker = cloneMarker(INSTANCE, CLONE, CLONE_OP);
+        Fixture successful = new Fixture(before.fs.copy(), before.keys.copy());
+        assertState(successful.store.adoptClone(marker), CLONE, 2, true, FIRST);
+        List<String> boundaries = new ArrayList<>(successful.fs.boundaries);
+        assertTrue(containsBoundary(boundaries, "after:replace:" + before.activeFile()));
+        assertTrue(containsBoundary(boundaries, "after:delete:" + before.pendingFile()));
+
+        for (int ordinal = 1; ordinal <= boundaries.size(); ordinal++) {
+            Fixture interrupted = new Fixture(before.fs.copy(), before.keys.copy());
+            interrupted.fs.failBoundary = ordinal;
+            expectCode("state_commit_failed", () -> interrupted.store.adoptClone(marker));
+            interrupted.fs.failBoundary = -1;
+            int afterCrash = interrupted.keys.counter;
+            boolean prepared = interrupted.fs.exists(interrupted.pendingFile())
+                    || CLONE.equals(parse(interrupted.fs.bytes(interrupted.activeFile())).get("instanceId"));
+            assertState(interrupted.restart().adoptClone(marker), CLONE, 2, true, FIRST);
+            if (prepared) assertEquals(boundaries.get(ordinal - 1), afterCrash, interrupted.keys.counter);
+            assertState(interrupted.restart().load(), CLONE, 2, true, FIRST);
+            assertFalse(interrupted.fs.exists(interrupted.pendingFile()));
+        }
+    }
+
+    @Test
+    public void cloneJournalRequiresExactOperationEvenBeforePointerActivation() throws Exception {
+        Fixture fixture = configuredFixture();
+        CloneAdoptionManager.Marker marker = cloneMarker(INSTANCE, CLONE, CLONE_OP);
+        fixture.fs.failPointContains = "before:replace:" + fixture.activeFile();
+        expectCode("state_commit_failed", () -> fixture.store.adoptClone(marker));
+        fixture.fs.failPointContains = null;
+        byte[] pending = fixture.fs.bytes(fixture.pendingFile());
+        byte[] active = fixture.fs.bytes(fixture.activeFile());
+        CloneAdoptionManager.Marker wrongSource = cloneMarker(THIRD, CLONE, CLONE_OP);
+        CloneAdoptionManager.Marker wrongOperation = cloneMarker(INSTANCE, CLONE, repeat('e', 32));
+        expectCode("clone_adoption_required", () -> fixture.restart().load());
+        expectCode("clone_adoption_required", () -> fixture.restart().recoverImport(CLONE, true, SECOND));
+        expectCode("proxy_state_invalid", () -> fixture.restart().adoptClone(wrongSource));
+        expectCode("proxy_state_invalid", () -> fixture.restart().adoptClone(wrongOperation));
+        assertArrayEquals(active, fixture.fs.bytes(fixture.activeFile()));
+        assertArrayEquals(pending, fixture.fs.bytes(fixture.pendingFile()));
+
+        assertState(fixture.restart().adoptClone(marker), CLONE, 2, true, FIRST);
+        expectCode("proxy_state_invalid", () -> fixture.restart().adoptClone(wrongSource));
+        expectCode("proxy_state_invalid", () -> fixture.restart().adoptClone(wrongOperation));
+        assertState(fixture.restart().load(), CLONE, 2, true, FIRST);
+    }
+
+    @Test
+    public void cloneRefusesCorruptAadAndUnsupportedStateWithoutDiscard() throws Exception {
+        Fixture fixture = configuredFixture();
+        CloneAdoptionManager.Marker marker = cloneMarker(INSTANCE, CLONE, CLONE_OP);
+        Map<String, Object> pointer = parse(fixture.fs.bytes(fixture.activeFile()));
+        Map<String, Object> envelope = parse(fixture.fs.bytes(new File(
+                fixture.statesDirectory(), pointer.get("stateId") + ".json")));
+        envelope.put("generation", 2L);
+        byte[] reboundWithoutEncryption = canonical(envelope);
+        String invalidStateId = sha256(reboundWithoutEncryption);
+        fixture.fs.putFile(new File(fixture.statesDirectory(), invalidStateId + ".json"),
+                reboundWithoutEncryption, 0600, fixture.fs.ownerUid());
+        pointer.put("stateId", invalidStateId);
+        byte[] invalidPointer = canonical(pointer);
+        fixture.fs.replaceRaw(fixture.activeFile(), invalidPointer, 0600, fixture.fs.ownerUid());
+        List<String> keysBefore = fixture.fs.names(fixture.keysDirectory());
+        expectCode("proxy_state_invalid", () -> fixture.restart().adoptClone(marker));
+        assertArrayEquals(invalidPointer, fixture.fs.bytes(fixture.activeFile()));
+        assertEquals(keysBefore, fixture.fs.names(fixture.keysDirectory()));
+        assertFalse(fixture.fs.exists(fixture.pendingFile()));
+
+        pointer.put("schemaVersion", 3L);
+        byte[] unsupported = canonical(pointer);
+        fixture.fs.replaceRaw(fixture.activeFile(), unsupported, 0600, fixture.fs.ownerUid());
+        expectCode("proxy_state_invalid", () -> fixture.restart().adoptClone(marker));
+        assertArrayEquals(unsupported, fixture.fs.bytes(fixture.activeFile()));
+        assertFalse(fixture.fs.exists(fixture.pendingFile()));
+    }
+
+    @Test
+    public void unfinishedSourceProxyCommitIsPreservedInClone() throws Exception {
+        Fixture fixture = configuredFixture();
+        fixture.fs.failPointContains = "before:replace:" + fixture.activeFile();
+        expectCode("state_commit_failed", () -> fixture.store.update(INSTANCE, false, DISABLED_CLONE_SOURCE));
+        fixture.fs.failPointContains = null;
+        assertState(fixture.restart().adoptClone(cloneMarker(INSTANCE, CLONE, CLONE_OP)),
+                CLONE, 3, false, DISABLED_CLONE_SOURCE);
+    }
+
+    @Test
+    public void cloneHandlesVerifiedLegacyAndTrulyEmptyStateButNotUnreadableLegacy() throws Exception {
+        CloneAdoptionManager.Marker marker = cloneMarker(INSTANCE, CLONE, CLONE_OP);
+        Fixture empty = new Fixture();
+        assertState(empty.store.adoptClone(marker), CLONE, 0, false, null);
+        assertState(empty.restart().load(), CLONE, 0, false, null);
+
+        byte[] legacyBytes = legacyEnvelope(INSTANCE, 9, true);
+        Fixture legacy = new Fixture();
+        legacy.keys.legacyPlaintext = legacySource(FIRST);
+        legacy.fs.putFile(legacy.legacyFile, legacyBytes, 0600, legacy.fs.ownerUid());
+        assertState(legacy.store.adoptClone(marker), CLONE, 10, true, FIRST);
+        assertFalse(legacy.fs.exists(legacy.legacyFile));
+        assertTrue(legacy.keys.aliasDeleted);
+
+        Fixture unreadable = new Fixture();
+        unreadable.keys.legacyUnavailable = true;
+        unreadable.fs.putFile(unreadable.legacyFile, legacyBytes, 0600, unreadable.fs.ownerUid());
+        expectCode("proxy_state_key_unusable", () -> unreadable.store.adoptClone(marker));
+        assertArrayEquals(legacyBytes, unreadable.fs.bytes(unreadable.legacyFile));
+        assertFalse(unreadable.fs.exists(unreadable.activeFile()));
+        assertFalse(unreadable.keys.aliasDeleted);
+    }
+
+    private static CloneAdoptionManager.Marker cloneMarker(String source, String target, String op)
+            throws Exception {
+        CloneAdoptionManager manager = new CloneAdoptionManager(null, (command, timeout, handle) -> {
+            String json = "{\"schema\":\"dev.xenoid.clone-adoption/v1\",\"sourceInstanceId\":\"" + source
+                    + "\",\"destinationInstanceId\":\"" + target + "\",\"operationId\":\"" + op + "\"}";
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            return map("ok", true, "stdout", "present\n1:42:0:0:600:1:" + bytes.length + "\n"
+                    + Base64.getEncoder().encodeToString(bytes) + "\n");
+        });
+        return manager.readMarker(1000);
+    }
+
     private static Fixture configuredFixture() throws Exception {
         Fixture fixture = new Fixture();
         fixture.store.bindInstance(INSTANCE);
@@ -534,8 +693,13 @@ public final class ProxyStateStoreTest {
             long generation,
             boolean enabled,
             ProxyStateStore.Source source) {
+        assertState(state, INSTANCE, generation, enabled, source);
+    }
+
+    private static void assertState(ProxyStateStore.LoadedState state, String instanceId,
+            long generation, boolean enabled, ProxyStateStore.Source source) {
         assertFalse(state.requiresInstanceId);
-        assertEquals(INSTANCE, state.instanceId);
+        assertEquals(instanceId, state.instanceId);
         assertEquals(generation, state.generation);
         assertEquals(enabled, state.enabled);
         if (source == null) {

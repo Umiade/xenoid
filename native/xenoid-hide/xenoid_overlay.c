@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mount.h>
 #ifndef MS_NOSYMFOLLOW
 #define MS_NOSYMFOLLOW 256
@@ -15,12 +16,43 @@
 #include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(__APPLE__)
+#include <sys/system_properties.h>
+#endif
 #include "xenoid_power_supply.h"
+#include "../xenoid-input/xenoid_touch_impulse.h"
 
-#define OVERLAY_DIR "/xenoid/overlay.d"
-#define PROFILE_DIR "/data/local/tmp/xenoid-profile"
+#ifndef OVERLAY_ROOT
+#define OVERLAY_ROOT "/mnt/vendor/persist_staging"
+#endif
+#define OVERLAY_DIR OVERLAY_ROOT "/overlay.d"
+#define OVERLAY_LOCK OVERLAY_ROOT "/.overlay.lock"
+#define PROFILE_DIR XENOID_PROFILE_DIR
 
-#define XENOID_KERNEL_RELEASE "5.10.107-android13-4-00001-g6f2c7c7f0f0e-ab9012097"
+#define XENOID_KERNEL_RELEASE_DEFAULT "5.10.107-android13-4-00001-g6f2c7c7f0f0e-ab9012097"
+static const char *xenoid_kernel_release(void) {
+  static char release[96];
+#ifdef __APPLE__
+  const char *value = getenv("XENOID_TEST_KERNEL_RELEASE");
+  if (value && *value && strlen(value) < sizeof(release)) return value;
+#else
+  int size = __system_property_get("ro.kernel.version", release);
+  if (size > 0 && (size_t)size < sizeof(release)) return release;
+#endif
+  return XENOID_KERNEL_RELEASE_DEFAULT;
+}
+static int xenoid_refresh_hz(void) {
+#ifdef __APPLE__
+  const char *value = getenv("XENOID_TEST_DISPLAY_REFRESH_HZ");
+#else
+  char value[16];
+  __system_property_get("persist.sys.display.refresh", value);
+#endif
+#ifdef __APPLE__
+  if (value == NULL) return 120;
+#endif
+  return !strcmp(value, "60") ? 60 : 120;
+}
 
 static int ensure_dir(const char *p) {
   if (mkdir(p, 0777) == 0) return 0;
@@ -147,7 +179,7 @@ static const char *overlay_targets[] = {
   "/system/system_dlkm/etc/build.prop", "/system/system_ext/etc/build.prop", "/system/product/etc/build.prop",
   "/vendor/build.prop", "/system/build.prop",
   "/sys/block", "/sys/class/block", "/sys/dev/block", "/sys/devices/virtual/block",
-  "/proc/partitions", "/proc/diskstats", "/proc/modules", "/proc/interrupts", "/proc/iomem", "/proc/ioports", "/proc/kallsyms",
+  "/proc/partitions", "/proc/diskstats", "/proc/modules", "/proc/iomem", "/proc/ioports", "/proc/kallsyms",
   "/proc/devices", "/proc/misc", "/proc/tty/drivers",
   "/sys/class/rtc/rtc0/name", "/sys/class/rtc/rtc0/hctosys",
   "/sys/devices/system/cpu",
@@ -162,6 +194,7 @@ static const char *overlay_targets[] = {
   "/proc/cmdline", "/proc/version", "/proc/cpuinfo", "/proc/bus/input/devices", "/proc/fb",
   "/proc/sys/kernel/random/boot_id",
   "/proc/sys/kernel/random/entropy_avail", "/proc/sys/kernel/random/poolsize", "/proc/sys/kernel/random/urandom_min_reseed_secs",
+  "/proc/vmstat", "/proc/zoneinfo", "/proc/buddyinfo", "/proc/pagetypeinfo",
   "/sys/class/graphics/fb0/name", "/sys/class/graphics/fb0/virtual_size", "/sys/class/graphics/fb0/bits_per_pixel", "/sys/class/graphics/fb0/modes", "/sys/class/graphics/fb0/refresh_rate",
   "/sys/class/backlight/panel0-backlight/brightness", "/sys/class/backlight/panel0-backlight/max_brightness",
   "/sys/class/backlight/panel0-backlight/actual_brightness", "/sys/class/backlight/panel0-backlight/type",
@@ -182,12 +215,6 @@ static const char *overlay_targets[] = {
   "/sys/fs/selinux/checkreqprot", "/sys/fs/selinux/status",
   "/sys/devices/virtual/dmi/id/product_name", "/sys/devices/virtual/dmi/id/sys_vendor", "/sys/hypervisor/type",
   "/etc/hosts", "/proc/sys/kernel/hostname", "/proc/sys/kernel/domainname", "/proc/sys/kernel/tainted",
-  "/sys/class/power_supply/battery",
-  "/sys/class/power_supply/battery/capacity", "/sys/class/power_supply/battery/status",
-  "/sys/class/power_supply/battery/health", "/sys/class/power_supply/battery/present",
-  "/sys/class/power_supply/battery/temp", "/sys/class/power_supply/battery/voltage_now",
-  "/sys/class/power_supply/battery/technology", "/sys/class/power_supply/battery/capacity_level",
-  "/sys/class/power_supply/usb/online", "/sys/class/power_supply/ac/online", "/sys/class/power_supply/wireless/online",
   "/sys/class/thermal/thermal_zone0/temp", "/sys/class/thermal/thermal_zone0/type",
   "/sys/class/thermal/thermal_zone1/temp", "/sys/class/thermal/thermal_zone1/type",
   "/sys/class/thermal/thermal_zone2/temp", "/sys/class/thermal/thermal_zone2/type",
@@ -198,6 +225,7 @@ static const char *overlay_targets[] = {
   "/sys/class/thermal/thermal_zone7/temp", "/sys/class/thermal/thermal_zone7/type",
   "/sys/class/thermal/thermal_zone8/temp", "/sys/class/thermal/thermal_zone8/type",
   "/sys/class/thermal/thermal_zone9/temp", "/sys/class/thermal/thermal_zone9/type",
+  "/sys/class/thermal",
   NULL
 };
 static const char *deprecated_dynamic_targets[] = {
@@ -206,8 +234,13 @@ static const char *deprecated_dynamic_targets[] = {
   "/sys/block/vdb/size", "/sys/block/vda/size",
   "/proc/driver/rtc",
   "/sys/class/rtc/rtc0/date", "/sys/class/rtc/rtc0/time", "/sys/class/rtc/rtc0/since_epoch",
-  "/proc/meminfo", "/proc/vmstat", "/proc/zoneinfo", "/proc/buddyinfo", "/proc/pagetypeinfo",
-  "/proc/stat", "/proc/softirqs", "/proc/schedstat", "/proc/uptime", "/proc/loadavg",
+  "/proc/meminfo", "/proc/interrupts", "/proc/softirqs",
+  "/sys/class/power_supply/battery",
+  "/sys/class/power_supply/battery/capacity", "/sys/class/power_supply/battery/status",
+  "/sys/class/power_supply/battery/health", "/sys/class/power_supply/battery/present",
+  "/sys/class/power_supply/battery/temp", "/sys/class/power_supply/battery/voltage_now",
+  "/sys/class/power_supply/battery/technology", "/sys/class/power_supply/battery/capacity_level",
+  "/sys/class/power_supply/usb/online", "/sys/class/power_supply/ac/online", "/sys/class/power_supply/wireless/online",
   NULL
 };
 static int count_in_mountinfo(const char *mi, const char *target) {
@@ -382,10 +415,29 @@ static int overlay_text_optional(const char *name, const char *target, const cha
   if (access(target, F_OK) != 0) return 0;
   return overlay_text(name, target, content);
 }
+
+static int refresh_overlay_text(const char *name, const char *target,
+                                const char *text, int mount_target) {
+  if (mount_target) return overlay_text_optional(name, target, text);
+  /* Existing bind mounts in init/zygote see the same backing inode. Never
+   * remount /sys or add any new mount from the periodic rootd invocation. */
+  char path[PATH_MAX];
+  if (child_path(path, sizeof(path), OVERLAY_DIR, name)) return -1;
+  int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return errno == ENOENT ? 0 : -1;
+  size_t size = strlen(text);
+  int result = write(fd, text, size) == (ssize_t)size && !ftruncate(fd, size) ? 0 : -1;
+  close(fd);
+  return result;
+}
 static long read_long_default(const char *path, long fallback) {
   char *s = first_or_default(path, "");
-  char *e = NULL; long v = strtol(s, &e, 10);
-  free(s); return e && e != s ? v : fallback;
+  char *end;
+  errno = 0;
+  long value = strtol(s, &end, 10);
+  int valid = errno == 0 && end != s && (*end == '\n' || *end == '\0');
+  free(s);
+  return valid ? value : fallback;
 }
 static void long_line(char *buf, size_t n, long v) { snprintf(buf, n, "%ld\n", v); }
 
@@ -421,12 +473,35 @@ static int overlay_extra_build_props(void) {
 }
 
 
-static int overlay_power_supply(void) {
-  const char *target = "/sys/class/power_supply/battery";
-  char directory[PATH_MAX], path[PATH_MAX], buf[64];
-  struct xenoid_battery_file files[XENOID_BATTERY_FILE_COUNT];
+static int publish_telemetry_value(const char *path, const char *value,
+                                   int wait_for_runtime) {
+  size_t size = strlen(value);
+  for (int attempt = 0; attempt <= (wait_for_runtime ? 60 : 0); attempt++) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, value, size);
+    int saved_errno = n < 0 ? errno : EIO;
+    close(fd);
+    if (n == (ssize_t)size) return 0;
+    if (wait_for_runtime && saved_errno == EPERM && attempt < 60) {
+      struct timespec delay = {.tv_sec = 0, .tv_nsec = 50000000L};
+      nanosleep(&delay, NULL);
+      continue;
+    }
+    errno = saved_errno;
+    return -1;
+  }
+  errno = EPERM;
+  return -1;
+}
+
+static int publish_battery(unsigned long long seconds, unsigned int seed,
+                           int wait_for_runtime,
+                           struct xenoid_battery_sample *sample) {
+  char line[256];
   char *technology = first_or_default(
       PROFILE_DIR "/battery_technology", "Li-ion\n");
+  if (!technology) return -1;
   technology[strcspn(technology, "\r\n")] = 0;
   struct xenoid_battery_profile profile = {
     .level = read_long_default(PROFILE_DIR "/battery_level", 83),
@@ -447,43 +522,19 @@ static int overlay_power_supply(void) {
         read_long_default(PROFILE_DIR "/battery_chargeFullDesignUah", 5003000),
     .charge_full_uah =
         read_long_default(PROFILE_DIR "/battery_chargeFullUah", 5003000),
-    .charge_counter_uah =
-        read_long_default(PROFILE_DIR "/battery_chargeCounterUah", 4152490),
   };
-  if (access(target, F_OK) != 0
-      || xenoid_render_battery_files(
-          &profile, files, XENOID_BATTERY_FILE_COUNT) != 0) {
-    free(technology);
-    return -1;
-  }
-  snprintf(directory, sizeof(directory), "%s/power_supply_battery", OVERLAY_DIR);
-  if (ensure_dir(directory) || chmod(directory, 0755) != 0) {
-    free(technology);
-    return -1;
-  }
-  for (size_t index = 0; index < XENOID_BATTERY_FILE_COUNT; index++) {
-    int written = snprintf(
-        path, sizeof(path), "%s/%s", directory, files[index].name);
-    if (written < 0 || (size_t)written >= sizeof(path)
-        || write_text(path, files[index].value)) {
-      free(technology);
-      return -1;
-    }
-  }
+  if (profile.level >= 0 && profile.level <= 100 &&
+      profile.charge_full_uah > 0 && profile.charge_full_uah <= 100000000)
+    profile.charge_counter_uah = (long long)profile.charge_full_uah * profile.level / 100;
+  int rc = xenoid_sample_battery(&profile, seconds, seed, sample);
   free(technology);
-  if (bind_file(directory, target)) return -1;
-
-  int fail = 0;
-  long_line(buf, sizeof(buf), profile.plugged == 2 ? 1 : 0);
-  fail += overlay_text_optional(
-      "usb_online", "/sys/class/power_supply/usb/online", buf) != 0;
-  long_line(buf, sizeof(buf), profile.plugged == 1 ? 1 : 0);
-  fail += overlay_text_optional(
-      "ac_online", "/sys/class/power_supply/ac/online", buf) != 0;
-  long_line(buf, sizeof(buf), profile.plugged == 4 ? 1 : 0);
-  fail += overlay_text_optional(
-      "wireless_online", "/sys/class/power_supply/wireless/online", buf) != 0;
-  return fail ? -1 : 0;
+  if (rc) return rc;
+  snprintf(line, sizeof(line), "%d %d %d %d %d %d %d %d %d %d %d\n",
+           sample->level, sample->voltage_mv, sample->temperature_deci_c,
+           sample->status, sample->plugged, sample->health, sample->present,
+           sample->charge_full_design_uah, sample->charge_full_uah,
+           sample->charge_counter_uah, sample->current_ua);
+  return publish_telemetry_value(XENOID_TELEMETRY_BATTERY_PARAM, line, wait_for_runtime);
 }
 
 static const char *thermal_type_default(int i) {
@@ -494,17 +545,51 @@ static long thermal_temp_default(int i) {
   static const long temps[] = {32000, 31000, 36000, 35500, 34000, 33000, 30000, 30500, 31500, 32500};
   return (i >= 0 && i < 10) ? temps[i] : 32000;
 }
-static int overlay_thermal_zones(void) {
+static int overlay_thermal_zones(int mount_targets, unsigned long long seconds,
+                                 unsigned int seed, long battery_deci_c) {
   int fail = 0;
-  for (int i = 0; i < 10; i++) {
+  const char *thermal = "/sys/class/thermal";
+  const char *staged = OVERLAY_DIR "/thermal";
+  if (mount_targets && access(thermal, F_OK) != 0) return 0;
+  int virtual_zones = access(staged, F_OK) == 0;
+  if (mount_targets && !virtual_zones) {
+    for (int i = 0; i < 5; i++) {
+      char temp[128];
+      snprintf(temp, sizeof(temp), "%s/thermal_zone%d/temp", thermal, i);
+      virtual_zones |= access(temp, F_OK) != 0;
+    }
+    if (virtual_zones && (ensure_dir(staged) || chmod(staged, 0755) != 0)) return -1;
+  }
+  for (int i = 0; i < (virtual_zones ? 5 : 10); i++) {
     char target[128], name[64], profile_key[128], buf[128];
     snprintf(target, sizeof(target), "/sys/class/thermal/thermal_zone%d/temp", i);
     snprintf(name, sizeof(name), "thermal_zone%d_temp", i);
     snprintf(profile_key, sizeof(profile_key), PROFILE_DIR "/thermal_zone%d_temp", i);
     long temp = read_long_default(profile_key, thermal_temp_default(i));
     if (temp > 0 && temp < 1000) temp *= 1000;
+    temp = xenoid_sample_thermal(temp, i, battery_deci_c, seconds, seed);
     long_line(buf, sizeof(buf), temp);
-    fail += overlay_text_optional(name, target, buf) != 0;
+    if (virtual_zones) {
+      char zone[PATH_MAX];
+      snprintf(zone, sizeof(zone), "%s/thermal_zone%d", staged, i);
+      if (mount_targets && (ensure_dir(zone) || chmod(zone, 0755) != 0)) return -1;
+      char leaf[64];
+      snprintf(leaf, sizeof(leaf), "thermal/thermal_zone%d/temp", i);
+      if (!mount_targets) {
+        fail += refresh_overlay_text(leaf, target, buf, 0) != 0;
+        continue;
+      }
+      fail += write_child_text(zone, "temp", buf) != 0;
+      snprintf(profile_key, sizeof(profile_key), PROFILE_DIR "/thermal_zone%d_type", i);
+      char *type = first_or_default(profile_key, "");
+      if (!type) return -1;
+      snprintf(buf, sizeof(buf), "%s\n", thermal_type_default(i));
+      fail += write_child_text(zone, "type", type[0] == '\n' || !type[0] ? buf : type) != 0;
+      free(type);
+      continue;
+    }
+    fail += refresh_overlay_text(name, target, buf, mount_targets) != 0;
+    if (!mount_targets) continue;
     snprintf(target, sizeof(target), "/sys/class/thermal/thermal_zone%d/type", i);
     snprintf(name, sizeof(name), "thermal_zone%d_type", i);
     snprintf(profile_key, sizeof(profile_key), PROFILE_DIR "/thermal_zone%d_type", i);
@@ -518,6 +603,7 @@ static int overlay_thermal_zones(void) {
       free(type);
     }
   }
+  if (mount_targets && virtual_zones && !fail) fail += bind_file(staged, thermal) != 0;
   return fail ? -1 : 0;
 }
 
@@ -575,7 +661,7 @@ static int overlay_kernel_device_tables(void) {
   fail += overlay_text_optional("proc_tty_drivers", "/proc/tty/drivers",
     "/dev/tty             /dev/tty        5       0 system:/dev/tty\n"
     "/dev/console         /dev/console    5       1 system:console\n"
-    "msm_serial_hs        /dev/ttyHS      245 0-3 serial\n"
+    "exynos4210-uart      /dev/ttySAC     204 64-67 serial\n"
     "pty_slave            /dev/pts      136 0-1048575 pty:slave\n"
     "pty_master           /dev/ptm      128 0-1048575 pty:master\n") != 0;
   return fail ? -1 : 0;
@@ -629,15 +715,7 @@ static int overlay_kallsyms_tracing(void) {
 static int overlay_kernel_virtualization_texts(void) {
   int fail = 0;
   fail += overlay_text_optional("proc_modules", "/proc/modules", "");
-  fail += overlay_text_optional("proc_interrupts", "/proc/interrupts",
-    "           CPU0       CPU1       CPU2       CPU3\n"
-    " 16:          0          0          0          0     GICv3  arch_timer\n"
-    " 32:       1200       1100       1080       1090     GICv3  kgsl-3d0\n"
-    " 48:        300        280        260        270     GICv3  sdhci\n");
-  fail += overlay_text_optional("proc_iomem", "/proc/iomem",
-    "00000000-00000fff : reserved\n"
-    "80000000-ffffffff : System RAM\n"
-    "  80200000-82ffffff : Kernel code\n");
+  fail += overlay_text_optional("proc_iomem", "/proc/iomem", XENOID_GS101_IOMEM);
   fail += overlay_text_optional("proc_ioports", "/proc/ioports", "");
   return fail ? -1 : 0;
 }
@@ -647,7 +725,7 @@ static int overlay_devicetree_identity(void) {
   const char *model = "Google Pixel 6 Pro\n";
   static const char compatible[] = "google,raven\0google,gs101\0";
   const char *name = "raven\n";
-  const char *bootargs = "console=ttyMSM0 androidboot.hardware=raven androidboot.hardware.sku=G8V0U androidboot.verifiedbootstate=green androidboot.veritymode=enforcing\n";
+  const char *bootargs = "console=ttySAC0 androidboot.hardware=raven androidboot.hardware.sku=G8V0U androidboot.verifiedbootstate=green androidboot.veritymode=enforcing\n";
   fail += overlay_text_optional("proc_dt_model", "/proc/device-tree/model", model) != 0;
   fail += overlay_bytes_optional("proc_dt_compatible", "/proc/device-tree/compatible", compatible, sizeof(compatible) - 1) != 0;
   fail += overlay_text_optional("proc_dt_name", "/proc/device-tree/name", name) != 0;
@@ -836,10 +914,7 @@ static int overlay_block_sysfs(void) {
 
 struct memory_profile_view {
   unsigned long long total_kib;
-  unsigned long long swap_kib;
   unsigned long long free_kib;
-  unsigned long long available_kib;
-  unsigned long long buffers_kib;
   unsigned long long cached_kib;
   unsigned long long active_anon_kib;
   unsigned long long inactive_anon_kib;
@@ -854,86 +929,38 @@ struct memory_profile_view {
   unsigned long long page_tables_kib;
 };
 
-static void load_memory_profile(struct memory_profile_view *view) {
-  const unsigned long long fallback_kib = 12ULL * 1024ULL * 1024ULL;
-  long total_kib = read_long_default(PROFILE_DIR "/memory_totalKiB", (long)fallback_kib);
-  long total_bytes = read_long_default(
-      PROFILE_DIR "/memory_totalBytes", (long)(fallback_kib * 1024ULL));
-  long swap_bytes = read_long_default(PROFILE_DIR "/memory_swapBytes", 0);
-  if (total_kib < 1048576 || total_kib % 4 != 0
-      || total_bytes < 0 || (unsigned long long)total_bytes != (unsigned long long)total_kib * 1024ULL) {
-    total_kib = (long)fallback_kib;
-  }
-  if (swap_bytes < 0 || swap_bytes % 1024 != 0) swap_bytes = 0;
+static int load_memory_profile(struct memory_profile_view *view) {
   memset(view, 0, sizeof(*view));
-  view->total_kib = (unsigned long long)total_kib;
-  view->swap_kib = (unsigned long long)swap_bytes / 1024ULL;
-  view->free_kib = view->total_kib / 2ULL;
-  view->available_kib = view->total_kib * 2ULL / 3ULL;
-  view->buffers_kib = view->total_kib / 96ULL;
-  view->cached_kib = view->total_kib / 6ULL;
-  view->active_anon_kib = view->total_kib / 8ULL;
-  view->inactive_anon_kib = view->total_kib / 24ULL;
-  view->active_file_kib = view->total_kib / 12ULL;
-  view->inactive_file_kib = view->total_kib / 12ULL;
-  view->anon_kib = view->active_anon_kib + view->inactive_anon_kib;
-  view->mapped_kib = view->total_kib / 24ULL;
-  view->shmem_kib = view->total_kib / 48ULL;
-  view->slab_reclaimable_kib = view->total_kib / 48ULL;
-  view->slab_unreclaimable_kib = view->total_kib / 96ULL;
-  view->kernel_stack_kib = view->total_kib / 768ULL;
-  view->page_tables_kib = view->total_kib / 384ULL;
-}
-
-static int overlay_meminfo(void) {
-  struct memory_profile_view view;
-  char meminfo[4096];
-  load_memory_profile(&view);
-  unsigned long long active_kib = view.active_anon_kib + view.active_file_kib;
-  unsigned long long inactive_kib = view.inactive_anon_kib + view.inactive_file_kib;
-  unsigned long long slab_kib =
-      view.slab_reclaimable_kib + view.slab_unreclaimable_kib;
-  unsigned long long commit_limit_kib = view.total_kib / 2ULL + view.swap_kib;
-  unsigned long long committed_kib = view.total_kib * 5ULL / 12ULL;
-  int written = snprintf(
-      meminfo, sizeof(meminfo),
-      "MemTotal:       %10llu kB\n"
-      "MemFree:        %10llu kB\n"
-      "MemAvailable:   %10llu kB\n"
-      "Buffers:        %10llu kB\n"
-      "Cached:         %10llu kB\n"
-      "SwapCached:              0 kB\n"
-      "Active:         %10llu kB\n"
-      "Inactive:       %10llu kB\n"
-      "Active(anon):   %10llu kB\n"
-      "Inactive(anon): %10llu kB\n"
-      "Active(file):   %10llu kB\n"
-      "Inactive(file): %10llu kB\n"
-      "Unevictable:             0 kB\n"
-      "Mlocked:                 0 kB\n"
-      "SwapTotal:      %10llu kB\n"
-      "SwapFree:       %10llu kB\n"
-      "Dirty:                 128 kB\n"
-      "Writeback:               0 kB\n"
-      "AnonPages:      %10llu kB\n"
-      "Mapped:         %10llu kB\n"
-      "Shmem:          %10llu kB\n"
-      "Slab:           %10llu kB\n"
-      "SReclaimable:   %10llu kB\n"
-      "SUnreclaim:     %10llu kB\n"
-      "KernelStack:    %10llu kB\n"
-      "PageTables:     %10llu kB\n"
-      "CommitLimit:    %10llu kB\n"
-      "Committed_AS:   %10llu kB\n",
-      view.total_kib, view.free_kib, view.available_kib, view.buffers_kib,
-      view.cached_kib, active_kib, inactive_kib, view.active_anon_kib,
-      view.inactive_anon_kib, view.active_file_kib, view.inactive_file_kib,
-      view.swap_kib, view.swap_kib, view.anon_kib, view.mapped_kib,
-      view.shmem_kib, slab_kib, view.slab_reclaimable_kib,
-      view.slab_unreclaimable_kib, view.kernel_stack_kib,
-      view.page_tables_kib, commit_limit_kib, committed_kib);
-  if (written < 0 || (size_t)written >= sizeof(meminfo)) return -1;
-  return overlay_text("meminfo", "/proc/meminfo", meminfo);
+  FILE *source = fopen("/proc/meminfo", "re");
+  if (!source) return -1;
+  char line[128], key[32];
+  unsigned long long value;
+  while (fgets(line, sizeof(line), source)) {
+    if (sscanf(line, "%31s %llu", key, &value) != 2) continue;
+#define SAMPLE(field, label) if (!strcmp(key, label)) view->field = value; else
+    SAMPLE(total_kib, "MemTotal:")
+    SAMPLE(free_kib, "MemFree:")
+    SAMPLE(cached_kib, "Cached:")
+    SAMPLE(active_anon_kib, "Active(anon):")
+    SAMPLE(inactive_anon_kib, "Inactive(anon):")
+    SAMPLE(active_file_kib, "Active(file):")
+    SAMPLE(inactive_file_kib, "Inactive(file):")
+    SAMPLE(anon_kib, "AnonPages:")
+    SAMPLE(mapped_kib, "Mapped:")
+    SAMPLE(shmem_kib, "Shmem:")
+    SAMPLE(slab_reclaimable_kib, "SReclaimable:")
+    SAMPLE(slab_unreclaimable_kib, "SUnreclaim:")
+    SAMPLE(kernel_stack_kib, "KernelStack:")
+    SAMPLE(page_tables_kib, "PageTables:")
+    (void)0;
+#undef SAMPLE
+  }
+  fclose(source);
+  if (!view->total_kib || view->free_kib > view->total_kib) {
+    errno = EINVAL;
+    return -1;
+  }
+  return 0;
 }
 
 static int append_unsigned_column(
@@ -944,11 +971,11 @@ static int append_unsigned_column(
   return 0;
 }
 
-static int overlay_memory_proc_details(void) {
+static int overlay_memory_proc_details(int mount_targets) {
   struct memory_profile_view view;
   char vmstat[2048], zoneinfo[1024], buddyinfo[1024], pagetypeinfo[4096];
   unsigned long long buddy[11] = {0};
-  load_memory_profile(&view);
+  if (load_memory_profile(&view)) return -1;
   const unsigned long long page_kib = 4ULL;
   unsigned long long total_pages = view.total_kib / page_kib;
   unsigned long long free_pages = view.free_kib / page_kib;
@@ -1059,10 +1086,10 @@ static int overlay_memory_proc_details(void) {
   }
 
   int fail = 0;
-  fail += overlay_text_optional("proc_vmstat", "/proc/vmstat", vmstat) != 0;
-  fail += overlay_text_optional("proc_zoneinfo", "/proc/zoneinfo", zoneinfo) != 0;
-  fail += overlay_text_optional("proc_buddyinfo", "/proc/buddyinfo", buddyinfo) != 0;
-  fail += overlay_text_optional("proc_pagetypeinfo", "/proc/pagetypeinfo", pagetypeinfo) != 0;
+  fail += refresh_overlay_text("proc_vmstat", "/proc/vmstat", vmstat, mount_targets) != 0;
+  fail += refresh_overlay_text("proc_zoneinfo", "/proc/zoneinfo", zoneinfo, mount_targets) != 0;
+  fail += refresh_overlay_text("proc_buddyinfo", "/proc/buddyinfo", buddyinfo, mount_targets) != 0;
+  fail += refresh_overlay_text("proc_pagetypeinfo", "/proc/pagetypeinfo", pagetypeinfo, mount_targets) != 0;
   return fail ? -1 : 0;
 }
 
@@ -1096,16 +1123,6 @@ static int overlay_cpu_proc_stats(void) {
     "procs_blocked 0\n",
     boot_epoch);
   if (written < 0 || (size_t)written >= sizeof(stat)) return -1;
-  const char *softirqs =
-    "                    CPU0       CPU1       CPU2       CPU3       CPU4       CPU5       CPU6       CPU7\n"
-    "          HI:          0          0          0          0          0          0          0          0\n"
-    "       TIMER:      10000       9800       9900       9700       9600       9500       9400       9300\n"
-    "      NET_TX:        120        118        116        114        112        110        108        106\n"
-    "      NET_RX:       1200       1180       1160       1140       1120       1100       1080       1060\n"
-    "       BLOCK:        500        490        480        470        460        450        440        430\n"
-    "    TASKLET:        300        290        280        270        260        250        240        230\n"
-    "      SCHED:       5000       4950       4900       4850       4800       4750       4700       4650\n"
-    "        RCU:       9000       8900       8800       8700       8600       8500       8400       8300\n";
   const char *schedstat =
     "version 15\n"
     "timestamp 0\n"
@@ -1118,7 +1135,6 @@ static int overlay_cpu_proc_stats(void) {
     "cpu6 0 0 0 0 0 0 0 0 0\n"
     "cpu7 0 0 0 0 0 0 0 0 0\n";
   fail += overlay_text_optional("proc_stat", "/proc/stat", stat) != 0;
-  fail += overlay_text_optional("proc_softirqs", "/proc/softirqs", softirqs) != 0;
   fail += overlay_text_optional("proc_schedstat", "/proc/schedstat", schedstat) != 0;
   return fail ? -1 : 0;
 }
@@ -1137,7 +1153,9 @@ static int overlay_kernel_proc_misc(void) {
     "nodev\tselinuxfs\n"
     "nodev\tbinder\n") != 0;
   fail += overlay_text_optional("kernel_ostype", "/proc/sys/kernel/ostype", "Linux\n") != 0;
-  fail += overlay_text_optional("kernel_osrelease", "/proc/sys/kernel/osrelease", XENOID_KERNEL_RELEASE "\n") != 0;
+  char release[100];
+  snprintf(release, sizeof(release), "%s\n", xenoid_kernel_release());
+  fail += overlay_text_optional("kernel_osrelease", "/proc/sys/kernel/osrelease", release) != 0;
   fail += overlay_text_optional("kernel_version", "/proc/sys/kernel/version", "#1 SMP PREEMPT Wed Oct 5 04:00:00 UTC 2022\n") != 0;
   return fail ? -1 : 0;
 }
@@ -1452,14 +1470,19 @@ static int overlay_cpuinfo(void) {
   return overlay_text("cpuinfo", "/proc/cpuinfo", cpuinfo);
 }
 static int overlay_version(void) {
-  return overlay_text("version", "/proc/version", "Linux version " XENOID_KERNEL_RELEASE " (android-build@abfarm) (Android (9352603) clang version 14.0.7) #1 SMP PREEMPT Wed Oct 5 04:00:00 UTC 2022\n");
+  char version[256];
+  int written = snprintf(version, sizeof(version),
+      "Linux version %s (android-build@abfarm) (Android (9352603) clang version 14.0.7) "
+      "#1 SMP PREEMPT Wed Oct 5 04:00:00 UTC 2022\n", xenoid_kernel_release());
+  if (written < 0 || (size_t)written >= sizeof(version)) return -1;
+  return overlay_text("version", "/proc/version", version);
 }
 static int overlay_cmdline(void) {
   char *serial = first_or_default(PROFILE_DIR "/serial", "3A4940E5EDFA\n");
   serial[strcspn(serial, "\r\n")] = 0;
   char cmdline[1024];
   snprintf(cmdline, sizeof(cmdline),
-           "console=ttyMSM0 androidboot.hardware=raven androidboot.hardware.sku=G8V0U "
+           "console=ttySAC0 androidboot.hardware=raven androidboot.hardware.sku=G8V0U "
            "androidboot.verifiedbootstate=green androidboot.veritymode=enforcing "
            "androidboot.serialno=%s\n", serial);
   free(serial);
@@ -1565,11 +1588,8 @@ static int overlay_input_devices(void) {
   return overlay_text_optional("proc_bus_input_devices", "/proc/bus/input/devices", body);
 }
 
-static int overlay_boot_id(void) {
-  char *boot = first_or_default(PROFILE_DIR "/boot_id", "b9b36666-6eb6-4613-9ad6-edc7bb5630f9\n");
-  char fake[256]; snprintf(fake, sizeof(fake), "%s/boot_id", OVERLAY_DIR);
-  int rc = write_text(fake, boot); free(boot); if (rc) return -1;
-  return bind_file(fake, "/proc/sys/kernel/random/boot_id");
+static int overlay_boot_id(const char *boot) {
+  return overlay_text("boot_id", "/proc/sys/kernel/random/boot_id", boot);
 }
 static int overlay_random_sysctls(void) {
   int fail = 0;
@@ -1584,8 +1604,45 @@ static void status_one(const char *target) {
   char cmd[512]; snprintf(cmd, sizeof(cmd), "grep ' %s ' /proc/self/mountinfo >/dev/null 2>&1", target);
   printf("%s=%s\n", target, system(cmd) == 0 ? "overlay" : "real");
 }
+static int refresh_telemetry(int mount_targets) {
+  struct timespec now;
+  struct xenoid_battery_sample battery;
+  if (clock_gettime(CLOCK_BOOTTIME, &now)) return -1;
+  char *boot = first_or_default(XENOID_PROFILE_DIR "/boot_id", XENOID_DEFAULT_BOOT_ID "\n");
+  if (!boot) return -1;
+  unsigned int seed = xenoid_boot_seed(boot);
+  free(boot);
+  if (publish_battery((unsigned long long)now.tv_sec, seed, mount_targets, &battery)) return -1;
+  if (overlay_thermal_zones(mount_targets, (unsigned long long)now.tv_sec,
+                            seed, battery.temperature_deci_c)) return -1;
+  return overlay_memory_proc_details(mount_targets);
+}
+
+static int seed_kernel_telemetry(void) {
+  char *boot = first_or_default(XENOID_PROFILE_DIR "/boot_id", XENOID_DEFAULT_BOOT_ID "\n");
+  if (!boot) return -1;
+  long total = read_long_default(XENOID_PROFILE_DIR "/memory_totalBytes", XENOID_MEMORY_TOTAL_BYTES);
+  long kib = read_long_default(XENOID_PROFILE_DIR "/memory_totalKiB", XENOID_MEMORY_TOTAL_BYTES / 1024);
+  long swap = read_long_default(XENOID_PROFILE_DIR "/memory_swapBytes", 0);
+  if (!xenoid_memory_profile_valid(total, swap) || kib != total / 1024) {
+    free(boot);
+    errno = EINVAL;
+    return -1;
+  }
+  char line[128];
+  snprintf(line, sizeof(line), "%u %ld %ld\n", xenoid_boot_seed(boot), total, swap);
+  int rc = publish_telemetry_value(XENOID_TELEMETRY_PROFILE_PARAM, line, 1) || overlay_boot_id(boot);
+  free(boot);
+  return rc ? -1 : 0;
+}
+
 static int apply(void) {
-  ensure_dir("/data/local/tmp"); if (ensure_dir(OVERLAY_DIR)) return 2;
+  ensure_dir("/data/local/tmp");
+  ensure_dir("/mnt");
+  ensure_dir("/mnt/vendor");
+  ensure_dir(OVERLAY_ROOT);
+  chmod(OVERLAY_ROOT, 0700);
+  if (ensure_dir(OVERLAY_DIR)) return 2;
   /* Stale-marker repair: markers live on the persistent /data volume while
      bind mounts die with each container recreation or sysfs node replace.
      Sweep every .mounted_* marker; bind_file remounts from mountinfo truth. */
@@ -1607,13 +1664,23 @@ static int apply(void) {
   if (!mi) { fprintf(stderr, "mountinfo read failed: %s\n", strerror(errno)); return 2; }
   fail += cleanup_target_list(mi, deprecated_dynamic_targets);
   free(mi);
-  if (overlay_boot_id()) { printf("boot_id=fail:%s\n", strerror(errno)); fail++; } else printf("boot_id=ok\n");
+  if (seed_kernel_telemetry()) { printf("kernel_telemetry=fail:%s\n", strerror(errno)); fail++; } else printf("kernel_telemetry=ok\n");
+  if (mkdir(XENOID_PROFILE_DIR, 0755) == 0) {
+    chmod(XENOID_PROFILE_DIR, 0755);
+  } else if (errno != EEXIST) {
+    return 2;
+  }
+  if (write_text(PROFILE_DIR "/display_refresh_hz", xenoid_refresh_hz() == 60 ? "60\n" : "120\n")) {
+    printf("display_refresh_hz=fail\n");
+    fail++;
+  }
+  int impulse = xenoid_touch_open(XENOID_PROFILE_DIR, O_RDWR | O_CREAT);
+  if (impulse < 0) { printf("touch_impulse=fail\n"); fail++; }
+  else close(impulse);
   if (overlay_random_sysctls()) { printf("random_sysctls=fail:%s\n", strerror(errno)); fail++; } else printf("random_sysctls=ok\n");
   if (overlay_cpuinfo()) { printf("cpuinfo=fail:%s\n", strerror(errno)); fail++; } else printf("cpuinfo=ok\n");
   if (overlay_version()) { printf("version=fail:%s\n", strerror(errno)); fail++; } else printf("version=ok\n");
   if (overlay_cmdline()) { printf("cmdline=fail:%s\n", strerror(errno)); fail++; } else printf("cmdline=ok\n");
-  if (overlay_meminfo()) { printf("meminfo=fail:%s\n", strerror(errno)); fail++; } else printf("meminfo=ok\n");
-  if (overlay_memory_proc_details()) { printf("memory_proc_details=fail:%s\n", strerror(errno)); fail++; } else printf("memory_proc_details=ok\n");
   if (overlay_cpu_proc_stats()) { printf("cpu_proc_stats=fail:%s\n", strerror(errno)); fail++; } else printf("cpu_proc_stats=ok\n");
   if (overlay_kernel_proc_misc()) { printf("kernel_proc_misc=fail:%s\n", strerror(errno)); fail++; } else printf("kernel_proc_misc=ok\n");
   if (overlay_kernel_hardening_sysctls()) { printf("kernel_hardening_sysctls=fail:%s\n", strerror(errno)); fail++; } else printf("kernel_hardening_sysctls=ok\n");
@@ -1630,8 +1697,7 @@ static int apply(void) {
   if (overlay_dmi_hypervisor()) { printf("dmi_hypervisor=fail:%s\n", strerror(errno)); fail++; } else printf("dmi_hypervisor=ok\n");
   if (overlay_build_props()) { printf("build_props=fail:%s\n", strerror(errno)); fail++; } else printf("build_props=ok\n");
   if (overlay_extra_build_props()) { printf("extra_build_props=fail:%s\n", strerror(errno)); fail++; } else printf("extra_build_props=ok\n");
-  if (overlay_power_supply()) { printf("power_supply=fail:%s\n", strerror(errno)); fail++; } else printf("power_supply=ok\n");
-  if (overlay_thermal_zones()) { printf("thermal_zones=fail:%s\n", strerror(errno)); fail++; } else printf("thermal_zones=ok\n");
+  if (refresh_telemetry(1)) { printf("telemetry=fail:%s\n", strerror(errno)); fail++; } else printf("telemetry=ok\n");
   if (overlay_framebuffer()) { printf("framebuffer=fail:%s\n", strerror(errno)); fail++; } else printf("framebuffer=ok\n");
   if (overlay_backlight_leds()) { printf("backlight_leds=fail:%s\n", strerror(errno)); fail++; } else printf("backlight_leds=ok\n");
   if (overlay_usb_identity()) { printf("usb_identity=fail:%s\n", strerror(errno)); fail++; } else printf("usb_identity=ok\n");
@@ -1658,17 +1724,30 @@ static int isolate_sysfs_mounts(void) {
 }
 int main(int argc, char **argv) {
   const char *cmd = argc > 1 ? argv[1] : "status";
-  if (!strcmp(cmd, "apply")) {
-    if (isolate_sysfs_mounts()) return 2;
-    return apply();
-  }
-  if (!strcmp(cmd, "revert")) {
-    if (isolate_sysfs_mounts()) return 2;
-    return revert();
-  }
-  if (!strcmp(cmd, "cleanup")) {
-    if (isolate_sysfs_mounts()) return 2;
-    return cleanup();
+  int refresh = !strcmp(cmd, "refresh-telemetry") ||
+      (!strcmp(cmd, "apply") && argc == 3 && !strcmp(argv[2], "--refresh-telemetry"));
+  if (refresh || !strcmp(cmd, "apply") || !strcmp(cmd, "revert") || !strcmp(cmd, "cleanup")) {
+    if (!refresh) {
+      ensure_dir("/mnt");
+      ensure_dir("/mnt/vendor");
+      if (ensure_dir(OVERLAY_ROOT)) return 2;
+      chmod(OVERLAY_ROOT, 0700);
+    }
+    int lock = open(OVERLAY_LOCK, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock < 0) return 2;
+    if (flock(lock, LOCK_EX | (refresh ? LOCK_NB : 0)) != 0) {
+      /* The next scheduled tick will sample again; don't queue stale work. */
+      close(lock);
+      return 1;
+    }
+    int rc;
+    if (refresh) rc = refresh_telemetry(0) ? 1 : 0;
+    else if (isolate_sysfs_mounts()) rc = 2;
+    else if (!strcmp(cmd, "apply")) rc = apply();
+    else if (!strcmp(cmd, "revert")) rc = revert();
+    else rc = cleanup();
+    close(lock);
+    return rc;
   }
   if (!strcmp(cmd, "status-json")) return status_json();
   printf("xenoid-overlay status\n");

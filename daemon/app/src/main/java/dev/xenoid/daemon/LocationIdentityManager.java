@@ -43,6 +43,10 @@ final class LocationIdentityManager {
     private static final String STATE_NAME = "location-identity.json";
     private static final String STAGE_NAME = "location-profile.stage";
     private static final String LEGACY_STATE_NAME = "regional-identity.json";
+    private static final String GNSS_PATH = "/data/vendor/location/xenoid/gnss.json";
+    private static final String[] GNSS_FIELDS = {
+            "latitude", "longitude", "altitudeM", "accuracyM", "speedMps", "bearingDeg"
+    };
     // Total surface-read budget for one verify call: safely below the host's
     // 150s location_verify timeout so daemon state never outlives a failed RPC.
     // Post-wipe boots need most of this for APN restore and data-call bring-up.
@@ -139,6 +143,7 @@ final class LocationIdentityManager {
             BootstrapCoordinator.CancellationSignal cancellation) throws Exception {
         Map<String, Object> state = loadState();
         if (state == null) return null;
+        if (state.containsKey("gnss")) publishGnss(object(state, "gnss"));
         String numeric = bounded(string(state, "operatorNumeric"), 5, 6);
         if (!numeric.matches("[0-9]{5,6}")) {
             throw new IllegalStateException("location_state_invalid");
@@ -176,6 +181,92 @@ final class LocationIdentityManager {
         return result;
     }
 
+    /** Desired coordinates are owned by the existing location state, not a mock provider. */
+    synchronized Map<String, Object> setCoords(Map<String, Object> request) throws Exception {
+        Set<String> allowed = new java.util.HashSet<>(java.util.Arrays.asList(
+                "latitude", "longitude", "altitudeM", "accuracyM", "countryCode", "profileDigest"));
+        if (!allowed.containsAll(request.keySet()) || !request.containsKey("latitude")
+                || !request.containsKey("longitude")) {
+            throw new IllegalArgumentException("location_coords_invalid");
+        }
+        Map<String, Object> coordinates = validateGnss(map(
+                "latitude", request.get("latitude"), "longitude", request.get("longitude"),
+                "altitudeM", request.containsKey("altitudeM") ? request.get("altitudeM") : 0.0,
+                "accuracyM", request.containsKey("accuracyM") ? request.get("accuracyM") : 5.0,
+                "speedMps", 0.0, "bearingDeg", 0.0));
+        Map<String, Object> state = loadState();
+        if (state == null) throw new IllegalStateException("location_state_missing");
+        if ((request.containsKey("countryCode") && !string(state, "countryCode").equals(request.get("countryCode")))
+                || (request.containsKey("profileDigest") && !string(state, "profileDigest").equals(request.get("profileDigest")))) {
+            throw new IllegalStateException("location_identity_split_brain");
+        }
+        state.put("gnss", coordinates);
+        state.put("gnssDigest", gnssDigest(coordinates));
+        // Persist first: a failed root publication is retried by bootstrap.
+        saveState(state);
+        publishGnss(coordinates);
+        Map<String, Object> result = publicState(state);
+        result.put("ok", true);
+        result.put("gnssPublished", true);
+        result.put("recreateRequired", false);
+        result.put("radioRestartRequired", false);
+        return result;
+    }
+
+    private static Map<String, Object> validateGnss(Map<String, Object> value) {
+        if (!value.keySet().equals(new java.util.HashSet<>(java.util.Arrays.asList(GNSS_FIELDS)))) {
+            throw new IllegalArgumentException("location_coords_invalid");
+        }
+        double[][] limits = {{-90, 90}, {-180, 180}, {-10000, 100000}, {1, 500}, {0, 1000}, {0, 360}};
+        Map<String, Object> clean = new LinkedHashMap<>();
+        for (int index = 0; index < GNSS_FIELDS.length; index++) {
+            String key = GNSS_FIELDS[index];
+            Object raw = value.get(key);
+            if (!(raw instanceof Number)) throw new IllegalArgumentException("location_coords_invalid");
+            double number = ((Number) raw).doubleValue();
+            if (!Double.isFinite(number) || number < limits[index][0] || number > limits[index][1]
+                    || (index == 5 && number == 360)) throw new IllegalArgumentException("location_coords_invalid");
+            clean.put(key, number == 0 ? 0.0 : number);
+        }
+        return clean;
+    }
+
+    private static String gnssDigest(Map<String, Object> value) throws Exception {
+        ByteBuffer bytes = ByteBuffer.allocate(48).order(ByteOrder.BIG_ENDIAN);
+        for (String key : GNSS_FIELDS) bytes.putDouble(((Number) value.get(key)).doubleValue());
+        return sha256(bytes.array());
+    }
+
+    /** Atomic, digest-checked root boundary; gps reads as a member of system. */
+    private void publishGnss(Map<String, Object> raw) throws Exception {
+        Map<String, Object> coordinates = validateGnss(raw);
+        byte[] bytes = canonical(coordinates);
+        File staging = File.createTempFile("location-gnss-", ".stage", context.getNoBackupFilesDir());
+        try {
+            atomicWrite(staging, bytes);
+            String command = "set -eu;s=" + quote(staging.getAbsolutePath())
+                    + ";d=/data/vendor/location/xenoid;n=" + bytes.length + ";h=" + sha256(bytes)
+                    + ";u=" + android.os.Process.myUid() + ";"
+                    + "[ -f $s ];[ ! -L $s ];[ $(stat -c %u:%a:%h:%s $s) = $u:600:1:$n ];"
+                    + "x=$(sha256sum $s);x=${x%% *};[ $x = $h ];"
+                    + "for p in /data/vendor/location $d;do "
+                    + "if [ -e $p ];then [ -d $p ];[ ! -L $p ];else mkdir $p;fi;"
+                    + "chown 1000:1000 $p;chmod 750 $p;done;umask 077;"
+                    + "t=$(mktemp $d/.gnss.XXXXXXXX);trap 'rm -f $t' EXIT;"
+                    + "cp -- $s $t;chown 1000:1000 $t;chmod 644 $t;sync -f $t;"
+                    + "mv -f $t " + GNSS_PATH + ";sync -f $d;"
+                    + "[ $(stat -c %u:%g:%a:%h:%s " + GNSS_PATH + ") = 1000:1000:644:1:$n ];"
+                    + "x=$(sha256sum " + GNSS_PATH + ");x=${x%% *};[ $x = $h ]";
+            if (!Boolean.TRUE.equals(RootHelper.execRootd(command).get("ok"))) {
+                throw new IllegalStateException("location_gnss_publish_failed");
+            }
+        } finally {
+            staging.delete();
+            java.util.Arrays.fill(bytes, (byte) 0);
+        }
+    }
+
+
     synchronized boolean healthReady() {
         try {
             Map<String, Object> state = loadPrivateState();
@@ -187,12 +278,13 @@ final class LocationIdentityManager {
 
     synchronized Map<String, Object> stage(Map<String, Object> request) throws Exception {
         requireKeys(request, "schema", "profile", "encodedProfile", "profileDigest",
-                "locationKey", "runtimeEpoch");
+                "locationKey", "runtimeEpoch", "gnss");
         if (!STAGE_SCHEMA.equals(string(request, "schema"))) {
             throw new IllegalArgumentException("location_request_invalid");
         }
         Map<String, Object> profile = object(request, "profile");
         validateProfile(profile);
+        Map<String, Object> coordinates = validateGnss(object(request, "gnss"));
         String profileDigest = hex64(string(request, "profileDigest"));
         String locationKey = bounded(string(request, "locationKey"), 4, 192);
         if (!profileDigest.equals(string(profile, "identityDigest"))
@@ -262,7 +354,10 @@ final class LocationIdentityManager {
         state.put("imeManaged", manageIme);
         state.put("imeBefore", imeBefore);
         state.put("imeAfter", previous == null ? null : previous.get("imeAfter"));
+        state.put("gnss", coordinates);
+        state.put("gnssDigest", gnssDigest(coordinates));
         saveState(state);
+        publishGnss(coordinates);
         bootstrapError = null;
         Map<String, Object> result = publicState(state);
         result.put("ok", true);
@@ -276,10 +371,12 @@ final class LocationIdentityManager {
         requireKeys(request, "profileDigest", "runtimeEpoch");
         Map<String, Object> state = loadState();
         if (state == null) throw new IllegalStateException("location_state_missing");
+        if (!state.containsKey("gnss")) throw new IllegalStateException("location_gnss_missing");
         String digest = hex64(string(request, "profileDigest"));
         if (!digest.equals(string(state, "profileDigest"))) {
             throw new IllegalStateException("location_identity_split_brain");
         }
+        publishGnss(object(state, "gnss"));
         convergeProvisioning();
         String locale = firstLocale(state);
         String timezone = string(state, "timezone");
@@ -333,6 +430,7 @@ final class LocationIdentityManager {
         result.put("timezoneVerified", true);
         result.put("radioVerified", true);
         result.put("provisioningVerified", true);
+        result.put("gnssPublished", true);
         return result;
     }
 
@@ -471,7 +569,7 @@ final class LocationIdentityManager {
 
     private void verifySurfaces(Map<String, Object> state, String digest, String locale,
             String timezone, String operatorNumeric) {
-        String propertyDigest = getProperty("persist.xenoid.radio.profile_digest");
+        String propertyDigest = getRootProperty("persist.xenoid.radio.profile_digest");
         String propertyLocale = getProperty("persist.sys.locale");
         String propertyTimezone = getProperty("persist.sys.timezone");
         String propertyOperator = getProperty("gsm.operator.numeric");
@@ -797,6 +895,15 @@ final class LocationIdentityManager {
         } catch (Exception ignored) { return ""; }
     }
 
+    private static String getRootProperty(String name) {
+        try {
+            Map<String, Object> result = RootHelper.execRootd("/system/bin/getprop " + quote(name));
+            if (!Boolean.TRUE.equals(result.get("ok"))) return "";
+            Object stdout = result.get("stdout");
+            return stdout == null ? "" : String.valueOf(stdout).trim();
+        } catch (Exception ignored) { return ""; }
+    }
+
     private Map<String, Object> loadState() throws Exception {
         return loadState(true);
     }
@@ -850,6 +957,13 @@ final class LocationIdentityManager {
             if (!STATE_SCHEMA.equals(state.get("schema"))) {
                 throw new IllegalStateException("location_state_invalid");
             }
+            if (state.containsKey("gnss")) {
+                Map<String, Object> coordinates = validateGnss(object(state, "gnss"));
+                if (!gnssDigest(coordinates).equals(state.get("gnssDigest"))) {
+                    throw new IllegalStateException("location_state_invalid");
+                }
+                state.put("gnss", coordinates);
+            }
             return state;
         } finally {
             java.util.Arrays.fill(bytes, (byte) 0);
@@ -881,7 +995,7 @@ final class LocationIdentityManager {
         for (String key : new String[]{"state", "locationKey", "profileDigest",
                 "runtimeEpoch", "countryCode", "timezone", "locale", "callingCode", "carrier",
                 "operatorNumeric", "band", "earfcn", "bandwidthKhz", "imsi", "iccid", "msisdn",
-                "dnses"}) {
+                "dnses", "gnss", "gnssDigest"}) {
             if (state.containsKey(key)) result.put(key, state.get(key));
         }
         result.put("dataIface", "rmnet_data0");

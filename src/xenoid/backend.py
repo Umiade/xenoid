@@ -13,6 +13,7 @@ import lzma
 import re
 import shutil
 import stat
+import sys
 import tarfile
 import selectors
 import time
@@ -51,6 +52,7 @@ from .device_identity import (
     container_epoch,
     IdentityError,
     RegenerationJournal,
+    materialize_profile,
     public_identity_state,
     stable_identity_digest,
 )
@@ -204,6 +206,41 @@ class Check:
     ok: bool
     detail: str
     fix: Optional[str] = None
+
+
+def _encode_protobuf_varint(value: int) -> bytes:
+    if value < 0:
+        raise ValueError("negative varint")
+    out = bytearray()
+    while True:
+        chunk = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(chunk | 0x80)
+        else:
+            out.append(chunk)
+            break
+    return bytes(out)
+
+
+def _encode_android_persistent_properties(properties: Mapping[str, str]) -> bytes:
+    """Encode AOSP android.init.PersistentProperties protobuf wire bytes."""
+    encoded = bytearray()
+    for name, value in sorted(properties.items()):
+        name_bytes = str(name).encode("utf-8")
+        value_bytes = str(value).encode("utf-8")
+        record = (
+            b"\x0a"
+            + _encode_protobuf_varint(len(name_bytes))
+            + name_bytes
+            + b"\x12"
+            + _encode_protobuf_varint(len(value_bytes))
+            + value_bytes
+        )
+        encoded.extend(b"\x0a")
+        encoded.extend(_encode_protobuf_varint(len(record)))
+        encoded.extend(record)
+    return bytes(encoded)
 
 
 def _google_identity_capability_model(
@@ -478,8 +515,42 @@ class RuntimeManager:
                 )
         return checks
 
+    def colima_memory_gb(self) -> int:
+        configured = os.environ.get("XENOID_COLIMA_MEMORY_GB")
+        if configured is not None:
+            try:
+                value = int(configured, 10)
+            except ValueError:
+                raise InstanceError("resource_conflict", "XENOID_COLIMA_MEMORY_GB must be an integer") from None
+            if not 8 <= value <= 256:
+                raise InstanceError("resource_conflict", "XENOID_COLIMA_MEMORY_GB must be between 8 and 256")
+            return value
+        total = 0
+        if sys.platform == "darwin":
+            result = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode == 0:
+                try:
+                    total = int(result.stdout.strip(), 10) // (1024 ** 3)
+                except ValueError:
+                    total = 0
+        else:
+            try:
+                match = re.search(r"^MemTotal:\s+([0-9]+)\s+kB$", Path("/proc/meminfo").read_text(), re.MULTILINE)
+                total = int(match[1]) // (1024 ** 2) if match else 0
+            except (OSError, ValueError):
+                total = 0
+        return 12 if total >= 24 else 8
+
     def colima_start_command(self) -> list[str]:
-        return ["colima", "start", "--arch", "aarch64", "--vm-type", "vz", "--memory", "8", "--cpu", "8"]
+        return [
+            "colima", "start", "--arch", "aarch64", "--vm-type", "vz",
+            "--memory", str(self.colima_memory_gb()), "--cpu", "8", "--disk", "120",
+        ]
 
     def engine_reachable(self) -> bool:
         """True when the configured Docker engine answers a bounded probe."""
@@ -857,11 +928,15 @@ class RuntimeManager:
             RuntimeError,
             ValueError,
         ) as exc:
-            return {
+            result = {
                 "ok": False,
                 "error": getattr(exc, "code", "runtime_image_build_failed"),
                 "message": str(exc),
             }
+            destination = getattr(exc, "payload_destination", None)
+            if destination:
+                result["payloadDestination"] = destination
+            return result
         if (
             expected_input_sha256 is not None
             and record.get("inputSha256") != expected_input_sha256
@@ -1337,7 +1412,7 @@ cat >/dev/null
             "test \"$(readlink /proc/$keystore_pid/exe)\" = /system/bin/keystore2 && "
             "test -x /vendor/bin/hw/android.hardware.keymaster@4.1-service && "
             "test \"$(getprop init.svc.vendor.keymaster-4-1)\" = running && "
-            "test \"$(getprop init.svc.xenoid-sensorshal)\" = running && "
+            "test \"$(getprop init.svc.vendor.sensors-hal-aidl)\" = running && "
             "test \"$(getprop init.svc.vendor.camera-provider-aidl)\" = running && "
             "test \"$(getprop ro.hardware)\" = raven && "
             "test \"$(getprop ro.product.device)\" = raven && "
@@ -1345,9 +1420,49 @@ cat >/dev/null
             "test -n \"$zygote_pid\" && "
             "grep -q ' /proc/cpuinfo ' /proc/$zygote_pid/mountinfo && "
             "grep -q ' /proc/version ' /proc/$zygote_pid/mountinfo && "
-            "grep -q ' /proc/meminfo ' /proc/$zygote_pid/mountinfo"
+            "test -r /proc/meminfo && "
+            "grep -q '^MemTotal:[[:space:]]\\+[0-9]\\+ kB$' /proc/meminfo && "
+            "grep -q '^MemFree:[[:space:]]\\+[0-9]\\+ kB$' /proc/meminfo && "
+            "grep -q '^MemAvailable:[[:space:]]\\+[0-9]\\+ kB$' /proc/meminfo && "
+            "test -r /proc/interrupts && "
+            "head -n 1 /proc/interrupts | grep -q 'CPU0' && "
+            "test -r /proc/softirqs && "
+            "head -n 1 /proc/softirqs | grep -q 'CPU0'"
         )
         result = self.docker_exec(["sh", "-c", command], timeout=30)
+        shared = self.shared_protection_status()
+        kernel = shared.get("kernel") if isinstance(shared, Mapping) else None
+        expected_digest = (
+            shared.get("expectedDigest") if isinstance(shared, Mapping) else None
+        )
+        current_digest = (
+            shared.get("currentDigest") if isinstance(shared, Mapping) else None
+        )
+        shared_ok = bool(
+            isinstance(shared, Mapping)
+            and shared.get("ok") is True
+            and isinstance(expected_digest, str)
+            and _SHA256_PATTERN.fullmatch(expected_digest) is not None
+            and current_digest == expected_digest
+            and isinstance(kernel, Mapping)
+            and kernel.get("ok") is True
+            and kernel.get("loaded") is True
+        )
+        result["sharedProtection"] = {
+            "ok": shared_ok,
+            "expectedDigest": expected_digest,
+            "currentDigest": current_digest,
+            "kernelLoaded": bool(
+                isinstance(kernel, Mapping) and kernel.get("loaded") is True
+            ),
+        }
+        if not shared_ok:
+            result["ok"] = False
+            if not result.get("error"):
+                result["error"] = str(
+                    (shared.get("error") if isinstance(shared, Mapping) else None)
+                    or "shared_protection_not_ready"
+                )
         result["components"] = [
             "property-area",
             "overlay",
@@ -1356,6 +1471,7 @@ cat >/dev/null
             "camera-provider",
             "keymint-interceptor",
             "stock-keymaster-4.1",
+            "shared-protection",
         ]
         return result
 
@@ -2057,6 +2173,115 @@ cat >/dev/null
             ),
         }
 
+    def _canonical_fingerprint_profile(self) -> Optional[dict[str, Any]]:
+        canonical = (
+            self.context.project_root
+            / "examples"
+            / "fingerprints"
+            / "pixel-raven-android13.json"
+        )
+        try:
+            info = canonical.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or stat.S_ISLNK(info.st_mode)
+                or not 0 < info.st_size <= 256 * 1024
+            ):
+                return None
+            profile = json.loads(canonical.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if (
+            not isinstance(profile, dict)
+            or profile.get("schema") != "dev.xenoid.fingerprint/v1"
+        ):
+            return None
+        return profile
+
+    def _prepare_fresh_data_seed(self) -> dict[str, str]:
+        """Prepare canonical, fixed identity before the first /data image publication."""
+        profile = self._canonical_fingerprint_profile()
+        if profile is None:
+            raise IdentityError("device_profile_required", "canonical Raven profile is unavailable")
+        identity_store = DeviceIdentityStore(self.context)
+        identity_state = identity_store.load()
+        if identity_state is None:
+            identity_state = identity_store.initialize()
+        boot = identity_store.seed_next_boot()
+        boot_id = str(boot["bootId"])
+        stable_digest = stable_identity_digest(identity_state["stable"])
+        statfs_fsid = hashlib.sha256(
+            f"xenoid-fresh-statfs-fsid/v1:{self.context.instance_id}:{stable_digest}".encode(
+                "ascii"
+            )
+        ).hexdigest()[:16]
+        if int(statfs_fsid, 16) == 0:
+            statfs_fsid = "0000000000000001"
+        drm_id = hashlib.sha256(
+            f"xenoid-fresh-drm-id/v1:{self.context.instance_id}:{stable_digest}".encode(
+                "ascii"
+            )
+        ).hexdigest()[:32]
+        effective = materialize_profile(profile, identity_state, boot)
+        effective_bytes = json.dumps(
+            effective,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        seed: dict[str, str] = {
+            "bootId": boot_id,
+            "statfsFsid": statfs_fsid,
+            "drmId": drm_id,
+            "effectiveJsonB64": base64.b64encode(effective_bytes).decode("ascii"),
+        }
+        persist_props: dict[str, str] = {
+            "persist.xenoid.radio.imei": str(identity_state["stable"]["imei"]),
+            "persist.xenoid.radio.imeisv": str(identity_state["stable"]["imeisv"]),
+            "persist.xenoid.drm.id": drm_id,
+        }
+        from .cellular import encode_profile_v1
+        from .location import DEFAULT_COUNTRY, LocationStateStore
+
+        location_store = LocationStateStore(self.context.state_root, self.cfg.network_dns_servers)
+        loc_state, _ = location_store.ensure(self.context.instance_id, DEFAULT_COUNTRY)
+        if loc_state.get("active") is not None:
+            raise IdentityError("device_boot_seed_failed", "fresh data cannot replace an active location identity")
+        if loc_state.get("pending") is None:
+            loc_state, _ = location_store.set_desired(str(loc_state["desiredCountry"]))
+        loc_profile = location_store.target_profile(loc_state)
+        seed["locationProfileB64"] = base64.b64encode(encode_profile_v1(loc_profile)).decode("ascii")
+        persist_props.update({
+            "persist.sys.locale": loc_profile["locale"][0],
+            "persist.sys.timezone": loc_profile["timezone"],
+            "persist.xenoid.radio.lte_band": str(loc_profile["cell"]["band"]),
+            "persist.xenoid.radio.lte_bandwidth_khz": str(loc_profile["cell"]["bandwidthKhz"]),
+            "persist.xenoid.radio.profile_digest": loc_profile["identityDigest"],
+        })
+        persist_bytes = _encode_android_persistent_properties(persist_props)
+        seed["persistPropsB64"] = base64.b64encode(persist_bytes).decode("ascii")
+        return seed
+
+    def _finalize_fresh_location_preseed(self) -> None:
+        """Arm the offline-staged location against the pre-container epoch."""
+        identity = DeviceIdentityStore(self.context).load()
+        if identity is None or identity.get("active") is not None:
+            return
+        from .location import LocationError, LocationStateStore
+
+        store = LocationStateStore(self.context.state_root, self.cfg.network_dns_servers)
+        state = store.load()
+        if state is None or state.get("active") is not None or state.get("pending") is None:
+            raise LocationError("location_state_invalid")
+        pending = state["pending"]
+        if pending["phase"] == "new":
+            store.mark_staged("0" * 64)
+            store.arm_restart()
+        elif pending["phase"] == "staged" and pending["stagedRuntimeEpoch"] == "0" * 64:
+            store.arm_restart()
+        elif pending["phase"] != "armed" or pending["restartFromEpoch"] != "0" * 64:
+            raise LocationError("location_phase_invalid")
+
     def _run_storage_image_action(
         self,
         action: str,
@@ -2067,6 +2292,12 @@ cat >/dev/null
         backup_image: str = "",
         backup_uuid: str = "",
         expected_rootfs_uuid: str = "",
+        seed_boot_id: str = "",
+        seed_statfs_fsid: str = "",
+        seed_effective_json_b64: str = "",
+        seed_location_profile_b64: str = "",
+        seed_persist_props_b64: str = "",
+        seed_drm_id: str = "",
     ) -> dict[str, Any]:
         try:
             runtime_image = self.selected_runtime_image()
@@ -2092,6 +2323,26 @@ cat >/dev/null
             self.cfg.google_services_provider,
             expected_rootfs_uuid or "-",
         ]
+        if any(
+            (
+                seed_boot_id,
+                seed_statfs_fsid,
+                seed_effective_json_b64,
+                seed_location_profile_b64,
+                seed_persist_props_b64,
+                seed_drm_id,
+            )
+        ):
+            command.extend(
+                [
+                    seed_boot_id or "-",
+                    seed_statfs_fsid or "-",
+                    seed_effective_json_b64 or "-",
+                    seed_location_profile_b64 or "-",
+                    seed_persist_props_b64 or "-",
+                    seed_drm_id or "-",
+                ]
+            )
         env = self.docker_env()
         ssh_cmd = self.remote_docker_ssh_cmd()
         if ssh_cmd:
@@ -2490,6 +2741,7 @@ cat >/dev/null
         expected_data_uuid: Optional[str] = None,
         expected_rootfs_uuid: Optional[str] = None,
         storage_transaction_id: Optional[str] = None,
+        preseed_fresh: bool = False,
     ) -> dict[str, Any]:
         """Converge rootfs plus the one persistent, never-silently-replaced data image."""
         self.ensure_instance_lease()
@@ -2675,6 +2927,8 @@ cat >/dev/null
                     "storage_state_invalid",
                     "cannot refresh committed storage observations",
                 )
+            if preseed_fresh and state.get("source") == "fresh":
+                self._finalize_fresh_location_preseed()
             return {
                 "ok": True,
                 "volume": {"ok": True, "exists": True},
@@ -2946,6 +3200,7 @@ cat >/dev/null
                     "resource_conflict",
                     "created instance data volume identity is invalid",
                 )
+        fresh_seed: Optional[dict[str, str]] = None
         if state["source"] == "fresh":
             if (
                 pinned_data_uuid is not None
@@ -2956,6 +3211,27 @@ cat >/dev/null
                     "storage_identity_mismatch",
                     "pending fresh storage differs from the convergence journal pin",
                 )
+            seed_kwargs: dict[str, str] = {}
+            if preseed_fresh:
+                try:
+                    fresh_seed = self._prepare_fresh_data_seed()
+                except IdentityError as exc:
+                    return exc.as_dict()
+                if fresh_seed:
+                    seed_kwargs = {
+                        "seed_boot_id": fresh_seed.get("bootId", ""),
+                        "seed_statfs_fsid": fresh_seed.get("statfsFsid", ""),
+                        "seed_effective_json_b64": fresh_seed.get(
+                            "effectiveJsonB64", ""
+                        ),
+                        "seed_location_profile_b64": fresh_seed.get(
+                            "locationProfileB64", ""
+                        ),
+                        "seed_persist_props_b64": fresh_seed.get(
+                            "persistPropsB64", ""
+                        ),
+                        "seed_drm_id": fresh_seed.get("drmId", ""),
+                    }
             action = self._run_storage_image_action(
                 "initialize",
                 expected_uuid=str(state["filesystemUuid"]),
@@ -2963,6 +3239,7 @@ cat >/dev/null
                 expected_rootfs_uuid=str(
                     pinned_rootfs_uuid or state["rootfsFilesystemUuid"]
                 ),
+                **seed_kwargs,
             )
         elif state["source"] == "adopted":
             adopted = self._inspect_volume_image(volume)
@@ -3050,19 +3327,76 @@ cat >/dev/null
                 "storage_state_invalid",
                 "cannot commit instance storage transaction",
             )
+        if preseed_fresh and fresh_seed and fresh_seed.get("locationProfileB64"):
+            self._finalize_fresh_location_preseed()
         return {
             "ok": True,
             "volume": {"ok": True, "exists": True},
             "imageAction": action,
             "storage": public_storage_state(committed, healthy=True),
+            **(
+                {"bootSeedPrestaged": True}
+                if preseed_fresh and fresh_seed
+                else {}
+            ),
+        }
+
+    def resolve_gpu_plan(self) -> dict[str, Any]:
+        """Resolve the pinned redroid host/guest GPU mode without silently downgrading drm."""
+        mode = self.cfg.gpu_mode
+        requested_node = self.cfg.gpu_render_node
+        if mode == "guest" or (mode == "auto" and self.cfg.backend != "linux-docker"):
+            return {
+                "ok": True,
+                "mode": "guest",
+                "renderNode": "",
+                "devices": [],
+                "bootArgs": ["androidboot.redroid_gpu_mode=guest"],
+            }
+        host_nodes: list[str] = []
+        probe = self._engine_host_shell(
+            "set -eu; for node in /dev/dri/renderD*; do "
+            "[ -c \"$node\" ] && printf '%s\\n' \"$node\"; done",
+            timeout=10,
+        )
+        if probe.returncode == 0:
+            for line in str(probe.stdout or "").splitlines():
+                if re.fullmatch(r"/dev/dri/renderD(?:12[8-9]|1[3-9][0-9]|2[0-4][0-9]|25[0-5])", line):
+                    host_nodes.append(line)
+        if requested_node and requested_node not in host_nodes:
+            return {"ok": False, "error": "gpu_device_unavailable", "requestedNode": requested_node}
+        selected_node = requested_node or (host_nodes[0] if host_nodes else "")
+        if mode == "drm":
+            if not selected_node:
+                return {"ok": False, "error": "gpu_device_unavailable"}
+            resolved = "host"
+        elif mode == "auto" and self.cfg.backend == "linux-docker" and selected_node:
+            resolved = "host"
+        else:
+            resolved = "guest"
+        return {
+            "ok": True,
+            "mode": resolved,
+            "renderNode": selected_node if resolved == "host" else "",
+            "devices": ["/dev/dri:/dev/dri"] if resolved == "host" else [],
+            "bootArgs": [f"androidboot.redroid_gpu_mode={resolved}"]
+            + ([f"androidboot.redroid_gpu_node={selected_node}"] if selected_node and resolved == "host" else []),
         }
 
     def _android_boot_command(self) -> list[str]:
+        gpu = self.resolve_gpu_plan()
+        if gpu.get("ok") is not True:
+            raise InstanceError(
+                str(gpu.get("error") or "gpu_device_unavailable"),
+                "the requested GPU render node is not available on the engine host",
+            )
         return [
             "androidboot.redroid_width=1440",
             "androidboot.redroid_height=3120",
             "androidboot.redroid_dpi=560",
-            "androidboot.redroid_fps=120",
+            f"androidboot.redroid_fps={self.cfg.display_refresh_hz}",
+            f"androidboot.display_refresh={self.cfg.display_refresh_hz}",
+            *gpu["bootArgs"],
             "androidboot.hardware=raven",
             "androidboot.hardware.sku=G8V0U",
             f"service.adb.tcp.port={self.lease.android_adb_port}",
@@ -3070,6 +3404,29 @@ cat >/dev/null
             "androidboot.use_redroid_c2=1",
             "androidboot.mode=normal",
         ]
+
+    def _container_resource_args(self) -> list[str]:
+        gpu = self.resolve_gpu_plan()
+        if gpu.get("ok") is not True:
+            raise InstanceError(str(gpu.get("error") or "gpu_device_unavailable"))
+        cpu = format(self.cfg.cpus, ".3f").rstrip("0").rstrip(".")
+        return [
+            "--memory", f"{self.cfg.memory_mb}m",
+            "--cpus", cpu,
+            "--shm-size", f"{self.cfg.shm_size_mb}m",
+            "--pids-limit", str(self.cfg.pids_limit),
+            *(["--device", *gpu["devices"]] if gpu["devices"] else []),
+        ]
+
+    def _container_resource_identity(self) -> str:
+        return hashlib.sha256(json.dumps({
+            "gpu": self.resolve_gpu_plan(),
+            "displayRefreshHz": self.cfg.display_refresh_hz,
+            "memoryMb": self.cfg.memory_mb,
+            "cpus": self.cfg.cpus,
+            "shmSizeMb": self.cfg.shm_size_mb,
+            "pidsLimit": self.cfg.pids_limit,
+        }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def docker_create_command(self) -> list[str]:
         dns_args = [
@@ -3087,6 +3444,8 @@ cat >/dev/null
             *self._owner_label_args(),
             *self._google_label_args(),
             *self._runtime_image_label_args(),
+            "--label", f"dev.xenoid.resource_spec_sha256={self._container_resource_identity()}",
+            *self._container_resource_args(),
             "-p",
             f"127.0.0.1:{self.lease.host_adb_port}:{self.lease.android_adb_port}",
             "-v",
@@ -3456,6 +3815,8 @@ cat >/dev/null
             self._container_has_lease_owner(container)
             and image_identity.get("ok") is True
             and self._managed_container_labels_match(labels)
+            and isinstance(labels, dict)
+            and labels.get("dev.xenoid.resource_spec_sha256") == self._container_resource_identity()
             and config.get("Cmd") == self._android_boot_command()
             and host_config.get("AutoRemove") is False
             and host_config.get("Privileged") is True
@@ -3982,6 +4343,15 @@ cat >/dev/null
                 and container_id != expected_container_id
             ):
                 return {"ok": False, "error": "convergence_state_conflict"}
+            epoch = location_runtime_epoch(container_id)
+            pending = state["pending"]
+            phase = pending.get("phase")
+            if phase == "armed":
+                if pending.get("restartFromEpoch") == epoch:
+                    return {"ok": True, "armed": True, "runtimeEpoch": epoch}
+                return {"ok": True, "skipped": True, "runtimeEpoch": epoch}
+            if phase == "restarted":
+                return {"ok": True, "skipped": True, "runtimeEpoch": epoch}
             container_state = container.get("State")
             if (
                 not isinstance(container_state, Mapping)
@@ -4008,14 +4378,6 @@ cat >/dev/null
             ):
                 return {"ok": False, "error": "convergence_state_conflict"}
             epoch = location_runtime_epoch(container_id)
-            pending = state["pending"]
-            phase = pending.get("phase")
-            if phase == "armed":
-                if pending.get("restartFromEpoch") != epoch:
-                    return {"ok": False, "error": "convergence_state_conflict"}
-                return {"ok": True, "armed": True, "runtimeEpoch": epoch}
-            if phase == "restarted":
-                return {"ok": True, "skipped": True, "runtimeEpoch": epoch}
             bootstrap = self.reconcile_bootstrap(timeout=120.0)
             if bootstrap.get("ok") is not True:
                 return {
@@ -4044,6 +4406,7 @@ cat >/dev/null
                     "profileDigest": profile["identityDigest"],
                     "locationKey": profile["locationKey"],
                     "runtimeEpoch": epoch,
+                    "gnss": store.target_gnss(state),
                 }
             )
             if staged.get("ok") is not True:
@@ -4132,6 +4495,12 @@ cat >/dev/null
         interrupted delete can be retried.
         """
         self.ensure_instance_lease()
+        if not dry_run:
+            from .snapshots import SnapshotError, SnapshotStore
+            try:
+                SnapshotStore(self).assert_runtime_mutation_allowed(self)
+            except SnapshotError as exc:
+                return {"ok": False, "error": exc.code}
         if which("docker") is None:
             return {"ok": False, "error": "docker not found"}
         # docker inspect returning non-zero is indistinguishable between "no such
@@ -4236,6 +4605,19 @@ cat >/dev/null
                     result["network"]["removeStderr"] = (removed_network.stderr or "").strip()[-500:]
                     return result
             result["network"]["removed"] = True
+        from .snapshots import SnapshotError, SnapshotStore
+        try:
+            pruned = SnapshotStore(self).prune(keep=0)
+        except SnapshotError as exc:
+            result["ok"] = False
+            result["error"] = exc.code
+            return result
+        if isinstance(pruned, dict) and pruned.get("ok") is False:
+            result["ok"] = False
+            result["error"] = str(pruned.get("error") or "snapshot_prune_failed")
+            result["snapshots"] = pruned
+            return result
+        result["snapshots"] = pruned
         return result
 
 
@@ -4578,6 +4960,83 @@ cat >/dev/null
                     return match.group(1)
         return None
 
+    @staticmethod
+    def _parse_apksigner_verify_output(
+        stdout: str,
+        *,
+        target_sdk: int = 33,
+    ) -> tuple[Optional[str], bool, bool]:
+        """Parse apksigner verify stdout into (active_signer, v3_verified, has_targeted).
+
+        Rejects multi-signer v1/v2 APKs (multiple numbered Signer #N lines) and
+        ambiguous SDK-targeted signers for ``target_sdk``.
+        """
+        plain_signers: list[str] = []
+        targeted_signers: list[tuple[int, int, str]] = []
+        v3_verified = False
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if re.fullmatch(
+                r"Verified using v3(?:\.1)? scheme \(APK Signature Scheme v3(?:\.1)?\): true",
+                line,
+            ):
+                v3_verified = True
+                continue
+            plain_match = re.fullmatch(
+                r"Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})",
+                line,
+            )
+            if plain_match:
+                digest = plain_match.group(1).lower()
+                plain_signers.append(digest)
+                continue
+            targeted_match = re.fullmatch(
+                r"Signer \(minSdkVersion=(\d+), maxSdkVersion=(\d+)\) certificate SHA-256 digest: ([0-9a-fA-F]{64})",
+                line,
+            )
+            if targeted_match:
+                min_sdk = int(targeted_match.group(1))
+                max_sdk = int(targeted_match.group(2))
+                digest = targeted_match.group(3).lower()
+                targeted_signers.append((min_sdk, max_sdk, digest))
+        if targeted_signers:
+            if plain_signers:
+                return None, v3_verified, True
+            covering = [
+                digest
+                for min_sdk, max_sdk, digest in targeted_signers
+                if min_sdk <= target_sdk <= max_sdk
+            ]
+            if len(covering) != 1:
+                return None, v3_verified, True
+            return covering[0], True, True
+        if len(plain_signers) != 1:
+            return None, v3_verified, False
+        return plain_signers[0], v3_verified, False
+
+    @staticmethod
+    def _parse_apksigner_lineage_output(stdout: str) -> Optional[list[str]]:
+        """Parse apksigner lineage --print-certs output (oldest -> newest)."""
+        entries: list[tuple[int, str]] = []
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            match = re.fullmatch(
+                r"Signer #(\d+) in lineage certificate SHA-256 digest: ([0-9a-fA-F]{64})",
+                line,
+            )
+            if match:
+                entries.append((int(match.group(1)), match.group(2).lower()))
+        if not entries:
+            return None
+        expected_index = 1
+        lineage: list[str] = []
+        for index, digest in entries:
+            if index != expected_index or digest in lineage:
+                return None
+            lineage.append(digest)
+            expected_index += 1
+        return lineage
+
     def _apk_signer_history(self, apk_bytes: bytes) -> Optional[list[str]]:
         apksigner = which("apksigner")
         if apksigner is None:
@@ -4598,19 +5057,59 @@ cat >/dev/null
                 )
             except Exception:
                 return None
-        if proc.returncode != 0:
-            return None
-        history: list[str] = []
-        for line in proc.stdout.splitlines():
-            match = re.fullmatch(
-                r"Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})",
-                line.strip(),
+            if proc.returncode != 0:
+                return None
+            active_signer, v3_verified, has_targeted = self._parse_apksigner_verify_output(
+                str(proc.stdout or ""),
+                target_sdk=33,
             )
-            if match:
-                digest = match.group(1).lower()
-                if digest not in history:
-                    history.append(digest)
-        return history or None
+            if active_signer is None:
+                return None
+            if v3_verified:
+                try:
+                    lineage_proc = run(
+                        [apksigner, "lineage", "--in", str(apk_path), "--print-certs"],
+                        capture=True,
+                        timeout=120,
+                    )
+                except Exception:
+                    return None
+                if lineage_proc.returncode == 0:
+                    lineage = self._parse_apksigner_lineage_output(
+                        str(lineage_proc.stdout or "")
+                    )
+                    if not lineage or active_signer not in lineage:
+                        return None
+                    # A future SDK-targeted key can be in the valid lineage
+                    # without being Android 13's active signer yet.
+                    return lineage[:lineage.index(active_signer) + 1]
+                if has_targeted:
+                    # SDK-targeted (v3.1) rotation must carry a parseable lineage.
+                    return None
+            return [active_signer]
+
+    @staticmethod
+    def _signer_history_matches_lineage(
+        history: Optional[list[str]],
+        pinned_history: list[str],
+    ) -> Optional[str]:
+        """Validate chronological oldest->newest lineage anchored at pinned_history."""
+        if (
+            not isinstance(history, list)
+            or not history
+            or not pinned_history
+            or len(history) < len(pinned_history)
+            or len(history) != len(set(history))
+        ):
+            return None
+        if any(
+            not isinstance(item, str) or _SHA256_PATTERN.fullmatch(item) is None
+            for item in history
+        ):
+            return None
+        if history[: len(pinned_history)] != pinned_history:
+            return None
+        return history[-1]
 
     def _microg_component_record(
         self,
@@ -4686,17 +5185,140 @@ cat >/dev/null
             if apk_bytes is None:
                 return record
             history = self._apk_signer_history(apk_bytes)
-            if history is None or len(history) != 1:
+            active_signer = self._signer_history_matches_lineage(history, pinned_history)
+            if active_signer is None:
                 return record
-            # Android sets UPDATED_SYSTEM_APP only after validating this APK's
-            # signing lineage against the pinned factory package.  The current
-            # signer may therefore differ after a legitimate v3 key rotation;
-            # apksigner proves the update itself and PackageManager proves its
-            # compatibility with the immutable, content-verified factory APK.
-            record["signerSha256"] = history[0]
+            record["signerSha256"] = active_signer
         record["ok"] = True
         record["code"] = None
         return record
+
+    def rollback_google_play_store(self) -> dict[str, Any]:
+        """Uninstall any /data/app Play Store update to restore factory Phonesky."""
+        if self.cfg.google_services_provider != PROVIDER_MICROG:
+            return {
+                "ok": False,
+                "rolledBack": False,
+                "error": "google_services_rollback_unsupported",
+                "message": "Play Store rollback is supported only on microG instances",
+            }
+        try:
+            spec = self.google_runtime_spec("rollback-store", require_assets=False)
+        except GoogleServicesError as exc:
+            return {"ok": False, "rolledBack": False, "error": exc.code}
+        if spec is None or spec.provider != PROVIDER_MICROG:
+            return {
+                "ok": False,
+                "rolledBack": False,
+                "error": "google_services_rollback_unsupported",
+            }
+        container, error = self._owned_container_record()
+        state = container.get("State") if isinstance(container, Mapping) else None
+        if not isinstance(state, Mapping) or state.get("Running") is not True:
+            return {
+                "ok": False,
+                "rolledBack": False,
+                "error": "runtime_not_running",
+                "message": error or "owned Android runtime is not running",
+            }
+        play_store = spec.component("playStoreSeed")
+        package = str(play_store["package"])
+        factory_path = str(play_store["runtimePath"])
+        if self._device_file_sha256(factory_path) != play_store["sha256"]:
+            return {"ok": False, "rolledBack": False, "error": "google_services_store_factory_invalid"}
+        before = self._microg_component_record(spec, play_store)
+        before_path = str(before.get("codePath") or "")
+        if (
+            before.get("ok") is True
+            and before_path == factory_path
+            and before.get("updatedSystemApp") is not True
+        ):
+            return {
+                "ok": True,
+                "rolledBack": False,
+                "unchanged": True,
+                "package": package,
+                "codePath": before_path,
+                "versionCode": before.get("versionCode"),
+                "versionName": before.get("versionName"),
+                "signerSha256": before.get("signerSha256"),
+            }
+        if (
+            before.get("updatedSystemApp") is not True
+            and not before_path.startswith("/data/app/")
+        ):
+            return {
+                "ok": False,
+                "rolledBack": False,
+                "error": "google_services_store_rollback_not_applicable",
+                "package": package,
+                "codePath": before_path or None,
+            }
+        uninstalled = self.adb(["shell", "pm", "uninstall", package], timeout=60)
+        stdout = str(uninstalled.get("stdout") or "").strip()
+        if uninstalled.get("ok") is not True or "Success" not in stdout:
+            return {
+                "ok": False,
+                "rolledBack": False,
+                "error": "google_services_store_rollback_failed",
+                "package": package,
+            }
+        after = self._microg_component_record(spec, play_store)
+        if (
+            after.get("ok") is not True
+            or after.get("codePath") != factory_path
+            or after.get("updatedSystemApp") is True
+        ):
+            return {
+                "ok": False,
+                "rolledBack": False,
+                "error": "google_services_store_rollback_failed",
+                "package": package,
+                "codePath": after.get("codePath"),
+            }
+        return {
+            "ok": True,
+            "rolledBack": True,
+            "unchanged": False,
+            "package": package,
+            "codePath": after.get("codePath"),
+            "versionCode": after.get("versionCode"),
+            "versionName": after.get("versionName"),
+            "signerSha256": after.get("signerSha256"),
+        }
+
+    @staticmethod
+    def _should_auto_rollback_play_store(
+        spec: Optional[ReleaseSpec],
+        gate: Mapping[str, Any],
+    ) -> bool:
+        if spec is None or spec.provider != PROVIDER_MICROG or gate.get("ok") is True:
+            return False
+        components = gate.get("components")
+        checks = gate.get("checks")
+        if not isinstance(components, Mapping) or not isinstance(checks, Mapping):
+            return False
+        play_store = components.get("playStoreSeed")
+        if not isinstance(play_store, Mapping):
+            return False
+        code_path = str(play_store.get("codePath") or "")
+        if play_store.get("updatedSystemApp") is not True or not code_path.startswith("/data/app/"):
+            return False
+        components_failed = (
+            isinstance(checks.get("components"), Mapping)
+            and checks["components"].get("ok") is not True
+            and play_store.get("signerSha256") is None
+        )
+        launcher_failed = (
+            isinstance(checks.get("playStoreLauncher"), Mapping)
+            and checks["playStoreLauncher"].get("ok") is not True
+        )
+        stability_failed = (
+            isinstance(checks.get("processStability"), Mapping)
+            and checks["processStability"].get("ok") is not True
+            and checks["processStability"].get("code") == "google_services_store_process_unstable"
+        )
+        return bool(components_failed or launcher_failed or stability_failed)
 
     @staticmethod
     def _parse_exit_info(payload: str, packages: set[str]) -> Optional[list[dict[str, Any]]]:
@@ -5047,7 +5669,13 @@ cat >/dev/null
             stability = self._microg_process_stability(components, deadline, gms_process="com.google.android.gms")
         else:
             stability = {"ok": False, "code": "google_services_component_mismatch", "detail": "componentsUnavailable"}
-        checks["processStability"] = {"ok": stability.get("ok") is True, "code": stability.get("code")}
+        stability_detail = str(stability.get("detail") or "")
+        stability_code = (
+            "google_services_store_process_unstable"
+            if stability_detail.startswith("com.android.vending:") or stability_detail == "playStoreDormantInvalid"
+            else stability.get("code")
+        )
+        checks["processStability"] = {"ok": stability.get("ok") is True, "code": stability_code}
         store_state = stability.get("playStoreState")
         if isinstance(store_state, str) and components.get("playStoreSeed", {}).get("ok") is True:
             components["playStoreSeed"]["processState"] = store_state
@@ -5198,6 +5826,7 @@ cat >/dev/null
             expected_data_uuid=expected_data_uuid,
             expected_rootfs_uuid=expected_rootfs_uuid,
             storage_transaction_id=storage_transaction_id,
+            preseed_fresh=boot_seed_target is None,
         )
         if result.get("ok") is not True:
             return result
@@ -5958,6 +6587,12 @@ cat >/dev/null
                     "message": "a convergence journal is pending; resume it with ./xenoid up before low-level start",
                     "plan": plan,
                 }
+        if not dry_run:
+            from .snapshots import SnapshotError, SnapshotStore
+            try:
+                SnapshotStore(self).assert_runtime_mutation_allowed(self)
+            except SnapshotError as exc:
+                return {"ok": False, "error": exc.code, "plan": plan}
         try:
             selected_image = self.selected_runtime_image()
             plan["runtimeImage"] = selected_image
@@ -7014,6 +7649,124 @@ cat >/dev/null
         }
 
 
+    def observe_runtime_envelope(self) -> dict[str, Any]:
+        """Cheap inter-phase check of owned container record and StorageStateStore only."""
+        self.ensure_instance_lease()
+        storage_error: Optional[str] = None
+        try:
+            storage_state = StorageStateStore(self.context, self.lease).load()
+        except StorageError as exc:
+            storage_state = None
+            storage_error = exc.code
+        data_uuid, rootfs_uuid = self._committed_storage_uuids(storage_state)
+        container, container_error = self._owned_container_record()
+        ownership_valid = (
+            container is not None
+            or container_error == "instance container does not exist"
+        )
+        state = "absent"
+        container_id: Optional[str] = None
+        started_at: Optional[str] = None
+        integration_valid = True
+        if container is not None:
+            container_id = str(container.get("Id") or "") or None
+            runtime_state = container.get("State")
+            state = (
+                "running"
+                if isinstance(runtime_state, Mapping)
+                and runtime_state.get("Running") is True
+                else "stopped"
+            )
+            if isinstance(runtime_state, Mapping):
+                started_at = str(runtime_state.get("StartedAt") or "") or None
+            config = container.get("Config")
+            labels = config.get("Labels") if isinstance(config, Mapping) else None
+            integration_valid = self._managed_container_labels_match(labels)
+        elif container_error != "instance container does not exist":
+            ownership_valid = False
+            integration_valid = False
+        storage_valid = storage_error is None and (
+            (
+                isinstance(storage_state, Mapping)
+                and storage_state.get("state") == "committed"
+            )
+            or (storage_state is None and state == "absent")
+        )
+        return {
+            "schema": "dev.xenoid.runtime-envelope/v1",
+            "instanceId": self.context.instance_id,
+            "state": state,
+            "containerId": container_id,
+            "startedAt": started_at,
+            "ownershipValid": ownership_valid,
+            "integrationIdentityValid": integration_valid,
+            "storageValid": storage_valid,
+            "dataUuid": data_uuid,
+            "rootfsUuid": rootfs_uuid,
+            "storageState": (
+                str(storage_state.get("state"))
+                if isinstance(storage_state, Mapping)
+                and isinstance(storage_state.get("state"), str)
+                else None
+            ),
+            "storageError": storage_error,
+        }
+
+    def _instance_generated_frida_scripts(self) -> list[Path]:
+        """List only instance-owned generated-*.js Frida scripts (never custom scripts)."""
+        candidates: list[Path] = []
+        seen_dirs: set[Path] = set()
+        for base in (self.context.state_root, self.context.config_path.parent):
+            frida_dir = base / "frida"
+            try:
+                dir_info = frida_dir.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise InstanceError("inspection_host_cleanup_failed", "generated script directory is unreadable") from exc
+            if not stat.S_ISDIR(dir_info.st_mode) or stat.S_ISLNK(dir_info.st_mode):
+                continue
+            resolved_dir = frida_dir.resolve()
+            if resolved_dir in seen_dirs:
+                continue
+            seen_dirs.add(resolved_dir)
+            try:
+                entries = sorted(frida_dir.iterdir(), key=lambda item: item.name)
+            except OSError as exc:
+                raise InstanceError("inspection_host_cleanup_failed", "generated script directory is unreadable") from exc
+            for entry in entries:
+                if (
+                    not entry.name.startswith("generated-")
+                    or not entry.name.endswith(".js")
+                ):
+                    continue
+                try:
+                    info = entry.lstat()
+                except OSError as exc:
+                    raise InstanceError("inspection_host_cleanup_failed", "generated script state is unreadable") from exc
+                if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid():
+                    candidates.append(entry)
+        return candidates
+
+    def _cleanup_host_generated_frida_scripts(self) -> dict[str, Any]:
+        removed = 0
+        for path in self._instance_generated_frida_scripts():
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+                    continue
+                path.unlink()
+                removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return {
+                    "ok": False,
+                    "error": "inspection_host_cleanup_failed",
+                    "removedCount": removed,
+                }
+        return {"ok": True, "removedCount": removed}
+
     def observe_convergence(self, skip_build: bool = False) -> dict[str, Any]:
         """Return the single read-only snapshot consumed by the planner."""
         self.ensure_instance_lease()
@@ -7235,6 +7988,7 @@ cat >/dev/null
                     ),
                     "installedSha256": observed.get("sha256"),
                 }
+            inspection_status: Optional[dict[str, Any]] = None
             try:
                 client = self.daemon_client(timeout=3.0)
                 bootstrap = client.bootstrap_status(timeout=3.0)
@@ -7249,8 +8003,28 @@ cat >/dev/null
                     location_runtime_status = direct_location
                 if bootstrap.get("state") in {"ready", "degraded", "failed"}:
                     sentinel = self.data_sentinel(create=False)
+                try:
+                    inspection_status = client.inspection_status(timeout=3.0)
+                except Exception:
+                    inspection_status = None
             except Exception:
                 bootstrap = None
+            host_generated_frida = bool(self._instance_generated_frida_scripts())
+            inspection_dirty = bool(
+                host_generated_frida
+                or not isinstance(inspection_status, Mapping)
+                or inspection_status.get("ok") is not True
+                or inspection_status.get("inspectionClean") is not True
+            )
+            if inspection_dirty:
+                if daemon_component.get("state") == "matching":
+                    daemon_component["state"] = "pending"
+                daemon_component["inspectionClean"] = False
+                if isinstance(inspection_status, Mapping):
+                    daemon_component["inspection"] = dict(inspection_status)
+            elif isinstance(inspection_status, Mapping):
+                daemon_component["inspectionClean"] = True
+                daemon_component["inspection"] = dict(inspection_status)
             try:
                 proxy_engine = self._proxy_root_json("status")
             except Exception:
@@ -7354,6 +8128,17 @@ cat >/dev/null
             and control_plane_record.get("containerId") == container_id
             and control_plane_record.get("startedAt") == started_at
         )
+        try:
+            legacy_record = self._legacy_engine_record()
+        except StorageError:
+            legacy_record = {"invalid": "true"}
+        fresh_preseed_eligible = bool(
+            state == "absent"
+            and storage_state is None
+            and legacy_record is None
+            and volume is None
+            and self._canonical_fingerprint_profile() is not None
+        )
         return {
             "schema": "dev.xenoid.convergence-observation/v1",
             "instanceId": self.context.instance_id,
@@ -7401,7 +8186,11 @@ cat >/dev/null
                 "imageBootInputSha256": image_boot,
                 "dataUuid": data_uuid,
                 "rootfsUuid": rootfs_uuid,
-                "bootSeedRequired": identity.get("initialized") is not True,
+                "bootSeedRequired": (
+                    identity.get("initialized") is not True
+                    and not fresh_preseed_eligible
+                ),
+                "freshPreseedEligible": fresh_preseed_eligible,
                 "adb": adb_observation,
                 "boot": boot_observation,
                 "storageSentinel": sentinel,
@@ -8296,11 +9085,29 @@ cat >/dev/null
                     observation.get("selectedImageRecord") or {}
                 ).get("inputSha256"),
             },
+            "location": {
+                "state": components["location"].get("state"),
+                "country": (
+                    components["location"]["host"].get("activeCountry")
+                    or components["location"]["host"].get("desiredCountry")
+                    if isinstance(components["location"].get("host"), Mapping)
+                    else None
+                ),
+            },
+            "proxy": {
+                "state": components["proxy"].get("state"),
+                "enabled": components["proxy"].get("enabled"),
+                "healthy": (
+                    components["proxy"].get("state") == "matching"
+                    if components["proxy"].get("enabled") is True
+                    else None
+                ),
+            },
             "protection": components["protection"],
             "observationSchema": observation.get("schema"),
         }
 
-    def adb(self, args: list[str], timeout: Optional[float] = None) -> dict[str, Any]:
+    def adb(self, args: list[str], timeout: Optional[float] = None, output_limit: Optional[int] = None) -> dict[str, Any]:
         adb_bin = which("adb")
         if adb_bin is None:
             return {"ok": False, "error": "adb not found"}
@@ -8325,7 +9132,7 @@ cat >/dev/null
         else:
             cmd = [adb_bin, "-s", self.adb_target, *args]
         try:
-            proc = run(cmd, timeout=15 if timeout is None else timeout)
+            proc = run(cmd, timeout=15 if timeout is None else timeout, output_limit=output_limit)
         except Exception as e:
             return {"ok": False, "error": str(e), "command": cmd}
         stdout = proc.stdout
@@ -8337,7 +9144,16 @@ cat >/dev/null
                 or line.partition("\t")[0].strip() == self.adb_target
             ]
             stdout = "\n".join(lines) + ("\n" if lines else "")
-        return {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": stdout, "stderr": proc.stderr, "command": cmd}
+        result: dict[str, Any] = {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": stdout, "stderr": proc.stderr, "command": cmd}
+        if output_limit is not None:
+            result["state"] = getattr(proc, "xenoid_state", "failed")
+            result["outputLimit"] = output_limit
+            result["stdoutTruncated"] = bool(getattr(proc, "xenoid_stdout_truncated", False))
+            result["stderrTruncated"] = bool(getattr(proc, "xenoid_stderr_truncated", False))
+            error_code = getattr(proc, "xenoid_error_code", None)
+            if error_code:
+                result["errorCode"] = error_code
+        return result
 
     def adb_disconnect(self) -> dict[str, Any]:
         """Drop only this instance's transport before reconnecting a new container."""
@@ -9725,7 +10541,11 @@ cat >/dev/null
             result["errorCode"] = error_code
         if not control_ready:
             root_error = root.get("errorCode") if isinstance(root, dict) else None
-            code = root_error if isinstance(root_error, str) else "rootd_unavailable"
+            code = (
+                error_code if isinstance(error_code, str)
+                else root_error if isinstance(root_error, str)
+                else "rootd_unavailable"
+            )
             result["code"] = code
             result["error"] = code
         return result
@@ -10607,11 +11427,15 @@ cat >/dev/null
                 output,
             )
         except (GoogleServicesError, InstanceError, OSError, RuntimeError, ValueError) as exc:
-            return {
+            result = {
                 "ok": False,
                 "error": getattr(exc, "code", "runtime_context_generation_failed"),
                 "message": str(exc),
             }
+            destination = getattr(exc, "payload_destination", None)
+            if destination:
+                result["payloadDestination"] = destination
+            return result
         return {
             "ok": True,
             **context,
@@ -10628,115 +11452,425 @@ cat >/dev/null
         """Converge rootfs while preserving the committed instance data image."""
         return self.ensure_instance_storage()
 
-    def make_ota_bundle(self, version: str = "0.1.0") -> dict[str, Any]:
+    def make_ota_bundle(
+        self, version: Optional[str] = None, *, channel: str = "stable",
+        min_runtime_schema: int = 1, signing_key: Optional[str] = None,
+    ) -> dict[str, Any]:
+        from . import __version__, ota
+
         try:
-            version = validate_release_version(version)
+            version = validate_release_version(__version__ if version is None else version)
         except ValueError:
-            return {
-                "ok": False,
-                "code": "release_version_invalid",
-                "error": "release_version_invalid",
-            }
-        script = self.context.project_root / "scripts" / "make-ota-bundle.sh"
-        output_root = self.context.state_root / "ota" / "bundles"
+            return {"ok": False, "code": "release_version_invalid", "error": "release_version_invalid"}
+        try:
+            ota.validate_ota_channel(channel)
+        except ota.OtaVerificationError:
+            return {"ok": False, "code": "ota_channel_invalid", "error": "ota_channel_invalid"}
+        if type(min_runtime_schema) is not int or not 1 <= min_runtime_schema <= ota.MAX_RUNTIME_SCHEMA:
+            return {"ok": False, "code": "ota_runtime_schema_invalid", "error": "ota_runtime_schema_invalid"}
+        try:
+            with self.instance_operation_lock():
+                return self._ota_make_locked(version, channel, min_runtime_schema, signing_key)
+        except (ota.OtaVerificationError, InstanceError, OSError, RuntimeError) as exc:
+            code = getattr(exc, "code", "ota_bundle_creation_failed")
+            return {"ok": False, "code": code, "error": code}
+
+    def _ota_make_locked(
+        self, version: str, channel: str, min_runtime_schema: int, signing_key: Optional[str],
+    ) -> dict[str, Any]:
+        from . import ota
+
         env = self.docker_env()
-        env["XENOID_STATE_ROOT"] = str(self.context.state_root)
-        env["XENOID_OTA_OUTPUT_DIR"] = str(output_root)
-        env["XENOID_ARTIFACT_ROOT"] = str(
-            self._artifact_consumer_root(
-                ("daemon", "input", "hide", "profile", "netctl")
-            )
+        env["XENOID_OTA_OUTPUT_ROOT"] = str(self.context.state_root / "ota" / "bundles")
+        env["XENOID_ARTIFACT_ROOT"] = str(self._artifact_consumer_root(ota.OTA_TARGET_ORDER))
+        if signing_key is not None:
+            env.pop(ota.OTA_SIGNING_KEY_FILE_ENV, None)
+            env[ota.OTA_SIGNING_KEY_ENV] = signing_key
+        seed = ota.load_signing_key_from_env(env)
+        public_key = base64.b64encode(ota.ed25519_public_key_from_seed(seed)).decode("ascii") if seed else None
+        proc = run([
+            str(self.context.project_root / "scripts/make-ota-bundle.sh"), version,
+            "--channel", channel, "--min-runtime-schema", str(min_runtime_schema),
+        ], env=env)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {"ok": False, "error": "ota_bundle_creation_failed", "returncode": proc.returncode}
+        bundle = Path(proc.stdout.strip().splitlines()[-1])
+        verified = ota.verify_ota_bundle(
+            bundle, pubkey_b64=public_key, require_signature=seed is not None,
+            current_runtime_schema=min_runtime_schema, require_all_targets=True, check_sensitive=True,
         )
-        proc = run([str(script), version], env=env)
-        bundle: Optional[str] = None
-        error: Optional[str] = None
-        if proc.returncode == 0 and proc.stdout.strip():
-            source = Path(proc.stdout.strip().splitlines()[-1]).expanduser().resolve()
-            try:
-                if not source.is_file():
-                    raise OSError("OTA builder returned no bundle")
-                output_root.mkdir(parents=True, exist_ok=True)
-                destination = output_root / source.name
-                temporary = output_root / f".{source.name}.{secrets.token_hex(8)}.tmp"
-                shutil.copy2(source, temporary)
-                temporary.replace(destination)
-                bundle = str(destination)
-            except OSError:
-                error = "failed to persist instance OTA bundle"
-        ok = proc.returncode == 0 and bundle is not None
+        if (verified["version"], verified["channel"], verified["minRuntimeSchema"]) != (version, channel, min_runtime_schema):
+            raise ota.OtaVerificationError("ota_bundle_creation_failed", "Builder manifest differs from requested release")
+        self._ota_fsync_host(bundle)
         return {
-            "ok": ok,
-            "returncode": proc.returncode,
-            "stdout": proc.stdout.strip(),
-            "stderr": proc.stderr.strip(),
-            "bundle": bundle,
-            **({} if error is None else {"error": error}),
+            "ok": True, "bundle": str(bundle), "version": version, "channel": channel,
+            "minRuntimeSchema": min_runtime_schema, "sha256": verified["bundleSha256"],
+            "signatureVerified": verified["signatureVerified"],
         }
 
-    def apply_ota_bundle(self, bundle_path: str) -> dict[str, Any]:
-        bundle = Path(bundle_path).expanduser().resolve()
-        if not bundle.exists():
-            return {"ok": False, "error": f"OTA bundle not found: {bundle}"}
-        work = (self.context.state_root / "ota" / "staged").resolve()
-        if work.exists():
-            shutil.rmtree(work)
-        work.mkdir(parents=True, exist_ok=True)
+    def apply_ota_bundle(
+        self, bundle_path: str, *, pubkey_b64: Optional[str] = None,
+        require_signature: bool = False, current_runtime_schema: Optional[int] = None,
+    ) -> dict[str, Any]:
+        from . import ota
+        # An empty CLI key must not silently disable an operator-configured trust key.
+        pubkey_b64 = pubkey_b64 or os.environ.get(ota.OTA_PUBKEY_ENV)
+
         try:
-            with tarfile.open(bundle, "r:gz") as tf:
-                import os
-                for member in tf.getmembers():
-                    target = (work / member.name).resolve()
-                    if os.path.commonpath([str(work), str(target)]) != str(work):
-                        return {"ok": False, "error": f"unsafe tar member: {member.name}"}
-                tf.extractall(work)
-            roots = [p for p in work.iterdir() if p.is_dir()]
-            if not roots:
-                return {"ok": False, "error": "bundle has no root directory"}
-            root = roots[0]
-            manifest_path = root / "manifest.json"
-            manifest = json.loads(manifest_path.read_text())
-            payloads = manifest.get("payloads", {})
-            results: dict[str, Any] = {"ok": True, "bundle": str(bundle), "manifest": manifest, "steps": {}}
-            daemon_info = payloads.get("daemonApk")
-            if daemon_info:
-                apk = root / daemon_info["path"]
-                results["steps"]["daemonInstall"] = self.install_daemon(str(apk))
-                results["steps"]["daemonBootstrap"] = (
-                    self.reconcile_bootstrap()
-                    if results["steps"]["daemonInstall"].get("ok") is True
-                    else {"ok": False, "error": "daemon_install_failed"}
+            with self.instance_operation_lock():
+                return self._ota_apply_locked(
+                    Path(bundle_path).expanduser(), pubkey_b64, require_signature, current_runtime_schema,
                 )
-                results["steps"]["proxyConverged"] = (
-                    self.reconcile_proxy_desired()
-                    if results["steps"]["daemonBootstrap"].get("controlReady") is True
-                    else {"ok": False, "error": "daemon_unreachable"}
+        except (ota.OtaVerificationError, InstanceError, OSError) as exc:
+            code = getattr(exc, "code", "ota_install_failed")
+            return {"ok": False, "code": code, "error": code}
+
+    @staticmethod
+    def _ota_require(result: Mapping[str, Any], code: str) -> None:
+        from .ota import OtaVerificationError
+
+        if result.get("ok") is not True:
+            raise OtaVerificationError(code, code)
+
+    @staticmethod
+    def _ota_fsync_host(path: Path) -> None:
+        for target in (path, path.parent):
+            descriptor = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+    def _ota_shell(self, command: str, code: str) -> Mapping[str, Any]:
+        result = self.docker_exec(["sh", "-c", "set -eu; " + command], timeout=120)
+        self._ota_require(result, code)
+        return result
+
+    def _ota_copy(self, source: str, destination: str) -> None:
+        # Docker copies as container root, unlike adbd's unprivileged shell UID.
+        copied = run([*self.docker_base_cmd(), "cp", source, destination], env=self.docker_env(), timeout=120)
+        self._ota_require({"ok": copied.returncode == 0}, "ota_copy_failed")
+
+    def _ota_upload_file(self, local: str, remote: str) -> None:
+        owned, _ = self._owned_container_record()
+        self._ota_require({"ok": isinstance(owned, Mapping)}, "ota_runtime_identity_invalid")
+        self._ota_copy(local, str(owned["Id"]) + ":" + remote)
+
+    def _ota_same_identity(self, actual: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+        return actual.get("ok") is True and all(actual.get(key) == expected.get(key) for key in ("sha256", "size"))
+
+    def _ota_snapshot_file(
+        self, remote: str, backup_remote: str, backup_local: Path,
+    ) -> dict[str, Any]:
+        quoted = shlex.quote(remote)
+        probe = self._ota_shell(
+            f"test ! -L {quoted}; if [ -e {quoted} ]; then test -f {quoted}; "
+            f"printf present; else printf absent; fi", "ota_backup_failed",
+        )
+        present = str(probe.get("stdout") or "").strip()
+        if present == "absent":
+            return {"present": False, "remotePath": remote}
+        if present != "present":
+            self._ota_require({"ok": False}, "ota_backup_failed")
+        identity = self._remote_file_identity(remote, require_arm64_elf=False)
+        self._ota_require(identity, "ota_backup_failed")
+        backup = shlex.quote(backup_remote)
+        self._ota_shell(
+            f"test ! -e {backup}; cp -p {quoted} {backup}; chmod 600 {backup}; sync",
+            "ota_backup_failed",
+        )
+        copied = self._remote_file_identity(backup_remote, require_arm64_elf=False)
+        if not self._ota_same_identity(copied, identity):
+            self._ota_require({"ok": False}, "ota_backup_digest_mismatch")
+        owned, _ = self._owned_container_record()
+        self._ota_require({"ok": isinstance(owned, Mapping)}, "ota_runtime_identity_invalid")
+        self._ota_copy(str(owned["Id"]) + ":" + backup_remote, str(backup_local))
+        backup_local.chmod(0o600)
+        if not self._ota_same_identity(self._local_deploy_identity(backup_local, require_arm64_elf=False), identity):
+            self._ota_require({"ok": False}, "ota_backup_digest_mismatch")
+        self._ota_fsync_host(backup_local)
+        return {"present": True, "remotePath": remote, "localPath": str(backup_local), **identity}
+
+    def _ota_replace_file(self, staged: str, remote: str, mode: int) -> None:
+        source, destination = shlex.quote(staged), shlex.quote(remote)
+        parent = shlex.quote(str(Path(remote).parent))
+        self._ota_shell(
+            f"test ! -L {parent}; mkdir -p {parent}; test ! -L {destination}; "
+            f"test -f {source}; test ! -L {source}; chown 0:0 {source}; "
+            f"chmod {mode:04o} {source}; sync; mv -f {source} {destination}; sync",
+            "ota_replace_failed",
+        )
+
+    def _ota_stop_rootd(self) -> None:
+        deadline = time.monotonic() + 15.0
+        owned, state = self._rootd_owned_process(deadline=deadline)
+        if owned is not None:
+            if not self._terminate_rootd_process(owned, deadline=deadline):
+                self._ota_require({"ok": False}, "ota_rootd_stop_failed")
+        elif state not in {"absent", "stale"}:
+            self._ota_require({"ok": False}, "ota_rootd_identity_invalid")
+        self._ota_shell(f"rm -f {shlex.quote(_ROOTD_PROCESS_RECORD)}; sync", "ota_rootd_stop_failed")
+
+    def _ota_start_rootd(self, container_id: str, digest: str) -> None:
+        deadline = time.monotonic() + 30.0
+        client = self.daemon_client(timeout=5.0)
+        owned, state = self._rootd_owned_process(deadline=deadline)
+        if owned is not None and owned.get("digest") == digest:
+            if self._rootd_authentication(client, deadline=deadline) == "ok":
+                return
+        self._ota_stop_rootd()
+        if self._rootd_remote_digest(_ROOTD_REMOTE_PATH, deadline=deadline) != digest:
+            self._ota_require({"ok": False}, "ota_rootd_digest_mismatch")
+        token = client.read_private_token(force=True, timeout=5.0)
+        if token is None or not self._launch_rootd_with_token(container_id, token, 10.0):
+            self._ota_require({"ok": False}, "ota_rootd_start_failed")
+        while time.monotonic() < deadline:
+            owned, state = self._rootd_owned_process(deadline=deadline)
+            if owned is not None and owned.get("digest") == digest:
+                if self._rootd_authentication(client, deadline=deadline) == "ok":
+                    return
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        self._ota_require({"ok": False}, "ota_rootd_start_failed")
+
+    def _ota_bootstrap(self, container_id: str, rootd_digest: str) -> None:
+        # The ordinary bootstrap selects host artifacts; OTA must retain its verified rootd.
+        self._ota_require(self.wait_daemon_transport(30.0), "ota_daemon_transport_failed")
+        self._ota_require(self.ensure_daemon_runtime_permissions(), "ota_daemon_permissions_failed")
+        self._ota_start_rootd(container_id, rootd_digest)
+        deadline = time.monotonic() + 120.0
+        epoch = self._daemon_runtime_epoch(deadline=deadline)
+        if epoch is None:
+            self._ota_require({"ok": False}, "ota_runtime_epoch_unavailable")
+        client = self.daemon_client(timeout=5.0)
+        status = client.bootstrap_reconcile(self.context.instance_id, epoch, BOOTSTRAP_WORKER_TIMEOUT_MS)
+        generation = status.get("generation")
+        if type(generation) is not int or generation <= 0:
+            self._ota_require({"ok": False}, "ota_bootstrap_failed")
+        try:
+            while time.monotonic() < deadline:
+                if status.get("runtimeEpoch") != epoch or status.get("generation") != generation:
+                    self._ota_require({"ok": False}, "ota_bootstrap_generation_conflict")
+                if status.get("state") in {"ready", "degraded", "failed"}:
+                    self._ota_require(self._bootstrap_terminal_result(status), "ota_bootstrap_failed")
+                    return
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+                status = client.bootstrap_status(timeout=min(5.0, max(0.001, deadline - time.monotonic())))
+            self._ota_require({"ok": False}, "ota_bootstrap_timeout")
+        finally:
+            if status.get("state") not in {"ready", "degraded", "failed"}:
+                client.bootstrap_cancel(generation, timeout=2.0)
+
+    def _ota_reconcile_runtime(self, container_id: str, rootd_digest: str) -> None:
+        self._ota_bootstrap(container_id, rootd_digest)
+        self._ota_require(self._cleanup_host_generated_frida_scripts(), "ota_inspection_cleanup_failed")
+        client = self.daemon_client(timeout=10.0)
+        inspection = client.inspection_status(timeout=10.0)
+        self._ota_require(inspection, "ota_inspection_status_failed")
+        if any(inspection.get(key) is True for key in ("processesActive", "artifactsPresent", "caOverlayPresent")):
+            self._ota_require(client.frida_stop(), "ota_inspection_cleanup_failed")
+            inspection = client.inspection_status(timeout=10.0)
+            self._ota_require(inspection, "ota_inspection_status_failed")
+        if inspection.get("restartRequired") is True:
+            self._ota_require(self.quiesce_owned_container(expected_container_id=container_id), "ota_restart_stop_failed")
+            self._ota_require(self.start_owned_container(expected_container_id=container_id, wait=True), "ota_restart_start_failed")
+            self._ota_bootstrap(container_id, rootd_digest)
+            inspection = self.daemon_client(timeout=10.0).inspection_status(timeout=10.0)
+        if inspection.get("ok") is not True or inspection.get("inspectionClean") is not True:
+            self._ota_require({"ok": False}, "inspection_artifacts_present")
+        sentinel = self.data_sentinel(create=False)
+        if sentinel.get("ok") is not True:
+            self._ota_require(self.data_sentinel(create=True), "storage_sentinel_create_failed")
+            sentinel = self.data_sentinel(create=False)
+        self._ota_require(sentinel, "storage_sentinel_unverified")
+        self._ota_require(self.record_control_plane_ready(), "ota_control_plane_record_failed")
+        self._ota_require(self.reconcile_proxy_desired(), "ota_proxy_reconcile_failed")
+
+    def _ota_apply_locked(
+        self, bundle: Path, pubkey_b64: Optional[str], require_signature: bool,
+        current_runtime_schema: Optional[int],
+    ) -> dict[str, Any]:
+        from . import ota
+        from .live_observe import LiveAcceptance
+
+        # Verify before interacting with the guest; keep symlink checks on the supplied path.
+        verified = ota.verify_ota_bundle(
+            bundle, pubkey_b64=pubkey_b64, require_signature=require_signature,
+            current_runtime_schema=ota.MAX_RUNTIME_SCHEMA, check_sensitive=True,
+        )
+        container, _ = self._owned_container_record()
+        if not isinstance(container, Mapping) or container.get("State", {}).get("Running") is not True:
+            raise ota.OtaVerificationError("ota_runtime_not_running", "OTA requires an owned running runtime")
+        container_id = str(container.get("Id") or "")
+        if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
+            raise ota.OtaVerificationError("ota_runtime_identity_invalid", "Invalid runtime identity")
+        labels = container.get("Config", {}).get("Labels") or {}
+        schema_raw = labels.get(_RUNTIME_SCHEMA_LABEL, "1") if current_runtime_schema is None else current_runtime_schema
+        if isinstance(schema_raw, str) and re.fullmatch(r"[1-9][0-9]{0,3}", schema_raw):
+            schema_raw = int(schema_raw)
+        ota.validate_ota_manifest(verified["manifest"], current_runtime_schema=schema_raw)
+        rootd_before = self._remote_file_identity(_ROOTD_REMOTE_PATH, require_arm64_elf=True)
+        self._ota_require(rootd_before, "ota_rootd_identity_invalid")
+        txn = secrets.token_hex(12)
+        work_root = self.context.state_root / "ota" / "transactions"
+        work_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if any(work_root.glob("*/transaction.json")):
+            raise ota.OtaVerificationError("ota_recovery_required", "A previous OTA transaction requires recovery")
+        work = Path(tempfile.mkdtemp(prefix=txn + "-", dir=work_root))
+        plan: dict[str, Any] = {}
+        backups: dict[str, dict[str, Any]] = {}
+        attempted: list[str] = []
+        staging_created = False
+        preserve_recovery = False
+        interrupted: Optional[BaseException] = None
+        result: dict[str, Any] = {"ok": False, "txnId": txn, "version": verified["version"], "steps": {}}
+        try:
+            extracted = ota.extract_verified_bundle(
+                bundle, work / "payloads", pubkey_b64=pubkey_b64,
+                require_signature=require_signature, current_runtime_schema=schema_raw, check_sensitive=True,
+            )
+            plan = ota.build_ota_apply_plan(extracted, txn_id=txn)
+            for step in plan["applySteps"]:
+                identity = self._local_deploy_identity(Path(step["localPath"]), require_arm64_elf=step["target"] != "daemon")
+                if not self._ota_same_identity(identity, step):
+                    raise ota.OtaVerificationError("ota_payload_architecture_invalid", "Invalid payload architecture or identity")
+            staging_created = True
+            stage, backup = shlex.quote(plan["stagingDir"]), shlex.quote(plan["backupDir"])
+            self._ota_shell(
+                f"test ! -L /data/local/tmp; test ! -e {stage}; mkdir {stage}; "
+                f"chmod 700 {stage}; chown 0:0 {stage}; mkdir {backup}; chmod 700 {backup}; sync",
+                "ota_staging_failed",
+            )
+            for step in plan["applySteps"]:
+                self._ota_upload_file(step["localPath"], step["stagedRemotePath"])
+                staged = self._remote_file_identity(step["stagedRemotePath"], require_arm64_elf=step["target"] != "daemon")
+                if not self._ota_same_identity(staged, step):
+                    raise ota.OtaVerificationError("ota_upload_digest_mismatch", "Staged payload differs")
+            # Snapshot all targets and daemon OTA state before the first live mutation.
+            for step in plan["applySteps"]:
+                remote = step.get("remotePath")
+                if step["target"] == "daemon":
+                    package = self.adb(["shell", "pm", "path", "dev.xenoid.daemon"], timeout=15)
+                    self._ota_require(package, "ota_daemon_backup_failed")
+                    paths = [line[8:].strip() for line in str(package.get("stdout") or "").splitlines() if line.startswith("package:/")]
+                    if len(paths) != 1 or not paths[0].startswith(("/data/app/", "/system/", "/product/")):
+                        raise ota.OtaVerificationError("ota_daemon_backup_failed", "Installed APK identity unavailable")
+                    remote = paths[0]
+                backups[step["target"]] = self._ota_snapshot_file(remote, step["backupRemotePath"], work / (step["target"] + ".backup"))
+                if step["target"] == "daemon" and not backups["daemon"]["present"]:
+                    raise ota.OtaVerificationError("ota_daemon_backup_failed", "Installed APK missing")
+            for name in ("manifest.json", "state.json", "pubkey.b64"):
+                backups[name] = self._ota_snapshot_file(
+                    "/data/local/tmp/xenoid-ota/" + name, plan["backupDir"] + "/" + name,
+                    work / (name + ".backup"),
                 )
-                if results["steps"]["proxyConverged"].get("ok") is not True:
-                    self._discard_pending_proxy_restore()
-            helper_info = payloads.get("inputHelper")
-            if helper_info:
-                helper = root / helper_info["path"]
-                results["steps"]["inputDeploy"] = self.deploy_input_helper(str(helper), helper_info.get("remotePath", "/data/local/tmp/xenoid-input"))
-            hide_info = payloads.get("hideHelper")
-            if hide_info:
-                helper = root / hide_info["path"]
-                results["steps"]["hideDeploy"] = self.deploy_hide_helper(str(helper), hide_info.get("remotePath", "/data/local/tmp/xenoid-hide-helper"))
-            profile_info = payloads.get("profileHelper")
-            if profile_info:
-                helper = root / profile_info["path"]
-                results["steps"]["profileDeploy"] = self.deploy_profile_helper(str(helper), profile_info.get("remotePath", "/data/local/tmp/xenoid-profile-helper"))
-            netctl_info = payloads.get("netctlHelper")
-            if netctl_info:
-                helper = root / netctl_info["path"]
-                results["steps"]["netctlDeploy"] = self.deploy_netctl_helper(str(helper), netctl_info.get("remotePath", "/data/local/tmp/xenoid-netctl"))
-            frida_scripts = payloads.get("fridaScripts")
-            if frida_scripts:
-                scripts = root / frida_scripts["path"]
-                results["steps"]["fridaScriptsDeploy"] = self.deploy_frida_scripts(str(scripts), frida_scripts.get("remotePath", "/data/local/tmp/xenoid-frida"))
-            results["ok"] = all(not isinstance(v, dict) or v.get("ok", True) for v in results["steps"].values())
-            return results
-        except Exception as e:
-            return {"ok": False, "error": str(e), "bundle": str(bundle)}
+            journal = work / "transaction.json"
+            def persist(phase: str) -> None:
+                temporary = work / ".transaction.tmp"
+                temporary.write_text(json.dumps({
+                    "schema": "dev.xenoid.ota-transaction/v1", "containerId": container_id,
+                    "phase": phase, "plan": plan, "backups": backups, "attempted": attempted,
+                }, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii")
+                temporary.chmod(0o600)
+                self._ota_fsync_host(temporary)
+                temporary.replace(journal)
+                self._ota_fsync_host(journal)
+            persist("backed_up")
+            for step in plan["applySteps"]:
+                name = step["target"]
+                attempted.append(name)
+                persist("applying")
+                if name == "daemon":
+                    installed = self.install_daemon(step["localPath"])
+                    self._ota_require(installed, "ota_daemon_install_failed")
+                else:
+                    if name == "rootd":
+                        self._ota_stop_rootd()
+                    self._ota_replace_file(step["stagedRemotePath"], step["remotePath"], int(step["mode"], 8))
+                    actual = self._remote_file_identity(step["remotePath"], require_arm64_elf=True)
+                    if not self._ota_same_identity(actual, step) or actual.get("mode") != int(step["mode"], 8):
+                        raise ota.OtaVerificationError("ota_install_digest_mismatch", "Installed payload differs")
+                result["steps"][name] = {"ok": True, "sha256": step["sha256"]}
+            rootd_digest = extracted["targets"].get("rootd", rootd_before)["sha256"]
+            self._ota_reconcile_runtime(container_id, rootd_digest)
+            # Publish the same verified canonical manifest used by the host.
+            for name in ("manifest.json", "pubkey.b64"):
+                attempted.append(name)
+                persist("publishing")
+                local = work / name
+                if name == "manifest.json":
+                    local.write_bytes(ota.canonical_manifest_bytes(extracted["manifest"]) + b"\n")
+                else:
+                    effective_key = pubkey_b64 if pubkey_b64 is not None else os.environ.get(ota.OTA_PUBKEY_ENV)
+                    if not effective_key:
+                        self._ota_shell("rm -f /data/local/tmp/xenoid-ota/pubkey.b64; sync", "ota_state_publish_failed")
+                        continue
+                    local.write_text(base64.b64encode(ota.parse_ed25519_public_key(effective_key)).decode("ascii") + "\n", encoding="ascii")
+                staged = plan["stagingDir"] + "/" + name
+                self._ota_upload_file(str(local), staged)
+                self._ota_replace_file(staged, "/data/local/tmp/xenoid-ota/" + name, 0o644)
+            attempted.append("state.json")
+            persist("accepting")
+            self._ota_require(self.daemon_client(timeout=30.0).ota_apply(extracted["channel"]), "ota_state_apply_failed")
+            acceptance = LiveAcceptance(self).observe(self, {"containerId": container_id}, "ota", time.monotonic() + 300.0, None)
+            result["acceptance"] = acceptance
+            self._ota_require(acceptance, "ota_live_acceptance_failed")
+            persist("committed")
+            result.update(ok=True, signatureVerified=extracted["signatureVerified"], sha256=extracted["bundleSha256"])
+        except BaseException as exc:
+            # Transaction rollback also runs on cancellation and unexpected execution errors.
+            if not isinstance(exc, (ota.OtaVerificationError, InstanceError, OSError, RuntimeError)):
+                interrupted = exc
+            code = getattr(exc, "code", "ota_install_failed")
+            result.update(error=code, code=code)
+            if attempted:
+                failures: list[str] = []
+                for name in reversed(attempted):
+                    try:
+                        old = backups[name]
+                        if name == "rootd":
+                            self._ota_stop_rootd()
+                        if name == "daemon":
+                            self._ota_require(self.adb(["install", "-r", "-d", old["localPath"]], timeout=120), "ota_daemon_rollback_failed")
+                            self._ota_require(self.adb(["shell", "am", "force-stop", "dev.xenoid.daemon"], timeout=15), "ota_daemon_rollback_failed")
+                            if not self._ota_same_identity(self._installed_daemon_apk_identity(), old):
+                                raise ota.OtaVerificationError("ota_daemon_rollback_failed", "Rollback APK differs")
+                        elif old["present"]:
+                            staged = plan["stagingDir"] + "/rollback-" + name
+                            self._ota_upload_file(old["localPath"], staged)
+                            if not self._ota_same_identity(self._remote_file_identity(staged, require_arm64_elf=False), old):
+                                raise ota.OtaVerificationError("ota_rollback_digest_mismatch", "Rollback payload differs")
+                            self._ota_replace_file(staged, old["remotePath"], old["mode"])
+                            if not self._ota_same_identity(self._remote_file_identity(old["remotePath"], require_arm64_elf=False), old):
+                                raise ota.OtaVerificationError("ota_rollback_digest_mismatch", "Restored file differs")
+                        else:
+                            self._ota_shell("rm -f " + shlex.quote(old["remotePath"]) + "; sync", "ota_rollback_failed")
+                    except (ota.OtaVerificationError, InstanceError, OSError, RuntimeError):
+                        failures.append(name)
+                try:
+                    self._ota_reconcile_runtime(container_id, rootd_before["sha256"])
+                    rollback_acceptance = LiveAcceptance(self).observe(self, {"containerId": container_id}, "ota-rollback", time.monotonic() + 300.0, None)
+                    self._ota_require(rollback_acceptance, "ota_rollback_acceptance_failed")
+                except (ota.OtaVerificationError, InstanceError, OSError, RuntimeError):
+                    failures.append("runtime")
+                result["rollback"] = {"ok": not failures, "failures": failures}
+                preserve_recovery = bool(failures)
+                if preserve_recovery:
+                    result["recoveryPath"] = str(work)
+        finally:
+            if staging_created:
+                try:
+                    cleanup = self.docker_exec(["sh", "-c", "rm -rf -- " + shlex.quote(plan["stagingDir"]) + "; sync"], timeout=30)
+                    cleanup_ok = cleanup.get("ok") is True
+                except (OSError, RuntimeError, InstanceError):
+                    cleanup_ok = False
+                result["cleanup"] = {"ok": cleanup_ok}
+                if not cleanup_ok:
+                    result.update(ok=False, error="ota_cleanup_failed")
+            if not preserve_recovery:
+                shutil.rmtree(work)
+        if interrupted is not None:
+            raise interrupted
+        return result
 
     def deploy_frida(self, frida_server_path: str, remote_path: str = "/data/system/.core/svc.bin") -> dict[str, Any]:
         p = Path(frida_server_path).expanduser().resolve()
@@ -11339,14 +12473,131 @@ cat >/dev/null
             return {"ok": False, "error": "control_plane_record_write_failed", "detail": str(exc)[:200]}
         return {"ok": True, "containerId": container_id, "startedAt": started_at}
 
-    def reconcile_control_plane(self) -> dict[str, Any]:
-        """Run bounded bootstrap and restore the UUID-bound storage sentinel."""
+    def reconcile_control_plane(
+        self,
+        expected_container_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Run bounded bootstrap, clean inspection state, and verify the storage sentinel."""
         result = self.reconcile_bootstrap()
         if (
             result.get("transportReady") is not True
             or result.get("controlReady") is not True
         ):
             return result
+        host_cleanup = self._cleanup_host_generated_frida_scripts()
+        if host_cleanup.get("ok") is not True:
+            return {
+                **result,
+                "ok": False,
+                "error": str(
+                    host_cleanup.get("error") or "inspection_host_cleanup_failed"
+                ),
+                "hostFridaCleanup": host_cleanup,
+            }
+        restarted = False
+        client = self.daemon_client(timeout=10.0)
+        inspected = client.inspection_status(timeout=10.0)
+        if inspected.get("ok") is not True:
+            return {
+                **result,
+                "ok": False,
+                "error": str(
+                    inspected.get("error") or "inspection_status_unavailable"
+                ),
+                "inspection": inspected,
+            }
+        if inspected.get("inspectionClean") is not True:
+            if (
+                inspected.get("processesActive") is True
+                or inspected.get("artifactsPresent") is True
+                or inspected.get("caOverlayPresent") is True
+            ):
+                stopped = client.frida_stop()
+                inspected = client.inspection_status(timeout=10.0)
+                if (
+                    not isinstance(stopped, Mapping)
+                    or stopped.get("ok") is not True
+                    or inspected.get("ok") is not True
+                    or inspected.get("processesActive") is True
+                    or inspected.get("artifactsPresent") is True
+                    or inspected.get("caOverlayPresent") is True
+                ):
+                    return {
+                        **result,
+                        "ok": False,
+                        "error": "inspection_cleanup_incomplete",
+                        "inspection": inspected,
+                    }
+            if inspected.get("restartRequired") is True:
+                target_id = expected_container_id
+                if target_id is None:
+                    owned, owned_error = self._owned_container_record()
+                    if not isinstance(owned, Mapping) or not isinstance(
+                        owned.get("Id"), str
+                    ):
+                        return {
+                            **result,
+                            "ok": False,
+                            "error": "convergence_state_conflict",
+                            "message": owned_error,
+                        }
+                    target_id = str(owned["Id"])
+                quiesced = self.quiesce_owned_container(
+                    expected_container_id=target_id
+                )
+                if quiesced.get("ok") is not True:
+                    return {
+                        **result,
+                        "ok": False,
+                        "error": str(
+                            quiesced.get("error") or "inspection_restart_stop_failed"
+                        ),
+                        "inspectionQuiesce": quiesced,
+                    }
+                started = self.start_owned_container(
+                    expected_container_id=target_id,
+                    wait=True,
+                )
+                if started.get("ok") is not True:
+                    return {
+                        **result,
+                        "ok": False,
+                        "error": str(
+                            started.get("error") or "inspection_restart_start_failed"
+                        ),
+                        "inspectionStart": started,
+                    }
+                restarted = True
+                result = self.reconcile_bootstrap()
+                if (
+                    result.get("transportReady") is not True
+                    or result.get("controlReady") is not True
+                ):
+                    return {
+                        **result,
+                        "ok": False,
+                        "inspectionRestarted": True,
+                    }
+                inspected = self.daemon_client(timeout=10.0).inspection_status(
+                    timeout=10.0
+                )
+            if (
+                inspected.get("ok") is not True
+                or inspected.get("inspectionClean") is not True
+            ):
+                return {
+                    **result,
+                    "ok": False,
+                    "error": (
+                        "inspection_artifacts_present"
+                        if inspected.get("ok") is True
+                        else str(
+                            inspected.get("error") or "inspection_status_unavailable"
+                        )
+                    ),
+                    "inspection": inspected,
+                    "inspectionRestarted": restarted,
+                }
         sentinel = self.data_sentinel(create=False)
         if sentinel.get("ok") is not True:
             sentinel = self.data_sentinel(create=True)
@@ -11366,6 +12617,9 @@ cat >/dev/null
         return {
             **result,
             "storageSentinel": {"verified": True},
+            "inspection": inspected,
+            "inspectionRestarted": restarted,
+            "hostFridaCleanup": host_cleanup,
         }
 
     def reconcile_identity(
@@ -11534,6 +12788,7 @@ cat >/dev/null
                         "profileDigest": profile["identityDigest"],
                         "locationKey": profile["locationKey"],
                         "runtimeEpoch": epoch,
+                        "gnss": store.target_gnss(state),
                     }
                     staged = client.location_stage(request)
                     if staged.get("ok") is not True:
@@ -11565,6 +12820,7 @@ cat >/dev/null
                                 "profileDigest": profile["identityDigest"],
                                 "locationKey": profile["locationKey"],
                                 "runtimeEpoch": epoch,
+                                "gnss": store.target_gnss(state),
                             }
                         )
                         if staged.get("ok") is not True:
@@ -11661,19 +12917,65 @@ cat >/dev/null
                     raise
                 binding = binding_store.pending(spec, "fresh")
             gate = self.google_services_bootstrap_gate(spec)
+            rollback_result: Optional[dict[str, Any]] = None
+            if gate.get("ok") is not True and self._should_auto_rollback_play_store(spec, gate):
+                rollback_result = self.rollback_google_play_store()
+                if (
+                    rollback_result.get("ok") is True
+                    and rollback_result.get("rolledBack") is True
+                ):
+                    gate = self.google_services_bootstrap_gate(spec)
             if gate.get("ok") is not True:
+                if rollback_result is not None:
+                    return {**gate, "storeRollback": rollback_result}
                 return gate
             committed = self._commit_google_binding(binding)
             return {
                 "ok": True,
                 "binding": public_binding(committed),
                 "runtime": gate,
+                **(
+                    {"storeRollback": rollback_result}
+                    if rollback_result is not None
+                    else {}
+                ),
             }
         except (GoogleServicesError, StorageError) as exc:
             return {
                 "ok": False,
                 "error": getattr(exc, "code", "google_services_runtime_not_ready"),
             }
+
+    def activate_google_online_checkin(
+        self,
+        *,
+        previous_gsf_sha256: str,
+        previous_advertising_sha256: str,
+        timeout_sec: float = 60.0,
+    ) -> dict[str, Any]:
+        """Use the serialized daemon owner; never reset provider data from host scripts."""
+        if self.cfg.google_services_provider != PROVIDER_MICROG:
+            return {"ok": False, "error": "google_identity_rotation_unsupported"}
+        result = self.daemon_client(timeout=75.0).google_identity_online_checkin(
+            previous_gsf_sha256=previous_gsf_sha256,
+            timeout_ms=int(timeout_sec * 1000),
+            timeout=timeout_sec + 15.0,
+        )
+        empty_ad = hashlib.sha256(b"00000000-0000-0000-0000-000000000000").hexdigest()
+        if (
+            isinstance(result, Mapping)
+            and result.get("ok") is True
+            and result.get("offlineSeeded") is False
+            and result.get("gsfAndroidIdPresent") is True
+            and isinstance(result.get("gsfAndroidIdSha256"), str)
+            and _SHA256_PATTERN.fullmatch(result["gsfAndroidIdSha256"]) is not None
+            and result["gsfAndroidIdSha256"] != previous_gsf_sha256
+            and isinstance(result.get("advertisingIdSha256"), str)
+            and _SHA256_PATTERN.fullmatch(result["advertisingIdSha256"]) is not None
+            and result["advertisingIdSha256"] not in {empty_ad, previous_advertising_sha256}
+        ):
+            return dict(result)
+        return {"ok": False, "error": "google_online_checkin_failed"}
 
     def observe_shared_protection(self) -> dict[str, Any]:
         return self.shared_protection_status()
@@ -11725,6 +13027,22 @@ cat >/dev/null
         return data
 
 
+    def snapshot_create(self, name: str, description: str = "") -> dict[str, Any]:
+        from .snapshots import SnapshotStore
+        return SnapshotStore(self).create(name, description=description)
+
+    def snapshot_list(self) -> dict[str, Any]:
+        from .snapshots import SnapshotStore
+        return SnapshotStore(self).list()
+
+    def snapshot_restore(self, name: str) -> dict[str, Any]:
+        from .snapshots import SnapshotStore
+        return SnapshotStore(self).restore(name)
+
+    def snapshot_delete(self, name: str) -> dict[str, Any]:
+        from .snapshots import SnapshotStore
+        return SnapshotStore(self).delete(name)
+
     def runtime_logs(self, out_dir: Optional[str] = None) -> dict[str, Any]:
         out = self._instance_output_path(out_dir, "logs")
         out.mkdir(parents=True, exist_ok=True)
@@ -11759,9 +13077,7 @@ cat >/dev/null
         owned, error = self._owned_container()
         if not owned:
             return {"ok": False, "error": "resource_conflict", "message": error}
-        # redroid images commonly lack an Opus encoder; scrcpy 4.x enables audio by default.
-        # Disable audio for the default Xenoid view path to avoid server startup failure.
-        proc = run([scrcpy, "-s", self.adb_target, "--no-audio", "--video-codec=h264", "--max-size=1024"], capture=True)
+        proc = run([scrcpy, "-s", self.adb_target, "--video-codec=h264", "--max-size=1440"], capture=True)
         return {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
 
     @staticmethod
@@ -12695,10 +14011,15 @@ cat >/dev/null
         )
         if manifest["manifestDigest"] != owner["manifestDigest"]:
             raise InstanceError("ownership_mismatch", "proxy ownership runtime identity is stale")
-        self._proxy_stage_manifest(manifest)
+        self._proxy_stage_manifest(manifest, allow_stopped=allow_stopped)
         return manifest
 
-    def _proxy_stage_manifest(self, manifest: dict[str, Any]) -> None:
+    def _proxy_stage_manifest(
+        self,
+        manifest: dict[str, Any],
+        *,
+        allow_stopped: bool = False,
+    ) -> None:
         self._proxy_install_directory("/run/xenoid", 0o755)
         self._proxy_install_directory("/run/xenoid/proxy", 0o755)
         self._proxy_install_directory(self._proxy_runtime_path, 0o711)
@@ -12718,7 +14039,14 @@ cat >/dev/null
             )
         ):
             raise InstanceError("manifest_invalid", "proxy manifest staging failed")
-        if self._proxy_read_manifest(require_live=True, allow_absent=False) != manifest:
+        if (
+            self._proxy_read_manifest(
+                require_live=True,
+                allow_absent=False,
+                allow_stopped=allow_stopped,
+            )
+            != manifest
+        ):
             raise InstanceError("manifest_invalid", "staged proxy manifest verification failed")
 
     def _proxy_feature_absent(self) -> bool:
@@ -12882,7 +14210,7 @@ cat >/dev/null
                     container_id,
                     network_id,
                 )
-                self._proxy_stage_manifest(existing)
+                self._proxy_stage_manifest(existing, allow_stopped=allow_stopped)
         if (
             isinstance(existing, Mapping)
             and existing.get("containerId") == "0" * 64
@@ -12894,7 +14222,7 @@ cat >/dev/null
                 container_id,
                 network_id,
             )
-            self._proxy_stage_manifest(existing)
+            self._proxy_stage_manifest(existing, allow_stopped=allow_stopped)
         expected_digest = self._proxy_local_control_digest()
         checked = self._proxy_root_json("check-control")
         if checked.get("ok") is True and checked.get("controlDigest") == expected_digest:

@@ -16,5 +16,5 @@ NDK="$(xenoid_ndk_require "$SDK")" || exit 127
 BIN="$(xenoid_ndk_tool "$NDK" "$TOOL")" || { echo "$TOOL not found in $NDK" >&2; exit 127; }
 EXTRA=()
 [[ "$LINK" == "static" ]] && EXTRA+=(-static)
-"$BIN" -O2 -s -Wall -Wextra -fstack-protector-strong -D_FORTIFY_SOURCE=2 "${EXTRA[@]}" -o "$OUT" "$SRC"
+"$BIN" -O2 -s -Wall -Wextra -fstack-protector-strong -D_FORTIFY_SOURCE=2 "${EXTRA[@]}" -o "$OUT" "$SRC" "${@:6}"
 echo "$OUT"

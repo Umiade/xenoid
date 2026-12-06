@@ -3,7 +3,7 @@
 # persistent /data/xenoid-data.img. The caller owns the Docker volume and keeps
 # a crash-safe storage transaction in private instance state.
 #
-# Usage: make-rootfs-image.sh IMAGE VOLUME ROOTFS_MB DATA_BYTES ACTION EXPECTED_UUID TRANSACTION [LEGACY_VOLUME] [BACKUP_IMAGE] [BACKUP_UUID] [GOOGLE_PROVIDER] [EXPECTED_ROOTFS_UUID]
+# Usage: make-rootfs-image.sh IMAGE VOLUME ROOTFS_MB DATA_BYTES ACTION EXPECTED_UUID TRANSACTION [LEGACY_VOLUME] [BACKUP_IMAGE] [BACKUP_UUID] [GOOGLE_PROVIDER] [EXPECTED_ROOTFS_UUID] [SEED_BOOT_ID] [SEED_STATFS_FSID] [SEED_EFFECTIVE_JSON_B64] [SEED_LOCATION_PROFILE_B64] [SEED_PERSIST_PROPS_B64] [SEED_DRM_ID]
 # ACTION is initialize, preserve, grow, or migrate. There is deliberately no
 # implicit "missing means mkfs" fallback.
 # Requires: docker, e2fsprogs (mkfs.ext4/blkid) on the Docker engine host.
@@ -21,6 +21,12 @@ BACKUP_IMAGE="${9:--}"
 BACKUP_UUID="${10:--}"
 GOOGLE_PROVIDER="${11:-none}"
 EXPECTED_ROOTFS_UUID="${12:--}"
+SEED_BOOT_ID="${13:--}"
+SEED_STATFS_FSID="${14:--}"
+SEED_EFFECTIVE_JSON_B64="${15:--}"
+SEED_LOCATION_PROFILE_B64="${16:--}"
+SEED_PERSIST_PROPS_B64="${17:--}"
+SEED_DRM_ID="${18:--}"
 [[ "$DATA_ACTION" =~ ^(initialize|preserve|grow|migrate)$ ]] || { echo "explicit data action required" >&2; exit 2; }
 [[ "$EXPECTED_UUID" == "-" || "$EXPECTED_UUID" =~ ^[0-9a-fA-F-]{36}$ ]] || { echo "invalid expected data UUID" >&2; exit 2; }
 [[ "$STORAGE_TRANSACTION" == "-" || "$STORAGE_TRANSACTION" =~ ^[0-9a-f]{32}$ ]] || { echo "invalid storage transaction" >&2; exit 2; }
@@ -29,6 +35,27 @@ EXPECTED_ROOTFS_UUID="${12:--}"
 [[ "$BACKUP_UUID" == "-" || "$BACKUP_UUID" =~ ^[0-9a-fA-F-]{36}$ ]] || { echo "invalid backup UUID" >&2; exit 2; }
 [[ "$EXPECTED_ROOTFS_UUID" == "-" || "$EXPECTED_ROOTFS_UUID" =~ ^[0-9a-fA-F-]{36}$ ]] || { echo "invalid expected rootfs UUID" >&2; exit 2; }
 [[ "$GOOGLE_PROVIDER" == "none" || "$GOOGLE_PROVIDER" == "mindthegapps" || "$GOOGLE_PROVIDER" == "microg" ]] || { echo "invalid Google services provider" >&2; exit 2; }
+[[ "$SEED_BOOT_ID" == "-" || "$SEED_BOOT_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] || { echo "invalid seed boot ID" >&2; exit 2; }
+[[ "$SEED_STATFS_FSID" == "-" || ( "$SEED_STATFS_FSID" =~ ^[0-9a-f]{16}$ && "$SEED_STATFS_FSID" != "0000000000000000" ) ]] || { echo "invalid seed statfs FSID" >&2; exit 2; }
+[[ "$SEED_EFFECTIVE_JSON_B64" == "-" || "$SEED_EFFECTIVE_JSON_B64" =~ ^[A-Za-z0-9+/=]+$ ]] || { echo "invalid seed effective profile encoding" >&2; exit 2; }
+[[ "$SEED_LOCATION_PROFILE_B64" == "-" || "$SEED_LOCATION_PROFILE_B64" =~ ^[A-Za-z0-9+/=]+$ ]] || { echo "invalid seed location profile encoding" >&2; exit 2; }
+[[ "$SEED_PERSIST_PROPS_B64" == "-" || "$SEED_PERSIST_PROPS_B64" =~ ^[A-Za-z0-9+/=]+$ ]] || { echo "invalid seed persistent properties encoding" >&2; exit 2; }
+[[ "$SEED_DRM_ID" == "-" || "$SEED_DRM_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "invalid seed DRM ID" >&2; exit 2; }
+SEED_EFFECTIVE_BYTES="0"
+SEED_LOCATION_BYTES="0"
+SEED_PERSIST_PROPS_BYTES="0"
+if [[ "$SEED_BOOT_ID" != "-" || "$SEED_STATFS_FSID" != "-" || "$SEED_EFFECTIVE_JSON_B64" != "-" || "$SEED_LOCATION_PROFILE_B64" != "-" || "$SEED_PERSIST_PROPS_B64" != "-" || "$SEED_DRM_ID" != "-" ]]; then
+  [[ "$DATA_ACTION" == "initialize" ]] || { echo "seed arguments are valid only for initialize" >&2; exit 2; }
+  if [[ "$SEED_EFFECTIVE_JSON_B64" != "-" ]]; then
+    SEED_EFFECTIVE_BYTES="$(python3 -c 'import base64,json,sys; raw=base64.b64decode(sys.argv[1].encode("ascii"), validate=True); assert 0 < len(raw) <= 262144; doc=json.loads(raw.decode("utf-8")); assert isinstance(doc, dict); print(len(raw))' "$SEED_EFFECTIVE_JSON_B64")" || { echo "invalid seed effective profile payload" >&2; exit 2; }
+  fi
+  if [[ "$SEED_LOCATION_PROFILE_B64" != "-" ]]; then
+    SEED_LOCATION_BYTES="$(python3 -c 'import base64,sys; raw=base64.b64decode(sys.argv[1].encode("ascii"), validate=True); assert 0 < len(raw) <= 65536; print(len(raw))' "$SEED_LOCATION_PROFILE_B64")" || { echo "invalid seed location profile payload" >&2; exit 2; }
+  fi
+  if [[ "$SEED_PERSIST_PROPS_B64" != "-" ]]; then
+    SEED_PERSIST_PROPS_BYTES="$(python3 -c 'import base64,sys; raw=base64.b64decode(sys.argv[1].encode("ascii"), validate=True); assert 0 < len(raw) <= 65536; print(len(raw))' "$SEED_PERSIST_PROPS_B64")" || { echo "invalid seed persistent properties payload" >&2; exit 2; }
+  fi
+fi
 [[ "$DATA_SIZE_BYTES" =~ ^[0-9]+$ ]] && (( DATA_SIZE_BYTES == 128000000000 )) || {
   echo "data image size must be the canonical 128000000000 bytes" >&2
   exit 2
@@ -125,9 +152,21 @@ set -e
 export E2FSPROGS_FAKE_TIME=0 SOURCE_DATE_EPOCH=0
 cd '$work_dir'
 rm -rf proc sys dev data mnt tmp run oldroot .dockerenv
-mkdir -p proc sys dev data mnt tmp oldroot xenoid
-# remove the setuid su binary: root lives exclusively in the token-gated rootd
-rm -f system/xbin/su
+mkdir -p proc sys dev data mnt mnt/vendor/persist_staging tmp oldroot
+# remove the setuid su binary and empty 0750 xbin dir: root lives exclusively in the token-gated rootd
+rm -rf system/xbin
+# Provide app-visible Mali EGL/Vulkan aliases on the read-only rootfs.
+# Symlinks preserve the target inode so Bionic deduplicates ANGLE's libGLESv2.
+for n in EGL GLESv1_CM GLESv2; do
+  if [ -f "vendor/lib64/egl/lib\${n}_angle.so" ]; then
+    ln -sfn "lib\${n}_angle.so" "vendor/lib64/egl/lib\${n}_mali.so"
+  elif [ -f "vendor/lib64/egl/lib\${n}_swiftshader.so" ]; then
+    ln -sfn "lib\${n}_swiftshader.so" "vendor/lib64/egl/lib\${n}_mali.so"
+  fi
+done
+if [ -f "vendor/lib64/hw/vulkan.pastel.so" ]; then
+  ln -sfn "vulkan.pastel.so" "vendor/lib64/hw/vulkan.mali.so"
+fi
 if [ '$GOOGLE_PROVIDER' = mindthegapps ]; then
   rm -rf system/system_ext/priv-app/Provision
   [ ! -e system/system_ext/priv-app/Provision ] ||
@@ -232,6 +271,15 @@ backup_image='$BACKUP_IMAGE'
 backup_uuid='$BACKUP_UUID'
 volume_path='$VOL_PATH'
 data_size_bytes='$DATA_SIZE_BYTES'
+seed_boot_id='$SEED_BOOT_ID'
+seed_statfs_fsid='$SEED_STATFS_FSID'
+seed_effective_b64='$SEED_EFFECTIVE_JSON_B64'
+seed_effective_bytes='$SEED_EFFECTIVE_BYTES'
+seed_location_b64='$SEED_LOCATION_PROFILE_B64'
+seed_location_bytes='$SEED_LOCATION_BYTES'
+seed_persist_props_b64='$SEED_PERSIST_PROPS_B64'
+seed_persist_props_bytes='$SEED_PERSIST_PROPS_BYTES'
+seed_drm_id='$SEED_DRM_ID'
 
 lower_uuid() { printf '%s' "\$1" | tr 'A-F' 'a-f'; }
 valid_image() {
@@ -298,6 +346,109 @@ grow_image() {
     [ "\$(filesystem_size "\$image")" -eq "\$data_size_bytes" ] ||
     { echo 'grown data image geometry verification failed' >&2; exit 60; }
 }
+has_seed_payload() {
+  [ "\$seed_boot_id" != - ] || [ "\$seed_statfs_fsid" != - ] ||
+    [ "\$seed_effective_b64" != - ] || [ "\$seed_location_b64" != - ] ||
+    [ "\$seed_persist_props_b64" != - ] || [ "\$seed_drm_id" != - ]
+}
+prepare_seed_dir() {
+  seed_dir="\$(mktemp -d "\${TMPDIR:-/tmp}/xenoid-data-seed.XXXXXXXX")"
+  chmod 0755 "\$seed_dir"
+  if [ "\$seed_boot_id" != - ] || [ "\$seed_statfs_fsid" != - ] || [ "\$seed_effective_b64" != - ] || [ "\$seed_drm_id" != - ]; then
+    mkdir -p "\$seed_dir/local/tmp/xenoid-profile"
+    chown 0:0 "\$seed_dir/local" && chmod 0751 "\$seed_dir/local"
+    chown 2000:2000 "\$seed_dir/local/tmp" && chmod 0771 "\$seed_dir/local/tmp"
+    chown 0:0 "\$seed_dir/local/tmp/xenoid-profile" && chmod 0700 "\$seed_dir/local/tmp/xenoid-profile"
+    if [ "\$seed_boot_id" != - ]; then
+      printf '%s\n' "\$seed_boot_id" > "\$seed_dir/local/tmp/xenoid-profile/boot_id"
+      chown 0:0 "\$seed_dir/local/tmp/xenoid-profile/boot_id"
+      chmod 0644 "\$seed_dir/local/tmp/xenoid-profile/boot_id"
+    fi
+    if [ "\$seed_statfs_fsid" != - ]; then
+      printf '%s\n' "\$seed_statfs_fsid" > "\$seed_dir/local/tmp/xenoid-profile/statfs_fsid"
+      chown 0:0 "\$seed_dir/local/tmp/xenoid-profile/statfs_fsid"
+      chmod 0644 "\$seed_dir/local/tmp/xenoid-profile/statfs_fsid"
+    fi
+    if [ "\$seed_drm_id" != - ]; then
+      printf '%s\n' "\$seed_drm_id" > "\$seed_dir/local/tmp/xenoid-profile/drm_device_unique_id"
+      chown 0:0 "\$seed_dir/local/tmp/xenoid-profile/drm_device_unique_id"
+      chmod 0644 "\$seed_dir/local/tmp/xenoid-profile/drm_device_unique_id"
+    fi
+    if [ "\$seed_effective_b64" != - ]; then
+      printf '%s' "\$seed_effective_b64" | base64 -d > "\$seed_dir/local/tmp/xenoid-profile/effective.json"
+      [ "\$(stat -c %s -- "\$seed_dir/local/tmp/xenoid-profile/effective.json")" -eq "\$seed_effective_bytes" ] ||
+        { rm -rf -- "\$seed_dir"; echo 'seed effective profile size mismatch' >&2; exit 63; }
+      chown 0:0 "\$seed_dir/local/tmp/xenoid-profile/effective.json"
+      chmod 0600 "\$seed_dir/local/tmp/xenoid-profile/effective.json"
+    fi
+  fi
+  if [ "\$seed_location_b64" != - ]; then
+    mkdir -p "\$seed_dir/vendor/radio/xenoid"
+    chown 0:0 "\$seed_dir/vendor" && chmod 0771 "\$seed_dir/vendor"
+    chown 1001:1001 "\$seed_dir/vendor/radio" && chmod 0770 "\$seed_dir/vendor/radio"
+    chown 1001:1001 "\$seed_dir/vendor/radio/xenoid" && chmod 0750 "\$seed_dir/vendor/radio/xenoid"
+    printf '%s' "\$seed_location_b64" | base64 -d > "\$seed_dir/vendor/radio/xenoid/profile.v1"
+    [ "\$(stat -c %s -- "\$seed_dir/vendor/radio/xenoid/profile.v1")" -eq "\$seed_location_bytes" ] ||
+      { rm -rf -- "\$seed_dir"; echo 'seed location profile size mismatch' >&2; exit 63; }
+    chown 1001:1001 "\$seed_dir/vendor/radio/xenoid/profile.v1"
+    chmod 0640 "\$seed_dir/vendor/radio/xenoid/profile.v1"
+  fi
+  if [ "\$seed_persist_props_b64" != - ]; then
+    mkdir -p "\$seed_dir/property"
+    chown 0:0 "\$seed_dir/property" && chmod 0700 "\$seed_dir/property"
+    printf '%s' "\$seed_persist_props_b64" | base64 -d > "\$seed_dir/property/persistent_properties"
+    [ "\$(stat -c %s -- "\$seed_dir/property/persistent_properties")" -eq "\$seed_persist_props_bytes" ] ||
+      { rm -rf -- "\$seed_dir"; echo 'seed persistent properties size mismatch' >&2; exit 63; }
+    chown 0:0 "\$seed_dir/property/persistent_properties"
+    chmod 0600 "\$seed_dir/property/persistent_properties"
+  fi
+  printf '%s\n' "\$seed_dir"
+}
+verify_seed_payload() {
+  seed_path="\$1"; seed_payload="\$2"
+  expected_hash="\$(printf '%s' "\$seed_payload" | base64 -d | sha256sum)"
+  expected_hash="\${expected_hash%% *}"
+  actual_hash="\$(debugfs -R "cat \$seed_path" "\$image" 2>/dev/null | sha256sum)"
+  actual_hash="\${actual_hash%% *}"
+  [ "\$expected_hash" = "\$actual_hash" ] ||
+    { echo 'seeded data payload digest mismatch' >&2; exit 63; }
+}
+verify_seeded_image() {
+  image="\$1"
+  if [ "\$seed_boot_id" != - ]; then
+    actual="\$(debugfs -R 'cat local/tmp/xenoid-profile/boot_id' "\$image" 2>/dev/null || true)"
+    [ "\$actual" = "\$seed_boot_id" ] ||
+      { echo 'seeded boot_id verification failed' >&2; exit 63; }
+  fi
+  if [ "\$seed_statfs_fsid" != - ]; then
+    actual="\$(debugfs -R 'cat local/tmp/xenoid-profile/statfs_fsid' "\$image" 2>/dev/null || true)"
+    [ "\$actual" = "\$seed_statfs_fsid" ] ||
+      { echo 'seeded statfs_fsid verification failed' >&2; exit 63; }
+  fi
+  if [ "\$seed_drm_id" != - ]; then
+    actual="\$(debugfs -R 'cat local/tmp/xenoid-profile/drm_device_unique_id' "\$image" 2>/dev/null || true)"
+    [ "\$actual" = "\$seed_drm_id" ] ||
+      { echo 'seeded drm_device_unique_id verification failed' >&2; exit 63; }
+  fi
+  if [ "\$seed_effective_b64" != - ]; then
+    actual_size="\$(debugfs -R 'stat local/tmp/xenoid-profile/effective.json' "\$image" 2>/dev/null | awk '/Size:/ {for(i=1;i<=NF;i++) if(\$i=="Size:") {print \$(i+1); exit}}')"
+    [ "\$actual_size" = "\$seed_effective_bytes" ] ||
+      { echo 'seeded effective.json verification failed' >&2; exit 63; }
+    verify_seed_payload local/tmp/xenoid-profile/effective.json "\$seed_effective_b64"
+  fi
+  if [ "\$seed_location_b64" != - ]; then
+    actual_size="\$(debugfs -R 'stat vendor/radio/xenoid/profile.v1' "\$image" 2>/dev/null | awk '/Size:/ {for(i=1;i<=NF;i++) if(\$i=="Size:") {print \$(i+1); exit}}')"
+    [ "\$actual_size" = "\$seed_location_bytes" ] ||
+      { echo 'seeded location profile verification failed' >&2; exit 63; }
+    verify_seed_payload vendor/radio/xenoid/profile.v1 "\$seed_location_b64"
+  fi
+  if [ "\$seed_persist_props_b64" != - ]; then
+    actual_size="\$(debugfs -R 'stat property/persistent_properties' "\$image" 2>/dev/null | awk '/Size:/ {for(i=1;i<=NF;i++) if(\$i=="Size:") {print \$(i+1); exit}}')"
+    [ "\$actual_size" = "\$seed_persist_props_bytes" ] ||
+      { echo 'seeded persistent properties verification failed' >&2; exit 63; }
+    verify_seed_payload property/persistent_properties "\$seed_persist_props_b64"
+  fi
+}
 
 case "\$action" in
   preserve)
@@ -320,6 +471,7 @@ case "\$action" in
     [ '$STORAGE_TRANSACTION' != - ] || { echo 'storage transaction required' >&2; exit 43; }
     if valid_image "\$target"; then
       grow_image "\$target" "\$(image_uuid "\$target")"
+      verify_seeded_image "\$target"
       emit "\$target"
       exit 0
     fi
@@ -334,15 +486,31 @@ case "\$action" in
     if [ ! -e "\$tmp" ]; then
       backing_guard
       truncate -s "\$data_size_bytes" "\$tmp"
-      if [ "\$expected_uuid" = - ]; then
-        mkfs.ext4 -q -F "\$tmp"
+      seed_dir=""
+      if has_seed_payload; then
+        seed_dir="\$(prepare_seed_dir)"
+      fi
+      mkfs_ok=1
+      if [ -n "\$seed_dir" ]; then
+        if [ "\$expected_uuid" = - ]; then
+          mkfs.ext4 -q -F -d "\$seed_dir" "\$tmp" || mkfs_ok=0
+        else
+          mkfs.ext4 -q -F -U "\$(lower_uuid "\$expected_uuid")" -d "\$seed_dir" "\$tmp" || mkfs_ok=0
+        fi
+        rm -rf -- "\$seed_dir"
       else
-        mkfs.ext4 -q -F -U "\$(lower_uuid "\$expected_uuid")" "\$tmp"
-      fi ||
+        if [ "\$expected_uuid" = - ]; then
+          mkfs.ext4 -q -F "\$tmp" || mkfs_ok=0
+        else
+          mkfs.ext4 -q -F -U "\$(lower_uuid "\$expected_uuid")" "\$tmp" || mkfs_ok=0
+        fi
+      fi
+      [ "\$mkfs_ok" -eq 1 ] ||
         { echo 'mkfs.ext4 failed, possibly due to backing storage exhaustion' >&2; exit 62; }
       sync -f "\$tmp"
     fi
     valid_image "\$tmp" || { echo 'initialized data image is invalid' >&2; exit 46; }
+    verify_seeded_image "\$tmp"
     grow_image "\$tmp" "\$(image_uuid "\$tmp")"
     mv -- "\$tmp" "\$target"
     sync -f "\$volume_path"

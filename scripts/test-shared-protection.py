@@ -387,6 +387,36 @@ def main() -> int:
     stopped_status = stopped.status()
     assert stopped_status["maintenanceRequired"] is True
 
+    broken = Harness("00000000-0000-4000-8000-000000000001")
+    def invalid_record():
+        raise SharedProtectionError("shared_protection_state_invalid")
+    broken._read_record = invalid_record
+    broken_status = broken.status()
+    assert broken_status["ok"] is False
+    assert broken_status["engineId"] == A
+    assert broken_status["expectedDigest"] == C
+    assert broken_status["maintenanceRequired"] is True
+    assert broken_status["error"] == "shared_protection_state_invalid"
+
+    recovered = Harness("00000000-0000-4000-8000-000000000001")
+    recovered.record_valid = False
+    recovered.kmod["buildId"] = "2" * 40
+    recovered.ebpf["programTags"] = "3" * 64
+    record_reads = 0
+
+    def invalid_then_published_record():
+        nonlocal record_reads
+        record_reads += 1
+        if record_reads == 1:
+            raise SharedProtectionError("shared_protection_state_invalid")
+        return recovered.record
+
+    recovered._read_record = invalid_then_published_record
+    recovered_result = recovered.ensure(C)
+    assert recovered_result["ok"] is True
+    assert recovered.built is True
+    assert record_reads == 2
+
     legacy_active = Harness("00000000-0000-4000-8000-000000000001")
     legacy_active.kmod = {
         "ok": False,

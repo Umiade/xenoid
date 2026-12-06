@@ -260,7 +260,7 @@ constexpr std::array<int32_t, 26> kAvailableRequestKeys = {
         keyValue(MetadataTag::ANDROID_STATISTICS_HOT_PIXEL_MAP_MODE),
 };
 
-constexpr std::array<int32_t, 38> kAvailableResultKeys = {
+constexpr std::array<int32_t, 39> kAvailableResultKeys = {
         keyValue(MetadataTag::ANDROID_COLOR_CORRECTION_ABERRATION_MODE),
         keyValue(MetadataTag::ANDROID_CONTROL_AE_ANTIBANDING_MODE),
         keyValue(MetadataTag::ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION),
@@ -286,6 +286,7 @@ constexpr std::array<int32_t, 38> kAvailableResultKeys = {
         keyValue(MetadataTag::ANDROID_JPEG_QUALITY),
         keyValue(MetadataTag::ANDROID_LENS_APERTURE),
         keyValue(MetadataTag::ANDROID_LENS_FOCAL_LENGTH),
+        keyValue(MetadataTag::ANDROID_LENS_FOCUS_DISTANCE),
         keyValue(MetadataTag::ANDROID_LENS_OPTICAL_STABILIZATION_MODE),
         keyValue(MetadataTag::ANDROID_LENS_STATE),
         keyValue(MetadataTag::ANDROID_NOISE_REDUCTION_MODE),
@@ -351,17 +352,17 @@ bool validateSettings(const CameraProfile& profile,
     if (settings.aeAntibandingMode > 3) {
         return unsupported("AE antibanding mode", settings.aeAntibandingMode);
     }
-    if (settings.aeLock != 0) return unsupported("AE lock", settings.aeLock);
+    if (settings.aeLock > 1) return unsupported("AE lock", settings.aeLock);
     if (settings.aePrecaptureTrigger > 2) {
         return unsupported("AE precapture trigger",
                            settings.aePrecaptureTrigger);
     }
-    if (settings.afMode != 0) return unsupported("AF mode", settings.afMode);
-    if (settings.afTrigger != 0) {
-        return unsupported("AF trigger", settings.afTrigger);
+    if (settings.afMode > 4 || (profile.frontFacing && settings.afMode != 0)) {
+        return unsupported("AF mode", settings.afMode);
     }
+    if (settings.afTrigger > 2) return unsupported("AF trigger", settings.afTrigger);
     if (settings.awbMode != 1) return unsupported("AWB mode", settings.awbMode);
-    if (settings.awbLock != 0) return unsupported("AWB lock", settings.awbLock);
+    if (settings.awbLock > 1) return unsupported("AWB lock", settings.awbLock);
     if (settings.effectMode != 0) {
         return unsupported("effect mode", settings.effectMode);
     }
@@ -549,7 +550,7 @@ bool buildStaticMetadata(const CameraProfile& profile, CameraMetadata* output,
 
     const std::array<uint8_t, 1> offModes = {0};
     const std::array<uint8_t, 2> controlModes = {0, 1};
-    const std::array<uint8_t, 1> afModes = {0};
+    const std::array<uint8_t, 5> afModes = {0, 1, 2, 3, 4};
     const std::array<uint8_t, 4> aeAntibandingModes = {0, 1, 2, 3};
     const std::array<uint8_t, 1> aeModes = {1};
     const std::array<uint8_t, 1> awbModes = {1};
@@ -592,8 +593,13 @@ bool buildStaticMetadata(const CameraProfile& profile, CameraMetadata* output,
     addCharacteristicOne(&builder, &characteristicKeys,
                          MetadataTag::ANDROID_CONTROL_AE_COMPENSATION_STEP,
                          aeCompensationStep);
-    addCharacteristic(&builder, &characteristicKeys,
-                      MetadataTag::ANDROID_CONTROL_AF_AVAILABLE_MODES, afModes);
+    if (profile.frontFacing) {
+        addCharacteristic(&builder, &characteristicKeys,
+                          MetadataTag::ANDROID_CONTROL_AF_AVAILABLE_MODES, offModes);
+    } else {
+        addCharacteristic(&builder, &characteristicKeys,
+                          MetadataTag::ANDROID_CONTROL_AF_AVAILABLE_MODES, afModes);
+    }
     addCharacteristic(&builder, &characteristicKeys,
                       MetadataTag::ANDROID_CONTROL_AVAILABLE_EFFECTS, offModes);
     addCharacteristic(&builder, &characteristicKeys,
@@ -607,10 +613,10 @@ bool buildStaticMetadata(const CameraProfile& profile, CameraMetadata* output,
                       MetadataTag::ANDROID_CONTROL_MAX_REGIONS, maxRegions);
     addCharacteristicOne<uint8_t>(
             &builder, &characteristicKeys,
-            MetadataTag::ANDROID_CONTROL_AE_LOCK_AVAILABLE, 0);
+            MetadataTag::ANDROID_CONTROL_AE_LOCK_AVAILABLE, 1);
     addCharacteristicOne<uint8_t>(
             &builder, &characteristicKeys,
-            MetadataTag::ANDROID_CONTROL_AWB_LOCK_AVAILABLE, 0);
+            MetadataTag::ANDROID_CONTROL_AWB_LOCK_AVAILABLE, 1);
     addCharacteristic(&builder, &characteristicKeys,
                       MetadataTag::ANDROID_CONTROL_AVAILABLE_MODES, controlModes);
     addCharacteristic(&builder, &characteristicKeys,
@@ -650,7 +656,7 @@ bool buildStaticMetadata(const CameraProfile& profile, CameraMetadata* output,
                       offModes);
     addCharacteristicOne<float>(
             &builder, &characteristicKeys,
-            MetadataTag::ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, 0.0f);
+            MetadataTag::ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, profile.frontFacing ? 0.0f : 10.0f);
     addCharacteristic(
             &builder, &characteristicKeys,
             MetadataTag::ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
@@ -749,7 +755,7 @@ bool buildStaticMetadata(const CameraProfile& profile, CameraMetadata* output,
             offModes);
     addCharacteristicOne<uint8_t>(
             &builder, &characteristicKeys,
-            MetadataTag::ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, 0);
+            MetadataTag::ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, 1);
     addCharacteristicOne<int32_t>(
             &builder, &characteristicKeys,
             MetadataTag::ANDROID_SYNC_MAX_LATENCY, -1);
@@ -788,6 +794,7 @@ bool buildDefaultRequest(const CameraProfile& profile,
             return fail(error, "unsupported default request template");
     }
 
+    settings.afMode = profile.frontFacing ? 0 : (settings.captureIntent == 3 ? 3 : 4);
     if (!validateSettings(profile, settings, error)) return false;
     MetadataBuilder builder;
     addImplementedControls(&builder, settings);
@@ -806,6 +813,8 @@ bool parseRequestSettings(const CameraProfile& profile,
         }
         if (!validateSettings(profile, *previous, error)) return false;
         *output = *previous;
+        output->afTrigger = 0;
+        output->aePrecaptureTrigger = 0;
         return true;
     }
 
@@ -991,11 +1000,9 @@ bool buildResultMetadata(const CameraProfile& profile,
 
     MetadataBuilder builder;
     addImplementedControls(&builder, settings);
-    const uint8_t aeState =
-            settings.controlMode == 0 ? 0 : 2;  // inactive/converged
-    const uint8_t afState = 0;                  // fixed-focus inactive
-    const uint8_t awbState =
-            settings.controlMode == 0 ? 0 : 2;  // inactive/converged
+    const uint8_t aeState = settings.controlMode == 0 ? 0 : settings.aeLock ? 3 : 2;
+    const uint8_t afState = timing.afState;
+    const uint8_t awbState = settings.controlMode == 0 ? 0 : settings.awbLock ? 3 : 2;
     builder.addOne(MetadataTag::ANDROID_CONTROL_AE_STATE, aeState);
     builder.addOne(MetadataTag::ANDROID_CONTROL_AF_STATE, afState);
     builder.addOne(MetadataTag::ANDROID_CONTROL_AWB_STATE, awbState);
@@ -1008,7 +1015,8 @@ bool buildResultMetadata(const CameraProfile& profile,
                           profile.aperture);
     builder.addOne<float>(MetadataTag::ANDROID_LENS_FOCAL_LENGTH,
                           profile.focalLengthMm);
-    builder.addOne<uint8_t>(MetadataTag::ANDROID_LENS_STATE, 0);
+    builder.addOne<float>(MetadataTag::ANDROID_LENS_FOCUS_DISTANCE, timing.focusDistance);
+    builder.addOne<uint8_t>(MetadataTag::ANDROID_LENS_STATE, timing.lensState);
     builder.addOne(MetadataTag::ANDROID_REQUEST_PIPELINE_DEPTH,
                    timing.pipelineDepth);
     builder.addOne(MetadataTag::ANDROID_SENSOR_EXPOSURE_TIME,

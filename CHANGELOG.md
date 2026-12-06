@@ -11,6 +11,43 @@ All notable changes to Xenoid are documented here. The format follows
 
 ### Added
 
+- First-class `gpu_mode`, DRM render-node, 60/120 Hz, CPU, memory, shared-memory,
+  and PID-limit configuration. Linux DRM uses the redroid host renderer and
+  fails closed when the requested device is absent; macOS retains the guest
+  renderer. Application GLES/Vulkan queries expose coherent Mali-G78 identity
+  without replacing the owning renderer or its feature capabilities.
+- Dynamic Tensor interrupt/memory/battery/thermal telemetry, touch-coupled IMU,
+  Raven audio/GNSS/fingerprint HALs, Camera2 autofocus/FULL metadata, and the
+  matching hardware-feature declarations. These components now share the same
+  content-addressed artifact and runtime-image publication path.
+
+- On-device H.264/Opus DEX streaming with authenticated screenshots, bounded XNDS
+  fan-out, and a zero-dependency browser console. The console terminates RFC 6455
+  in the existing remote service, enforces read/control/admin scopes, and supports
+  fleet views, touch/key/text input, selector automation, and bounded uploads.
+  Authenticated WebSocket streams run in an independent stream pool (default 32
+  streams) with passive ping/pong keepalive, Web UI defaults (`16` HTTP
+  concurrency / `600 req/min` vs MCP-only `8` / `120`), server-advertised rate
+  limits, batched `/v1/fleet/status` telemetry, and in-place tile/stream reuse
+  across refreshes and mid-handshake density/search changes.
+- Control-plane anti-detection hardening: `dev.xenoid.daemon` package-visibility
+  filtering for `appId >= 10000` (`AppsFilterImpl`/`ComputerEngine`), `specialUse`
+  foreground service without launcher discovery, neutral init/vendor/staging
+  names (`init.gs101.rc`, `libril-gs101.so`, `/mnt/vendor/persist_staging`),
+  kernel `filldir64` raw `getdents64` filtering, complete `dev.xenoid.hide/v1`
+  enforcement, pre-seeded single-boot fresh convergence, Phonesky v3 lineage
+  support with `rollback-store`, and `--google-identity-mode online-checkin`.
+- Crash-safe instance snapshots, data-bearing clones with authenticated proxy-state
+  adoption and fixed-operation-ID identity regeneration, bounded fleet orchestration,
+  and transactional signed OTA with backup, LiveAcceptance, rollback, and recovery
+  retention.
+
+- Developer and researcher workflows: structured app management, bounded/streaming
+  logcat, forward/reverse ADB and JDWP sessions, host network conditioning,
+  deterministic CI instrumentation with JUnit/failure artifacts, engine-host PCAP,
+  reversible system CA overlays, and opt-in Frida sessions with durable cleanup,
+  complete runtime restart, and host-state reconciliation.
+
 - `proxy set|import|subscribe --no-ipv6`: operator-selected IPv4-only proxy
   mode for exits without IPv6 egress. The desired state persists an
   `ipv6Allowed` flag end to end (host CLI, daemon state store, agent,

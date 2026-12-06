@@ -1,12 +1,21 @@
 {
   "derivedArtifact": {
     "path": "data/cellular/carriers.json",
-    "sha256": "3aa19173c09f91921b51ebb78b5a46a2319573d06cb68b2918e83ef1b84df8f1"
+    "sha256": "2dc0a2681ada17e8240a77c5476b33d3837a73e73d8b96b22eac52caea2ccd9c"
   },
   "policy": "Only country/operator/APN/LTE combinations present in the maintained intersection are selectable; missing countries fail closed.",
   "schema": "dev.xenoid.cellular-data-provenance/v1",
   "snapshotDate": "2026-08-08",
   "sources": [
+    {
+      "fields": ["defaultLatitude", "defaultLongitude", "defaultAltitudeM"],
+      "name": "IANA tzdb 2025b zone1970.tab representative locations",
+      "license": "Public domain geographic facts",
+      "licenseUrl": "https://github.com/eggert/tz/blob/2025b/LICENSE",
+      "url": "https://raw.githubusercontent.com/eggert/tz/2025b/zone1970.tab",
+      "sha256": "57194e43b001b8f832987b21b82953d997aeeaebeb53a8520140bc12d7d8cfcc",
+      "derivation": "Primary timezone representative-city ISO6709 coordinates converted to decimal degrees, rounded to six decimals. defaultAltitudeM is the nominal sea-level datum (0 m), not surveyed terrain elevation. Operators can explicitly set altitude."
+    },
     {
       "fields": [
         "countryCode",

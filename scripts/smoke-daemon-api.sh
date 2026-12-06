@@ -63,6 +63,7 @@ import io
 import json
 import os
 import re
+import socket
 import urllib.request
 from argparse import Namespace
 from contextlib import redirect_stdout
@@ -138,6 +139,54 @@ def api(method, path, body=None):
     )
     with urllib.request.urlopen(request, timeout=5) as response:
         return json.loads(response.read())
+
+
+def control_error(method, path, body, status=400):
+    data = body.encode("utf-8")
+    request = urllib.request.Request(base + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(request, timeout=3)
+    except urllib.error.HTTPError as error:
+        with error:
+            assert error.code == status
+            expected = "daemon_busy" if status == 503 else "invalid_request"
+            assert json.loads(error.read()) == {"ok": False, "error": expected}
+            if status == 503:
+                assert error.headers["Retry-After"] == "1"
+    else:
+        raise AssertionError("malformed or overloaded request was accepted")
+
+
+for path, body in (
+    ("/input/tap", "{}"),
+    ("/input/tap", '{"x":1}'),
+    ("/input/tap", '{"x":"1","y":2}'),
+    ("/input/tap", '{"x":true,"y":2}'),
+    ("/input/tap", '{"x":1.5,"y":2}'),
+    ("/input/tap", '{"x":1,"x":2,"y":3}'),
+    ("/input/tap", '{"x":1,"y":2}{}'),
+    ("/input/swipe", '{"x1":0,"y1":0,"x2":1,"y2":1}'),
+    ("/root/exec", '{}'),
+    ("/app/install", '{"path":null}'),
+    ("/fingerprint/set", '{"field":"model","value":{}}'),
+    ("/fingerprint/apply", '{"profile":{},"regenerateUnique":"false"}'),
+    ("/automation/run", '{"name":"task","language":"js"}'),
+    ("/frida/start", '{"port":65536}'),
+):
+    control_error("POST", path, body)
+control_error("GET", "/input/tap", '{"x":1,"y":2}')
+assert api("POST", "/input/tap", {"x":12,"y":20})["x"] == 12
+
+held = []
+try:
+    for _ in range(80):
+        held.append(socket.create_connection(("127.0.0.1", int(os.environ["MOCK_CAMERA_PORT"])), timeout=2))
+    control_error("GET", "/health", "", status=503)
+finally:
+    for connection in held:
+        connection.close()
+
 mock_instance_id = resolve_instance()[0].instance_id
 transport = api("GET", "/bootstrap/transport")
 assert transport == {

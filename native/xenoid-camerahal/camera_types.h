@@ -188,6 +188,9 @@ struct FrameTiming {
     int64_t exposureTimeNs = 10'000'000LL;
     int32_t sensitivity = 100;
     uint8_t pipelineDepth = 4;
+    uint8_t afState = 0;
+    uint8_t lensState = 0;
+    float focusDistance = 0.0f;
 };
 
 }  // namespace camera_provider

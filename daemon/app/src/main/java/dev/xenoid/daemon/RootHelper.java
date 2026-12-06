@@ -778,21 +778,111 @@ final class RootHelper {
     private static boolean isCameraStage(String path) {
         return path != null && path.matches("/data/local/tmp/\\.camera-upload-[0-9a-f]{32}");
     }
-    static Map<String,Object> startFrida(int port) {
-        return execRootd("pidof .fs64 >/dev/null 2>&1 || (test -x /data/system/.core/svc.bin && ln -sf /data/system/.core/svc.bin /data/local/tmp/.fs64 && /data/local/tmp/.fs64 -D -l 127.0.0.1:" + port + " </dev/null >/dev/null 2>&1); sleep 1; pidof .fs64 >/dev/null");
+    private static final String INSPECTION_MARKER = "/data/system/.core/inspection-epoch";
+
+    private static String readInspectionEpoch() {
+        return "b=$(awk '$1 == \"btime\" { print $2 }' /proc/stat); "
+                + "s=$(awk '{ print $22 }' /proc/1/stat); test -n \"$b\"; test -n \"$s\"; e=$b:$s; ";
     }
-    static Map<String,Object> stopFrida() { return execRootd("pkill frida-server 2>/dev/null || true; pkill svc.bin 2>/dev/null || true; pkill .fs64 2>/dev/null || true"); }
+
+    private static String markInspectionEpoch() {
+        return "mkdir -p /data/system/.core; chmod 700 /data/system/.core; "
+                + readInspectionEpoch()
+                + "umask 077; printf '%s\\n' \"$e\" > " + INSPECTION_MARKER + ".tmp; "
+                + "mv -f " + INSPECTION_MARKER + ".tmp " + INSPECTION_MARKER + "; sync; ";
+    }
+
+    static Map<String,Object> startFrida(int port) {
+        return execRootd("set -eu; " + markInspectionEpoch()
+                + "pidof .fs64 >/dev/null 2>&1 || (test -x /data/system/.core/svc.bin "
+                + "&& ln -sf /data/system/.core/svc.bin /data/local/tmp/.fs64 "
+                + "&& /data/local/tmp/.fs64 -D -l 127.0.0.1:" + port
+                + " </dev/null >/dev/null 2>&1); sleep 1; pidof .fs64 >/dev/null");
+    }
+
+    static Map<String,Object> stopFrida() { return cleanupInspectionArtifacts(); }
     static Map<String,Object> fridaStatus() { return execRootd("pidof .fs64 >/dev/null 2>&1 && ps -A | grep '[.]fs64'"); }
+
+    /** Observe inspection state through rootd; never stop processes or remove evidence. */
+    static Map<String,Object> inspectionStatus() {
+        String command = "set -eu; set -o pipefail; command -v pgrep >/dev/null; p=0; f=0; "
+                + "if pgrep -x 'frida-server|svc[.]bin|[.]fs64' >/dev/null 2>&1; "
+                + "then p=1; else test $? -eq 1; fi; "
+                + "for x in /data/system/.core/svc.bin /data/local/tmp/.fs64 "
+                + "/data/local/tmp/frida-server /data/local/tmp/re.frida.server "
+                + "/data/local/tmp/xenoid-frida /data/local/tmp/xenoid-frida-scripts; do "
+                + "if [ -e \"$x\" ] || [ -L \"$x\" ]; then f=1; fi; done; "
+                + "c=$(for m in /proc/[0-9]*/mountinfo; do "
+                + "cat \"$m\" 2>/dev/null || test ! -e \"$m\" || exit 1; done | "
+                + "awk '($5 == \"/apex/com.android.conscrypt/cacerts\" || "
+                + "$5 == \"/system/etc/security/cacerts\" || "
+                + "index($5, \"/apex/com.android.conscrypt/cacerts/\") == 1 || "
+                + "index($5, \"/system/etc/security/cacerts/\") == 1) { "
+                + "for (i=7; i<NF; i++) if ($i == \"-\" && $(i+1) == \"tmpfs\") found=1 "
+                + "} END { print found ? 1 : 0 }'); "
+                + "r=0; if [ -e " + INSPECTION_MARKER + " ]; then "
+                + readInspectionEpoch() + "old=$(cat " + INSPECTION_MARKER + "); "
+                + "test -n \"$old\"; [ \"$e\" != \"$old\" ] || r=1; fi; "
+                + "printf '%s%s%s%s\\n' \"$p\" \"$f\" \"$c\" \"$r\"";
+        Map<String,Object> observed = execRootd(command, 5000);
+        Map<String,Object> out = new LinkedHashMap<>();
+        out.put("schema", "dev.xenoid.inspection-status/v1");
+        String evidence = String.valueOf(observed.get("stdout"));
+        if (!Boolean.TRUE.equals(observed.get("ok")) || !evidence.matches("[01]{4}\\n")) {
+            out.put("ok", false);
+            out.put("inspectionClean", false);
+            out.put("error", "inspection_status_unavailable");
+            return out;
+        }
+        out.put("ok", true);
+        out.put("inspectionClean", "0000\n".equals(evidence));
+        out.put("processesActive", evidence.charAt(0) == '1');
+        out.put("artifactsPresent", evidence.charAt(1) == '1');
+        out.put("caOverlayPresent", evidence.charAt(2) == '1');
+        out.put("restartRequired", evidence.charAt(3) == '1');
+        return out;
+    }
+
+    static Map<String,Object> cleanupInspectionArtifacts() {
+        Map<String,Object> before = inspectionStatus();
+        if (!Boolean.TRUE.equals(before.get("ok"))) return before;
+        if (!Boolean.TRUE.equals(before.get("processesActive"))
+                && !Boolean.TRUE.equals(before.get("artifactsPresent"))
+                && !Boolean.TRUE.equals(before.get("caOverlayPresent"))) return before;
+        String command = "set -eu; " + markInspectionEpoch()
+                + "if pkill -x 'frida-server|svc[.]bin|[.]fs64'; then :; else test $? -eq 1; fi; "
+                + "n=0; while pgrep -x 'frida-server|svc[.]bin|[.]fs64' >/dev/null 2>&1; do "
+                + "n=$((n+1)); if [ \"$n\" -ge 20 ]; then "
+                + "pkill -KILL -x 'frida-server|svc[.]bin|[.]fs64'; break; fi; sleep 0.1; done; "
+                + "rm -rf -- /data/system/.core/svc.bin /data/local/tmp/.fs64 "
+                + "/data/local/tmp/frida-server /data/local/tmp/re.frida.server "
+                + "/data/local/tmp/xenoid-frida /data/local/tmp/xenoid-frida-scripts; "
+                + "for m in /proc/[0-9]*/mountinfo; do "
+                + "[ -r \"$m\" ] || continue; p=${m#/proc/}; p=${p%/mountinfo}; "
+                + "targets=$(awk '($5 == \"/apex/com.android.conscrypt/cacerts\" || "
+                + "$5 == \"/system/etc/security/cacerts\") { for (i=7; i<NF; i++) "
+                + "if ($i == \"-\" && $(i+1) == \"tmpfs\" && $(i+2) == \"xenoid-inspection-ca\") print $5 }' "
+                + "\"$m\" 2>/dev/null) || { test ! -e \"$m\" && continue; exit 1; }; "
+                + "for t in $targets; do nsenter -t \"$p\" -m -- umount \"$t\"; done; done";
+        Map<String,Object> action = execRootd(command, 10000);
+        Map<String,Object> after = inspectionStatus();
+        if (!Boolean.TRUE.equals(action.get("ok")) || !Boolean.TRUE.equals(after.get("ok"))
+                || Boolean.TRUE.equals(after.get("processesActive"))
+                || Boolean.TRUE.equals(after.get("artifactsPresent"))
+                || Boolean.TRUE.equals(after.get("caOverlayPresent"))) {
+            after.put("ok", false);
+            after.put("error", "inspection_cleanup_incomplete");
+        }
+        return after;
+    }
+
     private static Map<String,Object> inputNative(String arguments) {
-        String injector = "/data/local/tmp/xenoid-input";
-        Map<String,Object> result = execRootd(
-                "test -x " + shellQuote(injector) + " && exec " + shellQuote(injector) + " " + arguments,
-                20000);
+        Map<String,Object> result = NativeInputChannel.send(arguments);
         boolean ok = Boolean.TRUE.equals(result.get("ok"));
         result.put("driverLayer", ok);
         result.put("eventNode", "/dev/uinput");
         result.put("fallback", false);
-        result.put("injector", injector);
+        result.put("injector", "/dev/socket/.inputd");
         if (!ok) {
             result.put("error", "native uinput injection failed; framework input fallback is disabled");
         }
@@ -810,10 +900,37 @@ final class RootHelper {
     static Map<String,Object> inputSwipe(int x1, int y1, int x2, int y2, int durationMs) {
         return inputNative("swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + durationMs);
     }
+    static Map<String,Object> inputLongPress(int x, int y, int durationMs) {
+        return inputNative("longpress " + x + " " + y + " " + durationMs);
+    }
+    static Map<String,Object> inputPinch(int cx, int cy, int startRadius, int endRadius, int durationMs) {
+        return inputNative("pinch " + cx + " " + cy + " " + startRadius + " " + endRadius + " " + durationMs);
+    }
+    static Map<String,Object> inputKey(int linuxKeycode) {
+        return inputNative("key " + linuxKeycode);
+    }
+    static Map<String,Object> inputPointer(String kind, int slot, int x, int y, int pressure) {
+        String command = kind + " " + slot;
+        if (!"up".equals(kind)) command += " " + x + " " + y + " " + pressure;
+        return inputNative(command);
+    }
+    static Map<String,Object> inputText(String text) {
+        if (text == null) {
+            Map<String,Object> err = new LinkedHashMap<>();
+            err.put("ok", false);
+            err.put("error", "invalid_request");
+            return err;
+        }
+        return NativeInputChannel.send("text\n" + text);
+    }
     static Map<String,Object> profileStatus() { return exec("test -x /data/local/tmp/xenoid-profile-helper && /data/local/tmp/xenoid-profile-helper status || echo profile-helper-missing"); }
     static Map<String,Object> profileEnv() { return exec("test -x /data/local/tmp/xenoid-profile-helper && /data/local/tmp/xenoid-profile-helper env || echo profile-helper-missing"); }
     static Map<String,Object> profileDump() { return exec("test -x /data/local/tmp/xenoid-profile-helper && /data/local/tmp/xenoid-profile-helper dump || cat /data/local/tmp/xenoid-profile/effective.json 2>/dev/null || true"); }
-    static Map<String,Object> installApk(String path) { return exec("pm install -r " + shellQuote(path)); }
+    static Map<String,Object> installApk(String path) {
+        boolean stagedTestApk = path != null && path.matches(
+                "/data/local/tmp/\\.apk-(?:upload|fleet)-[0-9a-f]{32}\\.apk");
+        return exec("pm install -r" + (stagedTestApk ? " -t" : "") + " " + shellQuote(path));
+    }
     static Map<String,Object> uninstallPackage(String pkg) { return exec("pm uninstall " + shellQuote(pkg)); }
     static Map<String,Object> launchComponent(String component) { return exec("am start -n " + shellQuote(component)); }
     static String shellQuote(String s) { return "'" + s.replace("'", "'\\''") + "'"; }

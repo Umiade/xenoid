@@ -121,7 +121,7 @@ def bounded_timeout(timeout: Optional[float] = None) -> Optional[float]:
     return min(float(timeout), remaining)
 
 
-def run(cmd: list[str], *, check: bool = False, capture: bool = True, timeout=None, stdin=None, env=None) -> subprocess.CompletedProcess[str]:
+def run(cmd: list[str], *, check: bool = False, capture: bool = True, timeout=None, stdin=None, env=None, output_limit: Optional[int] = None) -> subprocess.CompletedProcess[str]:
     effective = bounded_timeout(timeout)
     if stdin is not None:
         # Secret-stream callers retain their dedicated pipe owner and bounded
@@ -141,6 +141,7 @@ def run(cmd: list[str], *, check: bool = False, capture: bool = True, timeout=No
         deadline=time.monotonic() + (effective if effective is not None else 3600.0),
         env=env,
         project_root=Path.cwd(),
+        **({} if output_limit is None else {"max_output_bytes": output_limit}),
     )
     completed = subprocess.CompletedProcess(
         cmd,
@@ -148,6 +149,10 @@ def run(cmd: list[str], *, check: bool = False, capture: bool = True, timeout=No
         result.stdout_tail if capture else "",
         result.stderr_tail if capture else "",
     )
+    completed.xenoid_state = result.state
+    completed.xenoid_error_code = result.error_code
+    completed.xenoid_stdout_truncated = result.stdout_truncated
+    completed.xenoid_stderr_truncated = result.stderr_truncated
     if check and completed.returncode != 0:
         raise subprocess.CalledProcessError(
             completed.returncode,

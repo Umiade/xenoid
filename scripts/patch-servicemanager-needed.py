@@ -29,6 +29,9 @@ DT_FLAGS_1 = 0x6FFFFFFB
 DF_BIND_NOW = 0x8
 DF_1_NOW = 0x1
 EM_AARCH64 = 183
+SHT_NULL = 0
+SHT_NOBITS = 8
+SHF_ALLOC = 0x2
 
 
 
@@ -156,7 +159,52 @@ def patch(source: Path, destination: Path, library: str) -> None:
                 return place(copy_offset)
         return copy_offset, copy_end
 
-    copy_offset = (len(data) + 7) & ~7
+    has_trailing_bss = last_load[6] > last_load[5]
+    relocated_sections: list[tuple[int, bytes, int]] = []
+    sections: list[list[int]] = []
+    shstr_bytes = b""
+    if has_trailing_bss:
+        orig_filesz_end = last_load[2] + last_load[5]
+        orig_memsz_end = last_load[2] + last_load[6]
+        for program in programs:
+            if program[5] > 0 and program[2] + program[5] > orig_filesz_end:
+                raise ValueError("program header extends past last PT_LOAD filesz")
+        if shoff and shnum:
+            if shentsize != SECTION_HEADER.size or shstrndx >= shnum:
+                raise ValueError("unexpected section-header layout")
+            sections = [
+                list(SECTION_HEADER.unpack_from(data, shoff + index * shentsize))
+                for index in range(shnum)
+            ]
+            shstr = sections[shstrndx]
+            names_offset, names_size = shstr[4], shstr[5]
+            if names_offset + names_size > len(data):
+                raise ValueError(".shstrtab is truncated")
+            shstr_bytes = bytes(data[names_offset : names_offset + names_size])
+            for index, section in enumerate(sections):
+                sh_type, sh_flags, sh_offset, sh_size, sh_align = (
+                    section[1],
+                    section[2],
+                    section[4],
+                    section[5],
+                    section[8],
+                )
+                if sh_type in (SHT_NULL, SHT_NOBITS) or sh_size == 0:
+                    continue
+                if sh_offset + sh_size > len(data):
+                    raise ValueError("section extends past EOF")
+                if sh_offset < orig_filesz_end < sh_offset + sh_size:
+                    raise ValueError("section straddles last PT_LOAD filesz")
+                if sh_offset >= orig_filesz_end:
+                    if sh_flags & SHF_ALLOC:
+                        raise ValueError("allocated section lies past last PT_LOAD filesz")
+                    relocated_sections.append(
+                        (index, bytes(data[sh_offset : sh_offset + sh_size]), sh_align)
+                    )
+        del data[orig_filesz_end:]
+        copy_offset = (orig_memsz_end + 7) & ~7
+    else:
+        copy_offset = (len(data) + 7) & ~7
     copy_offset, copy_end = place(copy_offset)
     padding = copy_offset - len(data)
     data += b"\0" * padding + new_strtab
@@ -176,12 +224,37 @@ def patch(source: Path, destination: Path, library: str) -> None:
     DYNAMIC_ENTRY.pack_into(data, first_needed_offset, DT_NEEDED, new_library_offset)
     DYNAMIC_ENTRY.pack_into(data, replacement_offset, DT_NEEDED, first_needed)
 
-    load_index = programs.index(last_load)
     last_load[5] = copy_end - last_load[2]
     last_load[6] = max(last_load[6], last_load[5])
     PROGRAM_HEADER.pack_into(data, phoff + load_index * phentsize, *last_load)
 
-    if shoff and shnum:
+    if has_trailing_bss:
+        if shoff and shnum:
+            for index, raw_bytes, sh_align in relocated_sections:
+                align = sh_align if sh_align > 1 and (sh_align & (sh_align - 1)) == 0 else 1
+                if align > 1:
+                    aligned = (len(data) + align - 1) & ~(align - 1)
+                    data += b"\0" * (aligned - len(data))
+                sections[index][4] = len(data)
+                data += raw_bytes
+            for index, section in enumerate(sections):
+                name_offset = section[0]
+                if name_offset >= len(shstr_bytes):
+                    raise ValueError("section name is outside .shstrtab")
+                if _cstring(shstr_bytes, name_offset) == ".dynstr":
+                    section[3] = new_strtab_address
+                    section[4] = copy_offset
+                    section[5] = len(new_strtab)
+                    break
+            else:
+                raise ValueError(".dynstr section is missing")
+            aligned_shoff = (len(data) + 7) & ~7
+            data += b"\0" * (aligned_shoff - len(data))
+            for section in sections:
+                data += SECTION_HEADER.pack(*section)
+            header[6] = aligned_shoff
+            ELF_HEADER.pack_into(data, 0, *header)
+    elif shoff and shnum:
         if shentsize != SECTION_HEADER.size or shstrndx >= shnum:
             raise ValueError("unexpected section-header layout")
         shstr_offset = shoff + shstrndx * shentsize
@@ -201,7 +274,6 @@ def patch(source: Path, destination: Path, library: str) -> None:
                 break
         else:
             raise ValueError(".dynstr section is missing")
-
     destination.write_bytes(data)
     destination.chmod(source.stat().st_mode)
 

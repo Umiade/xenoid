@@ -6,6 +6,9 @@
 // Layering rule: ro.hardware=raven is correct before zygote startup because the
 // runtime image publishes the base graphics implementation under Raven HAL
 // names. Apps and system_server therefore share one hardware identity.
+// EGL/Vulkan driver-selection properties stay real even inside apps: the
+// loaders run in those processes. xenoid_gles_vk.c presents graphics identity
+// after real API dispatch instead, without changing driver selection.
 //
 // Android 13 note: SystemProperties.get (the Build.* path) resolves values via
 // __system_property_find + __system_property_read_callback, NOT
@@ -16,6 +19,7 @@
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
+#include "../xenoid-hide/xenoid_policy.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <pthread.h>
@@ -51,6 +55,12 @@ static syscall_t real_syscall;
 
 static const char *spoof_value(const char *name){
   if (!name) return NULL;
+  if (getuid() >= 10000) {
+    const struct xenoid_hide_policy *policy = xenoid_policy_current();
+    const char *override = xenoid_policy_property(policy, name);
+    if (override) return override;
+    if (!policy->hide_adb && xenoid_policy_adb_property(name)) return NULL;
+  }
   /* Build.HARDWARE matches the Raven identity. The runtime image provides
      raven-named gralloc/HWC modules before graphics initialization. */
   if (!strcmp(name, "ro.hardware")) return "raven";
@@ -58,6 +68,17 @@ static const char *spoof_value(const char *name){
   if (!strcmp(name, "ro.hardware.sku")) return "G8V0U";
   if (!strcmp(name, "ro.boot.hardware.sku")) return "G8V0U";
   if (!strcmp(name, "ro.board.platform")) return "gs101";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.egl")) return "mali";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.vulkan")) return "mali";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.gralloc")) return "raven";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.graphics")) return "raven";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.audio")) return "raven";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.hwcomposer")) return "raven";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.audio.primary")) return "raven";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.camera")) return "raven";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.sensors")) return "raven";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.gnss")) return "raven";
+  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.biometrics.fingerprint")) return "raven";
   if (!strcmp(name, "service.adb.tcp.port")) return "-1";
   if (!strcmp(name, "service.adb.tls.port")) return "-1";
   if (!strcmp(name, "init.svc.adbd")) return "stopped";
@@ -84,21 +105,34 @@ static const char *spoof_value(const char *name){
   return NULL;
 }
 
-/* persist.xenoid.drm.id stages the synthetic Widevine identity and is an
-   unmistakable xenoid marker, so inside app processes it behaves as a
-   nonexistent property on every libc read path. Non-app contexts are
-   unaffected by construction: this interposition exists only in zygote
-   descendants, so shell/adbd getprop keeps returning the staged value, and
-   the xenoid_drm.c bridge reads it through RTLD_NEXT real symbols, which
-   bypasses this interposition entirely. */
-static int drm_id_property_hidden(const char *name){
-  return name && getuid() >= 10000
-      && !strcmp(name, "persist.xenoid.drm.id");
+/* Internal staging, emulator, container, and branded service properties must
+   behave as nonexistent inside unprivileged app processes on every libc read
+   path (find, get, read_callback, foreach). Non-app contexts (shell/adbd/root/
+   system_server) are unaffected by construction, and xenoid_drm.c reads
+   persist.xenoid.drm.id through RTLD_NEXT real symbols directly. */
+static int xenoid_property_hidden(const char *name){
+  if (!name || getuid() < 10000) return 0;
+  if (!strncmp(name, "persist.xenoid.", 15)) return 1;
+  if (!strncmp(name, "ro.boot.redroid_", 16)) return 1;
+  if (!strncmp(name, "ro.redroid.", 11)) return 1;
+  if (!strncmp(name, "persist.redroid.", 16)) return 1;
+  if (!strncmp(name, "vendor.redroid.", 15)) return 1;
+  if (!strncmp(name, "ro.kernel.redroid.", 18)) return 1;
+  if (!strcmp(name, "ro.boot.use_redroid_c2")) return 1;
+  if (!strcmp(name, "ro.boot.use_memfd")) return 1;
+  if (!strcmp(name, "ro.kernel.qemu")) return 1;
+  if (!strcmp(name, "ro.boot.qemu")) return 1;
+  if (!strncmp(name, "init.svc.redroid", 16)) return 1;
+  if (!strncmp(name, "ro.boottime.redroid", 19)) return 1;
+  if (!strncmp(name, "init.svc.xenoid", 15)) return 1;
+  if (!strncmp(name, "ro.boottime.xenoid", 18)) return 1;
+  if (!strcmp(name, "vendor.rild.libpath")) return 1;
+  return 0;
 }
 
 int __system_property_get(const char *name, char *value){
   if (!real_get) real_get = (spg_t)dlsym(RTLD_NEXT, "__system_property_get");
-  if (drm_id_property_hidden(name)) { if (value) value[0] = 0; return 0; }
+  if (xenoid_property_hidden(name)) { if (value) value[0] = 0; return 0; }
   const char *sv = spoof_value(name);
   if (sv) { size_t n = strlen(sv); memcpy(value, sv, n + 1); return (int)n; }
   if (real_get) return real_get(name, value);
@@ -125,7 +159,7 @@ static const void *synthetic_prop_token(const char *name){
 }
 const void *__system_property_find(const char *name){
   if (!real_find) real_find = (spf_t)dlsym(RTLD_NEXT, "__system_property_find");
-  if (drm_id_property_hidden(name)) return NULL;
+  if (xenoid_property_hidden(name)) return NULL;
   const void *token = synthetic_prop_token(name);
   if (token) return token;
   return real_find ? real_find(name) : NULL;
@@ -137,6 +171,7 @@ const void *__system_property_find(const char *name){
 struct rcb_wrap { rcb_cb_t cb; void *cookie; };
 static void rcb_wrap_cb(void *cookie, const char *name, const char *value, uint32_t serial){
   struct rcb_wrap *w = (struct rcb_wrap *)cookie;
+  if (xenoid_property_hidden(name)) { w->cb(w->cookie, name, "", 0u); return; }
   const char *sv = spoof_value(name);
   w->cb(w->cookie, name, sv ? sv : value, sv ? 2u : serial);
 }
@@ -160,7 +195,7 @@ void __system_property_read_callback(const void *pi, rcb_cb_t cb, void *cookie){
 struct foreach_wrap { foreach_cb_t cb; void *cookie; int hidden; };
 static void foreach_name_cb(void *cookie, const char *name, const char *value, uint32_t serial){
   (void)value; (void)serial;
-  ((struct foreach_wrap *)cookie)->hidden = drm_id_property_hidden(name);
+  ((struct foreach_wrap *)cookie)->hidden = xenoid_property_hidden(name);
 }
 static void foreach_wrap_cb(const void *pi, void *cookie){
   struct foreach_wrap *w = (struct foreach_wrap *)cookie;
@@ -349,8 +384,20 @@ static void apply_zygote_mount_view(void){
 }
 
 __attribute__((constructor)) static void xenoid_zygote_init(void){
+  (void)xenoid_policy_current();
   /* Android creates a private mount namespace for zygote. Mounting only from
      init leaves raw app syscalls on the unmodified proc/sysfs view. Apply the
-     same overlays here before app_process forks system_server or app children. */
-  apply_zygote_mount_view();
+     same overlays here before app_process forks system_server or app children.
+     Other executables (for example getprop) load this library solely for the
+     property interposers and must not enter the zygote mount path. */
+  char executable[256];
+  ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+  int mount_process = 1;
+  if (length > 0) {
+    executable[length] = 0;
+    const char *base = strrchr(executable, '/');
+    base = base ? base + 1 : executable;
+    mount_process = !strncmp(base, "app_process", 11) || !strncmp(base, "zygote", 6);
+  }
+  if (mount_process) apply_zygote_mount_view();
 }

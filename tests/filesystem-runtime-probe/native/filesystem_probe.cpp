@@ -7,6 +7,10 @@
 #include <sys/vfs.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <cstddef>
+#include <cstring>
+#include <cstdint>
 
 #include <cstdio>
 #include <string>
@@ -194,6 +198,84 @@ static std::string dataPathJson(const char *path) {
             + ",\"raw\":" + operationJson(rawStatfs(path)) + "}";
 }
 
+struct RawDirent {
+    uint64_t inode;
+    int64_t offset;
+    unsigned short length;
+    unsigned char type;
+    char name[1];
+};
+
+static bool hiddenName(const char *name) {
+    if (!std::strcmp(name, "su") || !std::strcmp(name, "adbd")) return true;
+    const char *markers[] = {"magisk", "zygisk", "frida", "xposed", "lsposed", "riru",
+            "xenoid", "redroid", "virtio", "vbox", ".fs64", ".inputd", "persist_staging"};
+    for (const char *marker : markers) if (std::strstr(name, marker)) return true;
+    return false;
+}
+
+static std::string directoryJson(const char *path) {
+    long fd = directSyscall(__NR_openat, AT_FDCWD, reinterpret_cast<long>(path), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int error = rawError(fd) ? static_cast<int>(-fd) : 0;
+    unsigned entries = 0, hidden = 0, tailLeaks = 0;
+    bool complete = false;
+    if (!error) {
+        alignas(8) unsigned char buffer[4096];
+        for (unsigned page = 0; page < 1024; page++) {
+            std::memset(buffer, 0xa5, sizeof(buffer));
+            long size = directSyscall(__NR_getdents64, fd, reinterpret_cast<long>(buffer), sizeof(buffer));
+            if (rawError(size)) { error = static_cast<int>(-size); break; }
+            if (!size) { complete = true; break; }
+            size_t offset = 0;
+            while (offset < static_cast<size_t>(size)) {
+                auto *entry = reinterpret_cast<RawDirent *>(buffer + offset);
+                if (offset + offsetof(RawDirent, name) >= static_cast<size_t>(size)
+                        || entry->length <= offsetof(RawDirent, name)
+                        || offset + entry->length > static_cast<size_t>(size)
+                        || !std::memchr(entry->name, 0, entry->length - offsetof(RawDirent, name))) {
+                    error = EIO;
+                    break;
+                }
+                entries++;
+                hidden += hiddenName(entry->name) ? 1 : 0;
+                offset += entry->length;
+            }
+            // A return-time cursor rewind must not leave hidden names beyond the byte count.
+            const char *markers[] = {"xenoid", "frida", "magisk", "persist_staging"};
+            for (size_t i = static_cast<size_t>(size); i < sizeof(buffer); i++) {
+                for (const char *marker : markers) {
+                    size_t length = std::strlen(marker);
+                    if (i + length <= sizeof(buffer) && !std::memcmp(buffer + i, marker, length)) tailLeaks++;
+                }
+            }
+            if (error) break;
+        }
+        directSyscall(__NR_close, fd, 0);
+    }
+    unsigned libcHidden = 0;
+    errno = 0;
+    DIR *directory = opendir(path);
+    int libcError = directory ? 0 : errno;
+    if (directory) {
+        for (unsigned i = 0; i < 65536; i++) {
+            errno = 0;
+            struct dirent *entry = readdir(directory);
+            if (!entry) { libcError = errno; break; }
+            libcHidden += hiddenName(entry->d_name) ? 1 : 0;
+        }
+        closedir(directory);
+    }
+    return "{\"errno\":" + std::to_string(error) + ",\"complete\":" + (complete ? "true" : "false")
+            + ",\"entries\":" + std::to_string(entries) + ",\"hidden\":" + std::to_string(hidden)
+            + ",\"tailLeaks\":" + std::to_string(tailLeaks) + ",\"libcErrno\":" + std::to_string(libcError)
+            + ",\"libcHidden\":" + std::to_string(libcHidden) + "}";
+}
+
+static std::string directorySurfaces() {
+    return "{\"root\":" + directoryJson("/") + ",\"sockets\":" + directoryJson("/dev/socket")
+            + ",\"staging\":" + directoryJson("/data/local/tmp") + "}";
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -212,7 +294,8 @@ Java_org_example_filesystemruntimeprobe_ProbeActivity_nativeProbe(
             + ",\"data\":" + dataPathJson("/data")
             + ",\"system\":" + pathJson("/system")
             + ",\"mountinfoData\":" + quote(dataMountLine("/proc/self/mountinfo").c_str())
-            + ",\"mountsData\":" + quote(dataMountLine("/proc/self/mounts").c_str()) + "}";
+            + ",\"mountsData\":" + quote(dataMountLine("/proc/self/mounts").c_str())
+            + ",\"directories\":" + directorySurfaces() + "}";
     if (appDataPath != nullptr) env->ReleaseStringUTFChars(appDataPath, appData);
     return env->NewStringUTF(result.c_str());
 }

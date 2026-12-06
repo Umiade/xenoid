@@ -105,6 +105,9 @@ require(value.get('schema') == 'dev.xenoid.filesystem-runtime-probe/v1', 'schema
 require(value.get('ok') is True, f'probe failed: {value}')
 ordinary = value['ordinary']
 require(10000 <= ordinary['uid'] % 100000 < 90000, 'ordinary probe did not use an app UID')
+require(ordinary.get('controlPackageVisible') is False, 'control package lookup was visible')
+require(ordinary.get('controlPackageListed') is False, 'control package was enumerated')
+require(ordinary.get('controlLauncherVisible') is False, 'control launcher was visible')
 require(ordinary.get('cryptoState') == 'encrypted',
         f"ordinary ro.crypto.state mismatch: {ordinary.get('cryptoState')!r}")
 require(ordinary.get('cryptoType') == 'file',
@@ -167,6 +170,14 @@ require(isolated_native.get('cryptoType') == 'file',
         f"isolated ro.crypto.type mismatch: {isolated_native.get('cryptoType')!r}")
 require_path(isolated_native['data'], F2FS, 'isolated /data', False)
 require(ordinary['uid'] != isolated_native['uid'], 'isolated UID was not distinct')
+for context, native in (('ordinary', ordinary), ('isolated', isolated_native)):
+    for surface, result in native['directories'].items():
+        require(result['errno'] in (0, 13), f'{context} {surface} raw getdents failed: {result}')
+        require(result['libcErrno'] in (0, 13), f'{context} {surface} libc readdir failed: {result}')
+        if result['errno'] == 0:
+            require(result['complete'], f'{context} {surface} directory traversal did not terminate')
+        require(result['hidden'] == result['libcHidden'] == result['tailLeaks'] == 0,
+                f'{context} {surface} directory visibility diverged: {result}')
 print(json.dumps({
     'ok': True,
     'schema': value['schema'],

@@ -48,3 +48,11 @@ Copyright (C) The Libphonenumber Authors. Licensed under Apache License 2.0.
 The pinned metadata snapshot hash and source URL are recorded in
 provenance.json. Only country calling-code, mobile national-number length,
 national-number pattern, and derived MSISDN template facts are retained.
+
+Representative metro coordinates
+================================
+
+IANA tzdb 2025b zone1970.tab geographic facts are public domain. The pinned
+source hash, conversion, and nominal sea-level altitude policy are recorded
+in provenance.json. These are representative city locations, not RF fixes
+or surveyed terrain elevations.

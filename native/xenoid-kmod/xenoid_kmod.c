@@ -41,6 +41,10 @@
 #include <linux/statfs.h>
 #include <linux/magic.h>
 #include <linux/math64.h>
+#include <linux/jiffies.h>
+#include <linux/timekeeping.h>
+#include <linux/time_namespace.h>
+#include <linux/vmstat.h>
 #include <linux/utsname.h>
 #include <linux/mm.h>
 #include <linux/un.h>
@@ -56,6 +60,8 @@
 #include <net/sock.h>
 #include <linux/sysinfo.h>
 #include <uapi/linux/android/binder.h>
+#include "xenoid_telemetry.h"
+#include "xenoid_dirent.h"
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("xenoid");
@@ -81,7 +87,10 @@ static const char *path_markers[] = {
     "dexguard", "dgbpf", "bpfdomain", "console_agent",
     "tricky_store", "trickystore", "zygoteisk",
     "adbd_config_prop",
+    "/xenoid", "persist_staging",
     "/dev/socket/adbd",
+    "/dev/socket/.inputd",
+    "/dev/socket/.xenoid_audio_tap",
     NULL
 };
 
@@ -154,69 +163,6 @@ static bool current_is_xenoid_android_app(void)
 }
 
 
-/* Raw syscall views must agree with the procfs and libc surfaces. Hook the
- * internal producers, while their kernel buffers are still writable, so no
- * user-memory access occurs from kprobe context. */
-#define XENOID_MEMORY_TOTAL_BYTES (12ULL * 1024ULL * 1024ULL * 1024ULL)
-#define XENOID_MEMORY_FREE_BYTES  (XENOID_MEMORY_TOTAL_BYTES / 2ULL)
-
-struct sysinfo_ctx {
-	struct sysinfo *info;
-	bool shape;
-};
-
-static int sysinfo_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct sysinfo_ctx *ctx = (void *)ri->data;
-
-	ctx->info = (struct sysinfo *)regs->regs[0];
-	ctx->shape = current_is_android_app() &&
-		     current_net_is_xenoid_android_runtime();
-	return 0;
-}
-
-static int sysinfo_post(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct sysinfo_ctx *ctx = (void *)ri->data;
-	struct sysinfo *info = ctx->info;
-
-	if (!ctx->shape || !info)
-		return 0;
-	info->totalram = (unsigned long)XENOID_MEMORY_TOTAL_BYTES;
-	info->freeram = (unsigned long)XENOID_MEMORY_FREE_BYTES;
-	info->sharedram = (unsigned long)(XENOID_MEMORY_TOTAL_BYTES / 48ULL);
-	info->bufferram = (unsigned long)(XENOID_MEMORY_TOTAL_BYTES / 96ULL);
-	info->totalswap = 0;
-	info->freeswap = 0;
-	info->totalhigh = 0;
-	info->freehigh = 0;
-	info->mem_unit = 1;
-	return 0;
-}
-
-static struct kretprobe sysinfo_kprobes[] = {
-	{
-		.handler = sysinfo_post,
-		.entry_handler = sysinfo_pre,
-		.data_size = sizeof(struct sysinfo_ctx),
-		.kp = { .symbol_name = "do_sysinfo" },
-		.maxactive = 32,
-	},
-	{
-		.handler = sysinfo_post,
-		.entry_handler = sysinfo_pre,
-		.data_size = sizeof(struct sysinfo_ctx),
-		.kp = { .symbol_name = "do_sysinfo.isra.0" },
-		.maxactive = 32,
-	},
-	{
-		.handler = sysinfo_post,
-		.entry_handler = sysinfo_pre,
-		.data_size = sizeof(struct sysinfo_ctx),
-		.kp = { .symbol_name = "do_sysinfo.constprop.0" },
-		.maxactive = 32,
-	},
-};
 
 #ifndef F2FS_SUPER_MAGIC
 #define F2FS_SUPER_MAGIC 0xF2F52010
@@ -238,6 +184,12 @@ static struct kretprobe sysinfo_kprobes[] = {
  */
 struct xenoid_statfs_net {
 	u64 fsid __aligned(8);
+	spinlock_t telemetry_lock;
+	u64 total_bytes;
+	u64 swap_bytes;
+	u32 boot_seed;
+	struct xenoid_memory_history memory;
+	struct xenoid_battery_sample battery;
 };
 
 static unsigned int xenoid_statfs_net_id;
@@ -248,6 +200,15 @@ static int __net_init xenoid_statfs_net_init(struct net *net)
 	struct xenoid_statfs_net *xnet = net_generic(net, xenoid_statfs_net_id);
 
 	WRITE_ONCE(xnet->fsid, 0);
+	spin_lock_init(&xnet->telemetry_lock);
+	xnet->total_bytes = XENOID_MEMORY_TOTAL_BYTES;
+	xnet->boot_seed = xenoid_boot_seed(XENOID_DEFAULT_BOOT_ID);
+	xnet->battery = (struct xenoid_battery_sample) {
+		.level = 83, .voltage_mv = 4180, .temperature_deci_c = 310,
+		.status = 3, .health = 2, .present = 1,
+		.charge_full_design_uah = 5003000, .charge_full_uah = 5003000,
+		.charge_counter_uah = 4152490, .current_ua = -420000,
+	};
 	return 0;
 }
 
@@ -274,6 +235,108 @@ static struct xenoid_statfs_net *xenoid_statfs_net_state(void)
 		return NULL;
 	return net_generic(current->nsproxy->net_ns, xenoid_statfs_net_id);
 }
+
+/* One atomic profile commit keeps total RAM and the boot-dependent counters
+ * coherent across the runtime's mount namespaces. State dies with its netns. */
+static int telemetry_profile_set(const char *value, const struct kernel_param *kp)
+{
+	struct xenoid_statfs_net *xnet;
+	unsigned long long total, swap;
+	unsigned int seed;
+	unsigned long flags;
+	char extra;
+
+	(void)kp;
+	if (!current_net_is_xenoid_android_runtime())
+		return -EPERM;
+	xnet = xenoid_statfs_net_state();
+	if (!xnet)
+		return -ENODEV;
+	if (sscanf(value, "%u %llu %llu %c", &seed, &total, &swap, &extra) != 3 ||
+	    !xenoid_memory_profile_valid(total, swap))
+		return -EINVAL;
+	spin_lock_irqsave(&xnet->telemetry_lock, flags);
+	WRITE_ONCE(xnet->boot_seed, seed);
+	xnet->total_bytes = total;
+	xnet->swap_bytes = swap;
+	spin_unlock_irqrestore(&xnet->telemetry_lock, flags);
+	return 0;
+}
+
+static const struct kernel_param_ops telemetry_profile_ops = {
+	.set = telemetry_profile_set,
+};
+module_param_cb(telemetry_profile, &telemetry_profile_ops, NULL, 0200);
+
+/* Raw and libc sysinfo both reach this kernel producer. Proc readers use the
+ * same snapshot and rules, without reading staged files or user memory from a
+ * probe. NR_ANON_MAPPED is an exported lock-free host VM counter. */
+static void xenoid_sample_memory_state(struct xenoid_memory_sample *sample)
+{
+	struct xenoid_statfs_net *xnet = xenoid_statfs_net_state();
+	unsigned long flags;
+	u64 tick;
+
+	spin_lock_irqsave(&xnet->telemetry_lock, flags);
+	tick = get_jiffies_64() / (HZ / 4);
+	if (!xnet->memory.sample.total_pages || xnet->memory.tick != tick ||
+	    xnet->memory.sample.total_pages != xnet->total_bytes / XENOID_MEMORY_PAGE_BYTES ||
+	    xnet->memory.sample.swap_bytes != xnet->swap_bytes) {
+		u64 anon = (u64)global_node_page_state(NR_ANON_MAPPED) << PAGE_SHIFT;
+
+		xenoid_update_memory_sample(&xnet->memory, tick,
+			anon / XENOID_MEMORY_PAGE_BYTES,
+			xnet->total_bytes / XENOID_MEMORY_PAGE_BYTES, xnet->swap_bytes);
+	}
+	*sample = xnet->memory.sample;
+	spin_unlock_irqrestore(&xnet->telemetry_lock, flags);
+}
+
+struct sysinfo_ctx {
+	struct sysinfo *info;
+};
+
+static int sysinfo_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct sysinfo_ctx *ctx = (void *)ri->data;
+
+	if (!current_net_is_xenoid_android_runtime())
+		return 1;
+	ctx->info = (struct sysinfo *)regs->regs[0];
+	return 0;
+}
+
+static int sysinfo_post(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct sysinfo_ctx *ctx = (void *)ri->data;
+	struct sysinfo *info = ctx->info;
+	struct xenoid_memory_sample sample;
+
+	xenoid_sample_memory_state(&sample);
+	info->totalram = sample.total_pages * XENOID_MEMORY_PAGE_BYTES;
+	info->freeram = sample.free_pages * XENOID_MEMORY_PAGE_BYTES;
+	info->sharedram = sample.total_pages / 48 * XENOID_MEMORY_PAGE_BYTES;
+	info->bufferram = sample.total_pages / 96 * XENOID_MEMORY_PAGE_BYTES;
+	info->totalswap = sample.swap_bytes;
+	info->freeswap = sample.swap_bytes;
+	info->totalhigh = 0;
+	info->freehigh = 0;
+	info->procs = sample.procs;
+	info->mem_unit = 1;
+	return 0;
+}
+
+#define SYSINFO_PROBE(symbol) { \
+	.handler = sysinfo_post, .entry_handler = sysinfo_pre, \
+	.data_size = sizeof(struct sysinfo_ctx), .kp = { .symbol_name = symbol }, \
+	.maxactive = 64, \
+}
+static struct kretprobe sysinfo_kprobes[] = {
+	SYSINFO_PROBE("do_sysinfo"),
+	SYSINFO_PROBE("do_sysinfo.isra.0"),
+	SYSINFO_PROBE("do_sysinfo.constprop.0"),
+};
+#undef SYSINFO_PROBE
 
 static int statfs_fsid_set(const char *value, const struct kernel_param *kp)
 {
@@ -825,11 +888,160 @@ static struct kretprobe unlinkat_kp = {
     .maxactive = 32,
 };
 
+/* Wrap directory production, never the filled user buffer. The callback is
+ * synchronous within iterate_dir; kretprobe storage remains owned until post.
+ * Root/system and unrelated Linux namespaces retain the native directory view.
+ */
+static int directory_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct xenoid_dir_context *wrapper = (void *)ri->data;
+    struct dir_context *original = (struct dir_context *)regs->regs[1];
+
+    if (!current_is_android_app() || !current_net_is_xenoid_android_runtime() || !original)
+        return 1;
+    xenoid_dir_context_init(wrapper, original);
+    regs->regs[1] = (unsigned long)&wrapper->filtered;
+    return 0;
+}
+
+static int directory_post(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct xenoid_dir_context *wrapper = (void *)ri->data;
+
+    xenoid_dir_context_finish(wrapper);
+    return 0;
+}
+
+static struct kretprobe directory_kp = {
+    .handler = directory_post,
+    .entry_handler = directory_pre,
+    .data_size = sizeof(struct xenoid_dir_context),
+    .kp = { .symbol_name = "iterate_dir" },
+    .maxactive = 512,
+};
+
 /* Normalize generated executable mapping labels in procfs before userspace
  * consumers copy the records. */
 struct maps_seq_ctx {
     struct seq_file *seq;
     size_t count;
+};
+
+/* seq_file owns the buffer and its lock. Replace the producer record before
+ * seq_read_iter copies it, including when the caller opened the file via SVC. */
+static int telemetry_seq_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct maps_seq_ctx *ctx = (void *)ri->data;
+	struct seq_file *seq = (struct seq_file *)regs->regs[0];
+
+	if (!current_net_is_xenoid_android_runtime() || !seq)
+		return 1;
+	ctx->seq = seq;
+	ctx->count = seq->count;
+	return 0;
+}
+
+static void emit_meminfo_field(void *context, const char *name,
+			       unsigned long long kib)
+{
+	seq_printf(context, "%-16s%10llu kB\n", name, kib);
+}
+
+static int meminfo_seq_post(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct maps_seq_ctx *ctx = (void *)ri->data;
+	struct xenoid_memory_sample sample;
+
+	ctx->seq->count = ctx->count;
+	xenoid_sample_memory_state(&sample);
+	xenoid_emit_meminfo(&sample, emit_meminfo_field, ctx->seq);
+	return 0;
+}
+
+static void emit_irq_table(struct seq_file *seq, const struct xenoid_irq_row *rows,
+			   size_t count, bool soft)
+{
+	struct xenoid_statfs_net *xnet = xenoid_statfs_net_state();
+	u64 ms = div_u64(timens_add_boottime_ns(ktime_get_boottime_ns()), NSEC_PER_MSEC);
+	u32 seed = READ_ONCE(xnet->boot_seed);
+	unsigned int cpu;
+	size_t i;
+
+	seq_puts(seq, soft ? "                    " : "           ");
+	for (cpu = 0; cpu < XENOID_RAVEN_CPUS; cpu++)
+		seq_printf(seq, "CPU%-8u", cpu);
+	seq_putc(seq, '\n');
+	for (i = 0; i < count; i++) {
+		seq_printf(seq, "%*s:", soft ? 12 : 4, rows[i].label);
+		for (cpu = 0; cpu < XENOID_RAVEN_CPUS; cpu++)
+			seq_printf(seq, " %10llu", xenoid_irq_count(&rows[i], seed, cpu, ms));
+		if (rows[i].description)
+			seq_printf(seq, "  %s", rows[i].description);
+		seq_putc(seq, '\n');
+	}
+}
+
+static int interrupts_seq_post(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct maps_seq_ctx *ctx = (void *)ri->data;
+
+	ctx->seq->count = ctx->count;
+	if (!ctx->seq->index)
+		emit_irq_table(ctx->seq, xenoid_gs101_irqs, ARRAY_SIZE(xenoid_gs101_irqs), false);
+	return 0;
+}
+
+struct irq_iter_ctx {
+	loff_t *pos;
+};
+
+static int interrupts_next_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct irq_iter_ctx *ctx = (void *)ri->data;
+
+	if (!current_net_is_xenoid_android_runtime())
+		return 1;
+	ctx->pos = (loff_t *)regs->regs[2];
+	return 0;
+}
+
+static int interrupts_next_post(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct irq_iter_ctx *ctx = (void *)ri->data;
+
+	/* The synthesized table is one record. Returning EOF alone would allow
+	 * the next read to start from index 1 and enumerate every real IRQ. */
+	*ctx->pos = S64_MAX;
+	regs_set_return_value(regs, 0);
+	return 0;
+}
+
+static int softirqs_seq_post(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct maps_seq_ctx *ctx = (void *)ri->data;
+
+	ctx->seq->count = ctx->count;
+	emit_irq_table(ctx->seq, xenoid_gs101_softirqs, ARRAY_SIZE(xenoid_gs101_softirqs), true);
+	return 0;
+}
+
+#define TELEMETRY_SEQ_PROBE(name, symbol, post) \
+static struct kretprobe name = { \
+	.handler = post, .entry_handler = telemetry_seq_pre, \
+	.data_size = sizeof(struct maps_seq_ctx), .kp = { .symbol_name = symbol }, \
+	.maxactive = 64, \
+}
+TELEMETRY_SEQ_PROBE(meminfo_seq_kp, "meminfo_proc_show", meminfo_seq_post);
+TELEMETRY_SEQ_PROBE(interrupts_seq_kp, "show_interrupts", interrupts_seq_post);
+TELEMETRY_SEQ_PROBE(softirqs_seq_kp, "show_softirqs", softirqs_seq_post);
+#undef TELEMETRY_SEQ_PROBE
+
+static struct kretprobe interrupts_next_kp = {
+	.handler = interrupts_next_post,
+	.entry_handler = interrupts_next_pre,
+	.data_size = sizeof(struct irq_iter_ctx),
+	.kp = { .symbol_name = "int_seq_next" },
+	.maxactive = 64,
 };
 
 static bool bounded_has(const char *buf, size_t len, const char *needle)
@@ -1061,6 +1273,8 @@ static bool mount_seq_record(struct maps_seq_ctx *ctx, struct seq_file **seq_out
     record = seq->buf + ctx->count;
     record_len = seq->count - ctx->count;
     if (bounded_has(record, record_len, " /overlay.d/") ||
+        bounded_has(record, record_len, " /mnt/vendor/persist_staging") ||
+        bounded_has(record, record_len, " /xenoid") ||
         bounded_has(record, record_len, " /data/system/.core/")) {
         seq->count = ctx->count;
         return false;
@@ -2267,37 +2481,44 @@ static struct attribute *xenoid_selinux_attrs[] = {
 ATTRIBUTE_GROUPS(xenoid_selinux);
 
 /* ------------------------------------------------------------------ */
-/* Fake power_supply battery device.
-   redroid ships no battery driver, so /sys/class/power_supply/battery is empty
-   and healthd/BatteryManager report voltage=0 (a redroid tell). Registering a
-   minimal power_supply device gives healthd realistic battery values. */
+/* Power-supply device names are registered once by the shared module. Reads
+ * by the guest Health HAL or sysfs callers select their own netns sample. */
 #include <linux/power_supply.h>
-static int enable_battery = 1;
-static int battery_level = 83;
-static int battery_voltage_mv = 4100;
-static int battery_temperature_deci_c = 310;
-static int battery_status_android = 3;
-static int battery_plugged_android;
-static int battery_health_android = 2;
-static int battery_present = 1;
-static int battery_charge_full_design_uah = 5003000;
-static int battery_charge_full_uah = 5003000;
-static int battery_charge_counter_uah = 4152490;
-module_param(enable_battery, int, 0600);
-module_param(battery_level, int, 0600);
-module_param(battery_voltage_mv, int, 0600);
-module_param(battery_temperature_deci_c, int, 0600);
-module_param(battery_status_android, int, 0600);
-module_param(battery_plugged_android, int, 0600);
-module_param(battery_health_android, int, 0600);
-module_param(battery_present, int, 0600);
-module_param(battery_charge_full_design_uah, int, 0600);
-module_param(battery_charge_full_uah, int, 0600);
-module_param(battery_charge_counter_uah, int, 0600);
 
-static int xb_status(void)
+static int telemetry_battery_set(const char *value, const struct kernel_param *kp)
 {
-    switch (battery_status_android) {
+	struct xenoid_statfs_net *xnet;
+	struct xenoid_battery_sample sample;
+	unsigned long flags;
+	char extra;
+
+	(void)kp;
+	if (!current_net_is_xenoid_android_runtime())
+		return -EPERM;
+	xnet = xenoid_statfs_net_state();
+	if (!xnet)
+		return -ENODEV;
+	if (sscanf(value, "%d %d %d %d %d %d %d %d %d %d %d %c",
+		   &sample.level, &sample.voltage_mv, &sample.temperature_deci_c,
+		   &sample.status, &sample.plugged, &sample.health, &sample.present,
+		   &sample.charge_full_design_uah, &sample.charge_full_uah,
+		   &sample.charge_counter_uah, &sample.current_ua, &extra) != 11 ||
+	    !xenoid_battery_sample_valid(&sample))
+		return -EINVAL;
+	spin_lock_irqsave(&xnet->telemetry_lock, flags);
+	xnet->battery = sample;
+	spin_unlock_irqrestore(&xnet->telemetry_lock, flags);
+	return 0;
+}
+
+static const struct kernel_param_ops telemetry_battery_ops = {
+	.set = telemetry_battery_set,
+};
+module_param_cb(telemetry_battery, &telemetry_battery_ops, NULL, 0200);
+
+static int xb_status(int status)
+{
+    switch (status) {
     case 2: return POWER_SUPPLY_STATUS_CHARGING;
     case 3: return POWER_SUPPLY_STATUS_DISCHARGING;
     case 4: return POWER_SUPPLY_STATUS_NOT_CHARGING;
@@ -2306,9 +2527,9 @@ static int xb_status(void)
     }
 }
 
-static int xb_health(void)
+static int xb_health(int health)
 {
-    switch (battery_health_android) {
+    switch (health) {
     case 2: return POWER_SUPPLY_HEALTH_GOOD;
     case 3: return POWER_SUPPLY_HEALTH_OVERHEAT;
     case 4: return POWER_SUPPLY_HEALTH_DEAD;
@@ -2324,31 +2545,53 @@ static enum power_supply_property xb_props[] = {
     POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_HEALTH,
     POWER_SUPPLY_PROP_TECHNOLOGY, POWER_SUPPLY_PROP_CHARGE_TYPE,
     POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, POWER_SUPPLY_PROP_CHARGE_FULL,
-    POWER_SUPPLY_PROP_CHARGE_COUNTER,
+    POWER_SUPPLY_PROP_CHARGE_COUNTER, POWER_SUPPLY_PROP_CURRENT_NOW,
+    POWER_SUPPLY_PROP_CAPACITY_LEVEL, POWER_SUPPLY_PROP_ONLINE,
 };
 static int xb_get_property(struct power_supply *psy, enum power_supply_property psp,
                            union power_supply_propval *val)
 {
+    struct xenoid_statfs_net *xnet = xenoid_statfs_net_state();
+    struct xenoid_battery_sample sample;
+    unsigned long flags;
+
+    if (!xnet || !current_net_is_xenoid_android_runtime())
+        return -ENODATA;
+    spin_lock_irqsave(&xnet->telemetry_lock, flags);
+    sample = xnet->battery;
+    spin_unlock_irqrestore(&xnet->telemetry_lock, flags);
     switch (psp) {
-    case POWER_SUPPLY_PROP_STATUS:        val->intval = xb_status(); break;
-    case POWER_SUPPLY_PROP_PRESENT:       val->intval = battery_present; break;
-    case POWER_SUPPLY_PROP_CAPACITY:      val->intval = battery_level; break;
-    case POWER_SUPPLY_PROP_VOLTAGE_NOW:   val->intval = battery_voltage_mv * 1000; break;
-    case POWER_SUPPLY_PROP_TEMP:          val->intval = battery_temperature_deci_c; break;
-    case POWER_SUPPLY_PROP_HEALTH:        val->intval = xb_health(); break;
-    case POWER_SUPPLY_PROP_TECHNOLOGY:    val->intval = POWER_SUPPLY_TECHNOLOGY_LION; break;
+    case POWER_SUPPLY_PROP_STATUS:      val->intval = xb_status(sample.status); break;
+    case POWER_SUPPLY_PROP_PRESENT:     val->intval = sample.present; break;
+    case POWER_SUPPLY_PROP_CAPACITY:    val->intval = sample.level; break;
+    case POWER_SUPPLY_PROP_VOLTAGE_NOW: val->intval = sample.voltage_mv * 1000; break;
+    case POWER_SUPPLY_PROP_TEMP:        val->intval = sample.temperature_deci_c; break;
+    case POWER_SUPPLY_PROP_HEALTH:      val->intval = xb_health(sample.health); break;
     case POWER_SUPPLY_PROP_CHARGE_TYPE:
-        val->intval = battery_plugged_android && battery_status_android == 2
+        val->intval = sample.status == 2
             ? POWER_SUPPLY_CHARGE_TYPE_STANDARD : POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
         break;
     case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-        val->intval = battery_charge_full_design_uah;
+        val->intval = sample.charge_full_design_uah;
         break;
     case POWER_SUPPLY_PROP_CHARGE_FULL:
-        val->intval = battery_charge_full_uah;
+        val->intval = sample.charge_full_uah;
         break;
     case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-        val->intval = battery_charge_counter_uah;
+        val->intval = sample.charge_counter_uah;
+        break;
+    case POWER_SUPPLY_PROP_CURRENT_NOW:
+        val->intval = sample.current_ua;
+        break;
+    case POWER_SUPPLY_PROP_ONLINE:
+        val->intval = sample.present;
+        break;
+    case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
+        val->intval = sample.level <= 5 ? POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL :
+                      sample.level <= 15 ? POWER_SUPPLY_CAPACITY_LEVEL_LOW :
+                      sample.level >= 100 ? POWER_SUPPLY_CAPACITY_LEVEL_FULL :
+                      sample.level >= 90 ? POWER_SUPPLY_CAPACITY_LEVEL_HIGH :
+                      POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
         break;
     default: return -EINVAL;
     }
@@ -2361,7 +2604,45 @@ static const struct power_supply_desc xb_desc = {
     .num_properties = ARRAY_SIZE(xb_props),
     .get_property = xb_get_property,
 };
+
+static enum power_supply_property charger_props[] = { POWER_SUPPLY_PROP_ONLINE };
+
+static int xb_charger_get_property(struct power_supply *psy, enum power_supply_property psp,
+                                  union power_supply_propval *val)
+{
+    struct xenoid_statfs_net *xnet = xenoid_statfs_net_state();
+    unsigned long flags;
+    int plugged = 0;
+
+    if (psp != POWER_SUPPLY_PROP_ONLINE)
+        return -EINVAL;
+    if (xnet && current_net_is_xenoid_android_runtime()) {
+        spin_lock_irqsave(&xnet->telemetry_lock, flags);
+        plugged = xnet->battery.plugged;
+        spin_unlock_irqrestore(&xnet->telemetry_lock, flags);
+    }
+    val->intval = plugged &&
+        ((plugged == 1 && psy->desc->type == POWER_SUPPLY_TYPE_MAINS) ||
+         (plugged == 2 && psy->desc->type == POWER_SUPPLY_TYPE_USB) ||
+         (plugged == 4 && psy->desc->type == POWER_SUPPLY_TYPE_WIRELESS));
+    return 0;
+}
+
+/* These remain present across a charge-state transition: Health discovers
+ * available charger paths once at initialization. Distinct device names
+ * avoid intercepting any real supplies on a Linux ARM64 host. */
+#define CHARGER(name_str, supply_type) { \
+    .name = name_str, .type = supply_type, .properties = charger_props, \
+    .num_properties = ARRAY_SIZE(charger_props), .get_property = xb_charger_get_property, \
+}
+static const struct power_supply_desc xb_chargers[] = {
+    CHARGER("gs101-ac", POWER_SUPPLY_TYPE_MAINS),
+    CHARGER("gs101-usb", POWER_SUPPLY_TYPE_USB),
+    CHARGER("gs101-wireless", POWER_SUPPLY_TYPE_WIRELESS),
+};
+#undef CHARGER
 static struct power_supply *xb_psy;
+static struct power_supply *xb_charger_devices[ARRAY_SIZE(xb_chargers)];
 
 /* ------------------------------------------------------------------ */
 /* init / exit                                                         */
@@ -2371,6 +2652,8 @@ static struct kretprobe *rprobes[] = {
     &faccessat_kp, &unlinkat_kp, &readlink_kp, &maps_seq_kp, &smaps_seq_kp,
     &mountinfo_seq_kp, &mounts_seq_kp, &mountstats_seq_kp, &status_seq_kp,
     &affinity_kp, &statfs_kp,
+    &meminfo_seq_kp, &interrupts_seq_kp, &interrupts_next_kp, &softirqs_seq_kp,
+    &directory_kp,
 };
 static struct kretprobe *seclabel_rprobes[] = {
     &igs_kp, &vfs_xattr_kp, &aa_gpa_kp, &tiocsti_kp,
@@ -2387,6 +2670,14 @@ static bool selinux_class_registered;
 
 static void unregister_protection(void)
 {
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(xb_charger_devices); i++) {
+        if (xb_charger_devices[i]) {
+            power_supply_unregister(xb_charger_devices[i]);
+            xb_charger_devices[i] = NULL;
+        }
+    }
     if (xb_psy) {
         power_supply_unregister(xb_psy);
         xb_psy = NULL;
@@ -2531,7 +2822,16 @@ static int __init xenoid_kmod_init(void)
         pr_err("xenoid_kmod: required power supply failed: %d\n", ret);
         goto fail;
     }
-    power_supply_changed(xb_psy);
+    for (i = 0; i < ARRAY_SIZE(xb_chargers); i++) {
+        struct power_supply *charger = power_supply_register(NULL, &xb_chargers[i], NULL);
+
+        if (IS_ERR(charger)) {
+            ret = PTR_ERR(charger);
+            pr_err("xenoid_kmod: required charger supply failed: %d\n", ret);
+            goto fail;
+        }
+        xb_charger_devices[i] = charger;
+    }
 
     pr_info("xenoid_kmod: loaded with %u required probes\n",
             rprobes_registered + seclabel_rprobes_registered + 2);

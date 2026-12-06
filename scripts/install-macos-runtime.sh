@@ -37,6 +37,22 @@ sdkmanager_path() {
   return 1
 }
 
+COLIMA_MEMORY_GB="${XENOID_COLIMA_MEMORY_GB:-}"
+if [[ -z "$COLIMA_MEMORY_GB" ]]; then
+  physical_bytes="$(sysctl -n hw.memsize 2>/dev/null || printf 0)"
+  [[ "$physical_bytes" =~ ^[0-9]+$ ]] || physical_bytes=0
+  if (( physical_bytes >= 24 * 1024 * 1024 * 1024 )); then
+    COLIMA_MEMORY_GB=12
+  else
+    COLIMA_MEMORY_GB=8
+  fi
+fi
+[[ "$COLIMA_MEMORY_GB" =~ ^[0-9]+$ ]] && (( COLIMA_MEMORY_GB >= 8 && COLIMA_MEMORY_GB <= 256 )) || {
+  echo "XENOID_COLIMA_MEMORY_GB must be an integer between 8 and 256" >&2
+  exit 64
+}
+COLIMA_START="colima start --arch aarch64 --vm-type vz --memory $COLIMA_MEMORY_GB --cpu 8 --disk 120"
+
 cmds=(
   "brew install docker docker-buildx colima android-platform-tools scrcpy openjdk@17 rustup"
   "register Homebrew docker-buildx in the Docker CLI plugin directory"
@@ -48,7 +64,7 @@ cmds=(
   "brew install --cask android-commandlinetools"
   "sdkmanager --sdk_root=$SDK_ROOT --licenses"
   "sdkmanager --sdk_root=$SDK_ROOT platform-tools platforms;android-35 build-tools;35.0.0 ndk;$NDK_VERSION cmake;$CMAKE_VERSION"
-  "colima start --arch aarch64 --vm-type vz --memory 8 --cpu 8"
+  "$COLIMA_START"
   "docker --context colima pull --platform linux/arm64 $BASE_IMAGE_DIRECT (content-addressed mirror fallback)"
   "colima ssh -- sh -c '<ensure binder_linux and mount binderfs>'"
 )
@@ -148,7 +164,7 @@ mkdir -p "$SDK_ROOT"
   "ndk;$NDK_VERSION" \
   "cmake;$CMAKE_VERSION"
 
-colima start --arch aarch64 --vm-type vz --memory 8 --cpu 8
+$COLIMA_START
 if docker --context colima pull --platform linux/arm64 "$BASE_IMAGE_DIRECT"; then
   BASE_IMAGE_SOURCE="$BASE_IMAGE_DIRECT"
 else

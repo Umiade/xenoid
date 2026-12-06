@@ -44,7 +44,7 @@ The full profile is staged at:
 
 System services and native helpers consume the staged profile for non-mutable surfaces such as sensors, boot ID reads, the `/data` `statfs` `f_fsid`, the Widevine DRM `deviceUniqueId`, and battery values. `device regenerate` rewrites these staged values in place and rotates the profile's uniqueness factors without recreating the container.
 
-For microG, regeneration also enters `googleIdentityMode=offline-seeded`: GSF check-in remains disabled, so FCM registration/delivery are unavailable and `cloudMessaging` is no longer a required runtime capability.
+For microG, default regeneration enters `googleIdentityMode=offline-seeded`: GSF check-in remains disabled, so FCM registration/delivery are unavailable and `cloudMessaging` is no longer a required runtime capability. Passing `--google-identity-mode online-checkin` clears prior check-in/GCM state, triggers a fresh server-assigned GSF ID over the configured network/proxy, and keeps `googleIdentityMode=provider-managed` with FCM active.
 
 ## Canonical Raven contract
 
@@ -52,15 +52,17 @@ For microG, regeneration also enters `googleIdentityMode=offline-seeded`: GSF ch
 
 The same profile owns the surfaces that need cross-layer agreement:
 
-- 1440 x 3120 at 560 dpi, physical 512 ppi, with real 60/120 Hz display modes
-- eight Tensor CPU cores, 12 GiB memory, and a grow-only sparse 128,000,000,000-byte UFS 3.1 data image with an Android-facing f2fs contract
-- 5003 mAh typical / 4905 mAh minimum battery capacity and coherent charge fields
-- Raven sensor identities (LSM6DSR, MMC56X3X, TMD3719, ICP10101, CHRE fusion sensors, and the private VD6282 rear-light sensor)
-- one back and one front Camera2 device with per-camera geometry and output tables; only the rear device exposes flash/torch
+- 1440 x 3120 at 560 dpi, physical 512 ppi, with triple-buffered gralloc and real 60/120 Hz display modes
+- eight Tensor `gs101` CPU cores with dynamic `/proc/interrupts`, `/proc/iomem`, and `/proc/softirqs`, dynamic `sysinfo()`/`/proc/meminfo` parity, and a grow-only sparse 128,000,000,000-byte UFS 3.1 data image with an Android-facing f2fs contract
+- 5003 mAh typical / 4905 mAh minimum battery capacity with live-drifting discharge/charge voltage, current, and thermal telemetry
+- Raven sensor identities (`LSM6DSR`, `MMC56X3X`, `TMD3719`, `ICP10101`, CHRE fusion sensors, and `VD6282`) with touch-coupled IMU impulses (`touch_impulse.bin`) and datasheet-matched Gaussian noise floor
+- app-scoped `Mali-G78` (`ARM`, vendor `0x13B5`) GLES 3.2 and Vulkan physical-device identity for `uid >= 10000` while system renderers keep untouched host/guest driver strings
+- one back and one front Camera2 `FULL` device with simulated autofocus state transitions, AE/AWB lock support, per-camera geometry, and rear flash/torch
+- Raven virtual Audio HAL (`audio.primary.raven.so` + clean AOSP Codec2 XML), AIDL GNSS HAL (`IGnss/default`, 18 multi-constellation SVs coupled to country/coordinate profiles), and AIDL under-display optical Fingerprint HAL (`IFingerprint/default`)
 
 The `provenance` object records Google specifications, AOSP Raven sources, the factory image, the community sensor registry, and community-derived camera geometry. Community-derived fields are not represented as Google-published values. Body dimensions, weight, color, benchmark results, and other facts without an Android runtime owner do not belong in the profile.
 
-PackageManager feature declarations follow implemented HAL behavior rather than Pixel marketing specifications. NFC, UWB, fingerprint/UDFPS, true NR, autofocus, OIS, full/manual/RAW camera, HiFi sensor, and head-tracker support remain absent until their owning subsystem exists. The active cellular profile is LTE-only and each carrier's band list must be a subset of the official G8V0U LTE matrix.
+PackageManager feature declarations follow implemented HAL behavior rather than Pixel marketing specifications. `camera.autofocus`, `camera.level.full`, `fingerprint`, `audio.output`, `audio.low_latency`, `microphone`, `location`, `location.gps`, `location.network`, `bluetooth`, and `bluetooth_le` are declared alongside their virtual HALs; NFC, UWB, true NR, OIS, manual/RAW camera, HiFi sensor, and head-tracker support remain absent until their owning subsystem exists. The active cellular profile is LTE-only and each carrier's band list must be a subset of the official G8V0U LTE matrix.
 
 The 128 GB value is logical sparse capacity, not host-space preallocation. The profile's `capacityBytes == sectorSizeBytes * sectorCount` invariant drives `/proc/partitions`, `/proc/diskstats`, `/dev/block/sda`, the Raven userdata by-name alias, and block sysfs as one Android storage view. Its `filesystem: f2fs` value also drives canonical mount records and both libc and direct-syscall `statfs`/`fstatfs` results for unprivileged and isolated apps. The persistent backing image remains ext4 for grow-only recovery, and privileged maintenance paths retain that real view. Container/Colima memory budgets may remain below the 12 GiB Android view; those host budgets do not change the guest-visible device contract.
 
@@ -85,15 +87,28 @@ The daemon stages the global hiding policy under:
 /data/local/tmp/xenoid-hide/policy.json
 ```
 
-Policy surfaces include:
+Policy and runtime stealth surfaces include:
 
-- root files / `su` path
-- Magisk/Zygisk markers
-- Frida process/port markers
-- debug/test-key properties
-- package visibility
+- control-plane invisibility (`dev.xenoid.daemon` filtered from `appId >= 10000` in `AppsFilterImpl`/`ComputerEngine`, removed from `LAUNCHER`, using `specialUse` FGS)
+- neutral init/vendor/mount names (`init.gs101.rc`, `libril-gs101.so`, `/mnt/vendor/persist_staging`, and hidden `qemu`/`redroid`/`xenoid` properties in `xenoid-prop-area` and `xenoid_zygote`)
+- kernel-level `filldir64` kretprobe filtering raw `__NR_getdents64` directory enumeration for unprivileged Android apps alongside eBPF path hiding
+- root files / `su` path, Magisk/Zygisk markers, Frida process/port markers, debug/test-key properties, and package/process/TCP port denylists
+- fail-closed `inspectionClean` acceptance verifying zero active Frida servers, deployed payloads, or temporary CA overlays before production readiness
 
-Global hiding is enforced by prop-area, bind overlays, kmod/eBPF, and the ordinary `app_process64` compatibility dependency; the daemon, CLI, and MCP expose one policy contract.
+Global hiding is enforced by prop-area, bind overlays, kmod/eBPF, `services.jar` package filtering, and the ordinary `app_process64` compatibility dependency; the daemon, CLI, and MCP expose one policy contract.
+`dev.xenoid.hide/v1` accepts boolean `hideRoot`, `hideFrida`,
+`hideHookFrameworks`, and `hideAdb`; string-to-string `propertyOverrides`;
+string arrays `packageDenylist` and `processNameDenylist`; and TCP ports as
+integers or decimal strings. Invalid types, duplicate rules, overlong property
+values, and unknown fields are rejected before publication. Empty deny lists
+remain empty; explicit rules are independent of the built-in category switches.
+Omitting a policy reuses the persisted policy, or the default on first use.
+
+Policy publication is atomic. Already-running app processes retain their
+inherited policy; `restartRequired` means restart the complete runtime to apply
+it to every process. Disabling a category does not restore deleted root files
+or re-enable packages. ADB listener configuration remains host-owned: app-visible
+ADB property overrides never change the real listening port.
 
 The engine host does not pretend to run Android's SELinux policy. Kmod owns compatibility labels and SELinuxfs metadata; eBPF denies ordinary Android application reads and writes to those control nodes with `EACCES`, matching the Android 13 application boundary. Isolated applications are also denied ptrace and non-Unix socket creation at the corresponding kernel security hooks. These controls preserve application-visible isolation without claiming that the host kernel can answer arbitrary Android SELinux policy-oracle queries.
 

@@ -548,7 +548,7 @@ def recommended_action(plan: ConvergencePlan, *, resumed: bool = False) -> str:
         return "start"
     if plan.image_action == "ensure-desired":
         return "image-required"
-    if plan.daemon_action == "install":
+    if plan.daemon_action in {"install", "reconcile"}:
         return "daemon-only"
     if plan.deploy_components and any(
         action == "deploy" for action in plan.deploy_components.values()
@@ -1139,7 +1139,7 @@ class ConvergencePlanner:
             proxy_action = "recovery"
         else:
             proxy_action = self._simple_action(proxy_state, converge="reconcile")
-        if daemon_action == "install":
+        if daemon_action in {"install", "reconcile"} and proxy_action != "recovery":
             proxy_action = "reconcile"
         keybox_action = self._simple_action(keybox_state, converge="reconcile")
         camera_action = self._simple_action(camera_state, converge="reconcile")
@@ -1179,10 +1179,15 @@ class ConvergencePlanner:
             and isinstance(location_host.get("pending"), Mapping)
             else {}
         )
+        fresh_preseed = (
+            runtime_state == "absent"
+            and runtime.get("freshPreseedEligible") is True
+        )
         boot_seed_action = (
             "initialize_replace"
             if runtime.get("bootSeedRequired") is True
             or runtime_state == "absent"
+            and not fresh_preseed
             and location_state == "pending"
             and location_pending.get("phase") in {"new", "staged"}
             else "none"
@@ -2057,11 +2062,22 @@ class ConvergenceExecutor:
             or deploy_required
         )
         if control_required and (journal_state is None or "control_ready" not in completed):
-            self._phase_call(
-                "control_ready", "reconcile_control_plane", reporter, deadline
+            control_result = self._phase_call(
+                "control_ready",
+                "reconcile_control_plane",
+                reporter,
+                deadline,
+                expected_container_id=final_container_id,
             )
+            updates: dict[str, Any] = {}
+            if control_result.get("inspectionRestarted") is True and final_actions.get("proxy") == "reuse":
+                final_actions = {**final_actions, "proxy": "reconcile"}
+                if journal_state is not None and journal_state.get("liveResolution") is not None:
+                    updates["liveResolution"] = {
+                        **journal_state["liveResolution"], "componentActions": final_actions,
+                    }
             if journal_state is not None:
-                journal_state = self.journal.advance("control_ready")
+                journal_state = self.journal.advance("control_ready", **updates)
                 completed.add("control_ready")
                 self._verify_after_phase(journal_state, skip_build=True)
 
@@ -2114,7 +2130,6 @@ class ConvergenceExecutor:
                 "fresh_bootstrap": (
                     journal_state is not None
                     and plan.runtime_action == "create"
-                    and plan.boot_seed_action == "initialize_replace"
                     and journal_state.get("oldContainerId") is None
                 ),
             },
@@ -2162,6 +2177,29 @@ class ConvergenceExecutor:
         if accepted.get("ok") is not True:
             code = _safe_code(accepted.get("errorCode"), "live_acceptance_failed")
             raise ConvergenceError(code, phase="accepted")
+        if callable(getattr(self.manager, "daemon_client", None)):
+            from .research import ResearchController, ResearchError
+            research = ResearchController(self.manager)
+            for method_name in (
+                "reconcile_inspection_host",
+                "port_forward_reconcile",
+                "network_shape_reconcile",
+            ):
+                try:
+                    reconciled = getattr(research, method_name)()
+                except ResearchError as exc:
+                    raise ConvergenceError(
+                        _safe_code(getattr(exc, "code", None), "research_reconcile_failed"),
+                        phase="accepted",
+                    ) from exc
+                if not isinstance(reconciled, Mapping) or reconciled.get("ok") is not True:
+                    code = (
+                        reconciled.get("errorCode", reconciled.get("error"))
+                        if isinstance(reconciled, Mapping) else None
+                    )
+                    raise ConvergenceError(
+                        _safe_code(code, "research_reconcile_failed"), phase="accepted"
+                    )
         # The control plane (adb/adbd transport, rootd, daemon bootstrap) is now
         # accepted for this exact container instantiation. Record its StartedAt
         # so a healthy repeated up stays a no-op, while an out-of-band restart
@@ -2465,9 +2503,147 @@ class ConvergenceExecutor:
         skip_build: bool,
         allow_absent: bool = False,
     ) -> None:
+        envelope_method = getattr(self.manager, "observe_runtime_envelope", None)
+        if callable(envelope_method):
+            envelope = _call_supported(envelope_method)
+            if not isinstance(envelope, Mapping):
+                raise ConvergenceError("convergence_observation_invalid")
+            self._validate_runtime_envelope(
+                journal_state,
+                envelope,
+                allow_absent=allow_absent,
+            )
+            return
         observation = self._observe(skip_build=skip_build)
         self._validate_resume_state(journal_state, observation, allow_absent=allow_absent)
 
+    def _validate_runtime_envelope(
+        self,
+        journal_state: Mapping[str, Any],
+        envelope: Mapping[str, Any],
+        *,
+        allow_absent: bool = False,
+    ) -> None:
+        runtime = (
+            envelope.get("runtime")
+            if isinstance(envelope.get("runtime"), Mapping)
+            else envelope
+        )
+        if not isinstance(runtime, Mapping):
+            raise ConvergenceError("convergence_observation_invalid")
+        state = runtime.get("state")
+        if state not in {"absent", "stopped", "running"}:
+            raise ConvergenceError("convergence_observation_invalid")
+        for flag in ("ownershipValid", "integrationIdentityValid", "storageValid"):
+            if not isinstance(runtime.get(flag), bool):
+                raise ConvergenceError("convergence_observation_invalid")
+        for flag in ("ownershipValid", "integrationIdentityValid"):
+            if runtime.get(flag) is not True:
+                raise ConvergenceError(
+                    "convergence_state_conflict", recommended_action="resource-conflict"
+                )
+        if runtime.get("storageError") is not None:
+            raise ConvergenceError("convergence_state_conflict", recommended_action="resource-conflict")
+        plan = ConvergencePlan.from_dict(journal_state["plan"])
+        completed = set(journal_state.get("completed", ()))
+        if runtime.get("storageValid") is not True:
+            storage_recovery_allowed = (
+                state == "absent"
+                and "storage_converged" not in completed
+                and (
+                    plan.runtime_action == "create"
+                    or plan.runtime_action == "recreate"
+                    and "container_removed" in completed
+                    or plan.boot_seed_action == "initialize_replace"
+                    and "seed_initialized" in completed
+                )
+            )
+            if not storage_recovery_allowed:
+                raise ConvergenceError(
+                    "convergence_state_conflict", recommended_action="resource-conflict"
+                )
+        current_id = runtime.get("containerId")
+        if current_id is not None and not isinstance(current_id, str):
+            raise ConvergenceError("convergence_observation_invalid")
+        expected_ids = {
+            journal_state.get("oldContainerId"),
+            journal_state.get("seedContainerId"),
+            journal_state.get("newContainerId"),
+        } - {None}
+        if current_id is not None and current_id not in expected_ids:
+            raise ConvergenceError(
+                "convergence_state_conflict", recommended_action="resource-conflict"
+            )
+        if current_id is None and not allow_absent:
+            phase = journal_state.get("phase")
+            removal_ready = (
+                "seed_initialized" in completed
+                if plan.boot_seed_action == "initialize_replace"
+                else (
+                    plan.runtime_action == "recreate"
+                    and journal_state.get("oldContainerId") is not None
+                    and "quarantined" in completed
+                    and (
+                        plan.image_action != "ensure-desired"
+                        or "image_ensured" in completed
+                    )
+                    and (
+                        plan.protection_action != "maintenance"
+                        or "shared_protection_maintained" in completed
+                    )
+                )
+            )
+            absent_allowed = (
+                phase in {"container_removed", "storage_converged"}
+                or removal_ready
+                or (
+                    plan.runtime_action == "create"
+                    and _PHASE_INDEX[str(phase)]
+                    < _PHASE_INDEX["container_created"]
+                )
+            )
+            if not absent_allowed:
+                raise ConvergenceError(
+                    "convergence_state_conflict", recommended_action="resource-conflict"
+                )
+        boot_seed = journal_state.get("bootSeedTarget") or {}
+        for observed_key, journal_key, target_key in (
+            ("dataUuid", "observedDataUuid", "dataUuid"),
+            ("rootfsUuid", "observedRootfsUuid", "rootfsUuid"),
+        ):
+            if observed_key not in runtime:
+                continue
+            current = runtime.get(observed_key) or None
+            allowed = {journal_state.get(journal_key), boot_seed.get(target_key)} - {None}
+            if current is not None and current not in allowed:
+                raise ConvergenceError(
+                    "convergence_state_conflict", recommended_action="resource-conflict"
+                )
+            if (
+                "storage_converged" in completed
+                and journal_state.get(journal_key) is not None
+                and current != journal_state.get(journal_key)
+            ):
+                raise ConvergenceError(
+                    "convergence_state_conflict", recommended_action="resource-conflict"
+                )
+        if (
+            not allow_absent
+            and journal_state.get("regenerationTransactionId") is None
+            and "runtime_started" in completed
+            and state != "running"
+        ):
+            boot_seed_target = journal_state.get("bootSeedTarget")
+            boot_seed_adoptable = boot_seed_target is None or (
+                runtime.get("storageValid") is True
+                and runtime.get("dataUuid") == boot_seed_target.get("dataUuid")
+                and runtime.get("rootfsUuid") == boot_seed_target.get("rootfsUuid")
+            )
+            if not boot_seed_adoptable:
+                raise ConvergenceError(
+                    "convergence_state_conflict", recommended_action="resource-conflict"
+                )
+            raise ConvergenceError("convergence_inputs_changed")
     def _validate_resume_state(
         self,
         journal_state: Mapping[str, Any],

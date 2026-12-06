@@ -16,9 +16,13 @@ from pathlib import Path
 SCHEMA = "dev.xenoid.runtime-context/v1"
 EXECUTABLES = {
     "payload/android.hardware.camera.provider-service-aidl",
+    "payload/android.hardware.gnss-service.raven",
+    "payload/android.hardware.biometrics.fingerprint-service.raven",
     "payload/android.hardware.radio.config-service.xenoid",
     "payload/android.hardware.security.keymint-service",
     "payload/app_process64",
+    "payload/toolbox",
+    "payload/toybox",
     "payload/xenoid-app-process",
     "payload/xenoid-hide-helper",
     "payload/xenoid-init",
@@ -289,6 +293,7 @@ cleanup() {
 }
 trap cleanup EXIT
 DAEMON="$ARTIFACT_ROOT/daemon/app/build/outputs/apk/debug/app-debug.apk"
+STREAMER="$ARTIFACT_ROOT/native/xenoid-streamer/xenoid-streamer.jar"
 INPUT="$ARTIFACT_ROOT/native/xenoid-input/xenoid-input"
 HIDE="$ARTIFACT_ROOT/native/xenoid-hide/xenoid-hide"
 OVERLAY="$ARTIFACT_ROOT/native/xenoid-hide/xenoid-overlay"
@@ -299,6 +304,15 @@ ZYGOTE="$ARTIFACT_ROOT/native/xenoid-zygote/libxenoid_zygote.so"
 SVCMAN="$ARTIFACT_ROOT/native/xenoid-svcman/libxenoid_svcman.so"
 PIVOT="$ARTIFACT_ROOT/native/xenoid-pivot/xenoid-pivot"
 SENSORSHAL="$ARTIFACT_ROOT/native/xenoid-sensorshal/xenoid-sensorshal"
+AUDIOHAL="$ARTIFACT_ROOT/native/xenoid-audiohal/audio.primary.raven.so"
+AUDIO_POLICY="$ARTIFACT_ROOT/runtime/redroid/audio_policy_configuration.xml"
+MEDIA_CODECS="$ARTIFACT_ROOT/runtime/redroid/media_codecs_raven.xml"
+GNSSHAL="$ARTIFACT_ROOT/native/xenoid-gnsshal/android.hardware.gnss-service.raven"
+GNSS_VINTF="$ARTIFACT_ROOT/native/xenoid-gnsshal/android.hardware.gnss.IGnss.xml"
+GNSS_RC="$ARTIFACT_ROOT/native/xenoid-gnsshal/android.hardware.gnss-service.raven.rc"
+BIOMETRICSHAL="$ARTIFACT_ROOT/native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven"
+BIOMETRICS_VINTF="$ARTIFACT_ROOT/native/xenoid-biometricshal/android.hardware.biometrics.fingerprint.IFingerprint.xml"
+BIOMETRICS_RC="$ARTIFACT_ROOT/native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven.rc"
 CAMERA_PROVIDER="$ARTIFACT_ROOT/native/xenoid-camerahal/android.hardware.camera.provider-service-aidl"
 GRALLOC="$ARTIFACT_ROOT/native/xenoid-gralloc/gralloc.redroid.so"
 HWCOMPOSER="$ARTIFACT_ROOT/native/xenoid-hwcomposer/hwcomposer.raven.so"
@@ -318,8 +332,10 @@ RADIO_CONFIG_VINTF="$ARTIFACT_ROOT/native/xenoid-radio-config/android.hardware.r
 }
 python3 "$ROOT/scripts/smoke-hardware-features.py" --contract "$HARDWARE_FEATURES" >/dev/null
 for artifact in \
-  "$DAEMON" "$INPUT" "$HIDE" "$OVERLAY" "$PROFILE" "$NETCTL" \
+  "$DAEMON" "$STREAMER" "$INPUT" "$HIDE" "$OVERLAY" "$PROFILE" "$NETCTL" \
   "$PROP_AREA" "$PIVOT" "$ZYGOTE" "$SENSORSHAL" "$GRALLOC" \
+  "$AUDIOHAL" "$AUDIO_POLICY" "$MEDIA_CODECS" "$GNSSHAL" "$GNSS_VINTF" "$GNSS_RC" \
+  "$BIOMETRICSHAL" "$BIOMETRICS_VINTF" "$BIOMETRICS_RC" \
   "$HWCOMPOSER" "$CAMERA_PROVIDER" "$MEDIA_PROFILES" "$RIL" \
   "$RADIO_CONFIG" "$TEESIM_KEYMINT" "$KEYMINT_VINTF" \
   "$SENSORS_VINTF" "$CAMERA_VINTF" "$RIL_VINTF" \
@@ -341,6 +357,7 @@ if [[ -n "$GOOGLE_PAYLOAD" ]]; then
   cp -pR "$GOOGLE_PAYLOAD"/. "$OUT/payload/google-services/"
 fi
 cp "$DAEMON" "$OUT/payload/xenoid-daemon.apk"
+cp "$STREAMER" "$OUT/payload/xenoid-streamer.jar"
 mkdir -p "$OUT/payload/XenoidDaemon"
 cp "$DAEMON" "$OUT/payload/XenoidDaemon/XenoidDaemon.apk"
 chmod 0755 "$OUT/payload/XenoidDaemon"
@@ -355,6 +372,15 @@ cp "$NETCTL" "$OUT/payload/xenoid-netctl"
 cp "$PROP_AREA" "$OUT/payload/xenoid-prop-area"
 cp "$PIVOT" "$OUT/payload/xenoid-init"
 cp "$SENSORSHAL" "$OUT/payload/xenoid-sensorshal"
+cp "$AUDIOHAL" "$OUT/payload/audio.primary.raven.so"
+cp "$AUDIO_POLICY" "$OUT/payload/audio_policy_configuration.xml"
+cp "$MEDIA_CODECS" "$OUT/payload/media_codecs_raven.xml"
+cp "$GNSSHAL" "$OUT/payload/android.hardware.gnss-service.raven"
+cp "$GNSS_VINTF" "$OUT/payload/android.hardware.gnss.IGnss.xml"
+cp "$GNSS_RC" "$OUT/payload/android.hardware.gnss-service.raven.rc"
+cp "$BIOMETRICSHAL" "$OUT/payload/android.hardware.biometrics.fingerprint-service.raven"
+cp "$BIOMETRICS_VINTF" "$OUT/payload/android.hardware.biometrics.fingerprint.IFingerprint.xml"
+cp "$BIOMETRICS_RC" "$OUT/payload/android.hardware.biometrics.fingerprint-service.raven.rc"
 cp "$SENSORS_VINTF" "$OUT/payload/android.hardware.sensors.ISensors.xml"
 cp "$CAMERA_PROVIDER" "$OUT/payload/android.hardware.camera.provider-service-aidl"
 cp "$GRALLOC" "$OUT/payload/gralloc.redroid.so"
@@ -401,12 +427,15 @@ if command -v "${DOCKER[0]}" >/dev/null 2>&1; then
     # the canonical hardware identity is correct before graphics initialization.
     _required_extract_ok=1
     "${DOCKER[@]}" cp "$_cid:/system/bin/app_process64" "$OUT/payload/app_process64" >/dev/null || _required_extract_ok=0
+    "${DOCKER[@]}" cp "$_cid:/system/bin/toybox" "$OUT/payload/toybox" >/dev/null || _required_extract_ok=0
+    "${DOCKER[@]}" cp "$_cid:/system/bin/toolbox" "$OUT/payload/toolbox" >/dev/null || _required_extract_ok=0
     "${DOCKER[@]}" cp "$_cid:/system/bin/servicemanager" "$OUT/payload/servicemanager" >/dev/null || _required_extract_ok=0
     "${DOCKER[@]}" cp "$_cid:/system/bin/app_process64" "$OUT/payload/xenoid-app-process" >/dev/null || _required_extract_ok=0
     "${DOCKER[@]}" cp "$_cid:/system/lib64/libui.so" "$OUT/payload/libui.so" >/dev/null || _required_extract_ok=0
     "${DOCKER[@]}" cp "$_cid:/system/lib64/libselinux.so" "$OUT/payload/libselinux.so" >/dev/null || _required_extract_ok=0
     "${DOCKER[@]}" cp "$_cid:/vendor/lib64/hw/gralloc.redroid.so" "$OUT/payload/gralloc.base.redroid.so" >/dev/null || _required_extract_ok=0
     "${DOCKER[@]}" cp "$_cid:/vendor/lib64/hw/hwcomposer.redroid.so" "$OUT/payload/hwcomposer.redroid.so" >/dev/null || _required_extract_ok=0
+    "${DOCKER[@]}" cp "$_cid:/vendor/etc/init/android.hardware.audio.service.rc" "$OUT/payload/android.hardware.audio.service.rc" >/dev/null || _required_extract_ok=0
     # This library is patched below only to report a locked, verified
     # SoftKeymaster RootOfTrust; it does not provide hardware-backed KeyMint.
     "${DOCKER[@]}" cp "$_cid:/system/framework/services.jar" "$OUT/payload/services.jar" >/dev/null || _required_extract_ok=0
@@ -435,6 +464,8 @@ if command -v "${DOCKER[0]}" >/dev/null 2>&1; then
     fi
     python3 "${_props_args[@]}"
     python3 "$ROOT/scripts/patch-app-process-needed.py" "$OUT/payload/app_process64"
+    python3 "$ROOT/scripts/patch-servicemanager-needed.py" "$OUT/payload/toybox" --library libpiex_shim.so
+    python3 "$ROOT/scripts/patch-servicemanager-needed.py" "$OUT/payload/toolbox" --library libpiex_shim.so
     # servicemanager loads the isolated-inventory shim as a leading dependency
     # the same way app_process64 loads libpiex_shim.so; its string table has no
     # in-segment padding, so the sibling patcher relocates it to end of file.
@@ -453,6 +484,9 @@ if command -v "${DOCKER[0]}" >/dev/null 2>&1; then
       "$OUT/payload/services.jar" "$OUT/payload/services.runtime.jar" \
       --google-provider "$_services_provider"
     mv "$OUT/payload/services.runtime.jar" "$OUT/payload/services.jar"
+    if ! grep -q "socket \.xenoid_audio_tap " "$OUT/payload/android.hardware.audio.service.rc"; then
+      printf '\n    socket .xenoid_audio_tap stream 0660 audioserver system\n' >> "$OUT/payload/android.hardware.audio.service.rc"
+    fi
     if [[ "$GOOGLE_PROVIDER" == "microg" ]]; then
       # Stage the pinned canonical microG product policy into the Google
       # services payload, after the third-party APKs and before Xenoid files.
@@ -592,20 +626,21 @@ else
   echo "docker is required to extract runtime payloads from $IMAGE" >&2
   exit 1
 fi
-cat > "$OUT/payload/xenoid.rc" <<'RC'
+cat > "$OUT/payload/init.gs101.rc" <<'RC'
 on early-init
     mkdir /dev/input 0755 root root
-    start xenoid-input
-    start xenoid-cellular-watch
+    setprop persist.sys.display.refresh ${ro.boot.display_refresh:-120}
+    start vendor.inputflinger-hal
+    start vendor.ril-netctl
 
-service xenoid-input /system/bin/xenoid-input serve
+service vendor.inputflinger-hal /system/bin/xenoid-input serve
     class core
     user root
     group root input
 
 # Preserve Docker's lease-owned dual-stack link before netd starts, then restore
 # addresses, gateways, and control-plane rules after Android boot completes.
-service xenoid-cellular-watch /system/bin/xenoid-netctl cellular-watch
+service vendor.ril-netctl /system/bin/xenoid-netctl cellular-watch
     class core
     user root
     group root inet net_admin net_raw
@@ -614,16 +649,24 @@ service xenoid-cellular-watch /system/bin/xenoid-netctl cellular-watch
     disabled
 
 on init
-    start xenoid-sensorshal
-    start vendor.radio-config-xenoid
+    start vendor.sensors-hal-aidl
+    start vendor.radio-config-aidl
+
+# App-visible Mali properties must not break the owning EGL/Vulkan loader.
+# Guest-mode Mali symlinks are baked into the read-only rootfs; override them
+# via bind-mount only when a non-default DRM driver is active at boot.
+on property:ro.hardware.egl=*
+    exec -- /system/bin/sh -c 'set -eu; v="${ro.hardware.egl}"; [ "$v" != angle ] && [ "$v" != mali ] || exit 0; d=/vendor/lib64/egl; for n in EGL GLESv1_CM GLESv2; do [ -f "$d/lib${n}_${v}.so" ] && [ -e "$d/lib${n}_mali.so" ] && mount -o bind "$d/lib${n}_${v}.so" "$d/lib${n}_mali.so"; done'
+on property:ro.hardware.vulkan=*
+    exec -- /system/bin/sh -c 'set -eu; v="${ro.hardware.vulkan}"; [ "$v" != pastel ] && [ "$v" != mali ] || exit 0; [ -f "/vendor/lib64/hw/vulkan.${v}.so" ] && [ -e /vendor/lib64/hw/vulkan.mali.so ] && mount -o bind "/vendor/lib64/hw/vulkan.${v}.so" /vendor/lib64/hw/vulkan.mali.so'
 
 # Bind identity proc/sysfs files in init's mount namespace before zygote and
 # system_server fork. Post-boot docker/rootd mounts live in a different mount
 # namespace and cannot make raw-syscall readers agree with libc readers.
 on post-fs-data
-    exec_start xenoid-overlay
+    exec_start vendor.gs101-sysfs
 
-service xenoid-overlay /system/bin/xenoid-overlay-helper apply
+service vendor.gs101-sysfs /system/bin/xenoid-overlay-helper apply
     class core
     user root
     group root
@@ -632,8 +675,7 @@ service xenoid-overlay /system/bin/xenoid-overlay-helper apply
 
 # Property-area identity runs after /dev/__properties__ is mounted and writable.
 on property:sys.boot_completed=1
-    start xenoid-cellular-ready
-    start xenoid-props
+    start vendor.gs101-props
 
 # Every adbd start/stop/restart bumps the init.svc.adbd area serial. App
 # processes inherit the zygote's expected generation (2), and out-of-band
@@ -641,9 +683,9 @@ on property:sys.boot_completed=1
 # futex(EAGAIN). Re-run the area patcher on each adbd state change to
 # re-normalize the serial instead of waiting for the next convergence.
 on property:init.svc.adbd=*
-    start xenoid-props
+    start vendor.gs101-props
 
-service xenoid-props /system/bin/xenoid-prop-area --identity
+service vendor.gs101-props /system/bin/xenoid-prop-area --identity
     class main
     user root
     group root
@@ -652,12 +694,12 @@ service xenoid-props /system/bin/xenoid-prop-area --identity
 
 # Virtual AIDL sensor HAL. Must register with servicemanager before system_server's
 # SensorService initializes the ISensors HAL connection, so start it at init.
-service xenoid-sensorshal /system/bin/xenoid-sensorshal
+service vendor.sensors-hal-aidl /system/bin/xenoid-sensorshal
     class main
     user root
     group root
 
-service vendor.radio-config-xenoid /vendor/bin/hw/android.hardware.radio.config-service.xenoid
+service vendor.radio-config-aidl /vendor/bin/hw/android.hardware.radio.config-service.xenoid
     class hal
     user radio
     group radio system
@@ -692,7 +734,7 @@ assert_no_artifact_markers() {
   local marker
   for marker in "$@"; do
     if LC_ALL=C strings "$artifact" | grep -Fi "$marker" >/dev/null; then
-      echo "camera runtime artifact contains prohibited marker '$marker': $artifact" >&2
+      echo "runtime artifact contains prohibited marker '$marker': $artifact" >&2
       exit 1
     fi
   done
@@ -706,6 +748,13 @@ assert_no_artifact_markers "$OUT/payload/android.hardware.security.keymint-servi
   xenoid mock replay /Users/ /home/
 assert_no_artifact_markers "$OUT/payload/gralloc.redroid.so" \
   mock replay inject /Users/ /home/
+for artifact in \
+  "$OUT/payload/audio.primary.raven.so" \
+  "$OUT/payload/android.hardware.gnss-service.raven" \
+  "$OUT/payload/android.hardware.biometrics.fingerprint-service.raven" \
+  "$OUT/payload/xenoid-streamer.jar"; do
+  assert_no_artifact_markers "$artifact" xenoid-mock mock replay /Users/ /home/
+done
 # Gralloc consumes the one owned device-profile directory. Permit only that
 # intentional product token; any extra branded string remains a build failure.
 python3 - "$OUT/payload/gralloc.redroid.so" <<'PY'
@@ -735,7 +784,9 @@ for artifact in \
     xenoid mock replay inject /Users/ /home/
 done
 chmod 755 "$OUT/payload/xenoid-input" "$OUT/payload/xenoid-hide-helper" "$OUT/payload/xenoid-overlay-helper" "$OUT/payload/xenoid-profile-helper" "$OUT/payload/xenoid-netctl"
-chmod 0755 "$OUT/payload/android.hardware.security.keymint-service"
+chmod 0755 "$OUT/payload/android.hardware.security.keymint-service" \
+  "$OUT/payload/android.hardware.gnss-service.raven" \
+  "$OUT/payload/android.hardware.biometrics.fingerprint-service.raven"
 # VINTF fragments must be world-readable: libvintf in unprivileged readers
 # (keystore2 runs as the keystore user) fails the whole device-manifest parse on
 # an unreadable fragment, and keystore2 then crashes dereferencing the result.
@@ -744,6 +795,10 @@ chmod 0644 "$OUT/payload/android.hardware.security.keymint-service.rc" \
   "$OUT/payload/android.hardware.radio.IRadio.xml" \
   "$OUT/payload/android.hardware.radio.config.IRadioConfig.xml" \
   "$OUT/payload/android.hardware.sensors.ISensors.xml" \
+  "$OUT/payload/android.hardware.gnss.IGnss.xml" \
+  "$OUT/payload/android.hardware.gnss-service.raven.rc" \
+  "$OUT/payload/android.hardware.biometrics.fingerprint.IFingerprint.xml" \
+  "$OUT/payload/android.hardware.biometrics.fingerprint-service.raven.rc" \
   "$OUT/payload/android.hardware.camera.provider.ICameraProvider.xml"
 cat > "$OUT/Dockerfile" <<DOCKER
 FROM $IMAGE
@@ -751,6 +806,7 @@ __GOOGLE_LABELS__
 __GOOGLE_COPY__
 COPY payload/xenoid-init /xenoid-init
 COPY payload/xenoid-input /data/local/tmp/xenoid-input
+COPY --chmod=644 payload/xenoid-streamer.jar /system/framework/xenoid-streamer.jar
 COPY payload/xenoid-input /system/bin/xenoid-input
 COPY payload/xenoid-hide-helper /data/local/tmp/xenoid-hide-helper
 COPY payload/xenoid-profile-helper /data/local/tmp/xenoid-profile-helper
@@ -762,7 +818,18 @@ COPY payload/xenoid-prop-area /system/bin/xenoid-prop-area
 COPY payload/xenoid-overlay-helper /system/bin/xenoid-overlay-helper
 COPY --chmod=755 payload/xenoid-netctl /system/bin/xenoid-netctl
 COPY payload/xenoid-sensorshal /system/bin/xenoid-sensorshal
-COPY --chmod=644 payload/libxenoid-ril.so /vendor/lib64/libxenoid-ril.so
+COPY --chmod=644 payload/audio.primary.raven.so /vendor/lib64/hw/audio.primary.raven.so
+COPY --chmod=644 payload/audio.primary.raven.so /vendor/lib64/hw/audio.primary.redroid.so
+COPY --chmod=644 payload/android.hardware.audio.service.rc /vendor/etc/init/android.hardware.audio.service.rc
+COPY --chmod=644 payload/audio_policy_configuration.xml /vendor/etc/audio_policy_configuration.xml
+COPY --chmod=644 payload/media_codecs_raven.xml /vendor/etc/media_codecs.xml
+COPY --chmod=755 payload/android.hardware.gnss-service.raven /vendor/bin/hw/android.hardware.gnss-service.raven
+COPY --chmod=644 payload/android.hardware.gnss.IGnss.xml /vendor/etc/vintf/manifest/android.hardware.gnss.IGnss.xml
+COPY --chmod=644 payload/android.hardware.gnss-service.raven.rc /vendor/etc/init/android.hardware.gnss-service.raven.rc
+COPY --chmod=755 payload/android.hardware.biometrics.fingerprint-service.raven /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.raven
+COPY --chmod=644 payload/android.hardware.biometrics.fingerprint.IFingerprint.xml /vendor/etc/vintf/manifest/android.hardware.biometrics.fingerprint.IFingerprint.xml
+COPY --chmod=644 payload/android.hardware.biometrics.fingerprint-service.raven.rc /vendor/etc/init/android.hardware.biometrics.fingerprint-service.raven.rc
+COPY --chmod=644 payload/libxenoid-ril.so /vendor/lib64/libril-gs101.so
 COPY --chmod=755 payload/android.hardware.radio.config-service.xenoid /vendor/bin/hw/android.hardware.radio.config-service.xenoid
 COPY payload/android.hardware.radio.IRadio.xml /vendor/etc/vintf/manifest/android.hardware.radio.IRadio.xml
 COPY payload/android.hardware.radio.config.IRadioConfig.xml /vendor/etc/vintf/manifest/android.hardware.radio.config.IRadioConfig.xml
@@ -773,7 +840,7 @@ COPY --chmod=644 payload/privapp-permissions-xenoid.xml /system/etc/permissions/
 COPY payload/android.hardware.sensors.ISensors.xml /vendor/etc/vintf/manifest/android.hardware.sensors.ISensors.xml
 COPY payload/android.hardware.camera.provider-service-aidl /system/bin/hw/android.hardware.camera.provider-service-aidl
 COPY payload/android.hardware.camera.provider.ICameraProvider.xml /vendor/etc/vintf/manifest/android.hardware.camera.provider.ICameraProvider.xml
-COPY payload/xenoid.rc /system/etc/init/xenoid.rc
+COPY payload/init.gs101.rc /system/etc/init/init.gs101.rc
 COPY payload/android.hardware.camera.provider-service-aidl.rc /system/etc/init/android.hardware.camera.provider-service-aidl.rc
 COPY payload/init.zygote64.rc /system/etc/init/hw/init.zygote64.rc
 # Deterministic Android 13 KeyMint HAL service. keystore2 resolves the declared
@@ -800,6 +867,8 @@ COPY --chmod=644 payload/services.jar /system/framework/services.jar
 # Legacy HIDL LTE identities derive bands from EARFCN and use profile bandwidth.
 COPY --chmod=644 payload/telephony-common.jar /system/framework/telephony-common.jar
 COPY --chmod=755 payload/app_process64 /system/bin/app_process64
+COPY --chmod=755 payload/toybox /system/bin/toybox
+COPY --chmod=755 payload/toolbox /system/bin/toolbox
 COPY --chmod=755 payload/xenoid-app-process /system/bin/xenoid-app-process
 COPY --chmod=644 payload/libpiex_shim.so /system/lib64/libpiex_shim.so
 # servicemanager gets a leading libxenoid_svcman.so dependency that restores

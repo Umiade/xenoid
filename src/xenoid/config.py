@@ -28,8 +28,22 @@ DEFAULT_RUNTIME_TAG = "xenoid/redroid:local"
 MICROG_PLAY_RELEASE = "microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0"
 DEFAULT_GOOGLE_SERVICES_PROVIDER = "microg"
 DEFAULT_GOOGLE_SERVICES_RELEASE = MICROG_PLAY_RELEASE
+# Config policy can evolve independently of committed resource ownership.
 INSTANCE_SCHEMA_VERSION = 2
 LEASE_SCHEMA_VERSION = 1
+RUNTIME_RESOURCE_FIELDS = (
+    "gpu_mode",
+    "gpu_render_node",
+    "display_refresh_hz",
+    "memory_mb",
+    "cpus",
+    "shm_size_mb",
+    "pids_limit",
+)
+_INIT_RUNTIME_OVERRIDE_FIELDS = frozenset(RUNTIME_RESOURCE_FIELDS) | {
+    "google_services_provider",
+    "google_services_release",
+}
 INSTANCE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 RESOURCE_TAG_RE = re.compile(r"^[0-9a-f]{12}$")
 _RESOURCE_TAG_DOMAIN = b"xenoid-instance/v1\0"
@@ -44,6 +58,7 @@ _IMAGE_NAME_RE = re.compile(
 )
 _IMAGE_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_GPU_RENDER_NODE_RE = re.compile(r"/dev/dri/renderD([1-9][0-9]{2})")
 _LEASE_EPOCH_DOMAIN = b"xenoid-lease-network-epoch/v1\0"
 _NETWORK_EPOCH_RE = re.compile(r"^[0-9a-f]{32}$")
 _LEASE_SLOTS = 1000
@@ -66,10 +81,16 @@ _LEGACY_IDENTITY_FIELDS = {
 _CONTROLLED_DOCKER_ARGS = {
     "--add-host",
     "--cgroupns",
+    "--cpu-period",
+    "--cpu-quota",
+    "--cpus",
+    "--device",
+    "--device-cgroup-rule",
     "--dns",
     "--dns-option",
     "--dns-search",
     "--entrypoint",
+    "--gpus",
     "--hostname",
     "--ip",
     "--ip6",
@@ -79,26 +100,32 @@ _CONTROLLED_DOCKER_ARGS = {
     "--link",
     "--mac-address",
     "--mount",
+    "--memory",
     "--name",
     "--net",
     "--network",
     "--network-alias",
     "--platform",
     "--pid",
+    "--pids-limit",
     "--privileged",
     "--publish",
     "--pull",
     "--publish-all",
     "--restart",
     "--rm",
+    "--shm-size",
     "--userns",
     "--uts",
     "--volume",
     "-P",
+    "-h",
     "-l",
+    "-m",
     "-p",
     "-v",
 }
+_CONTROLLED_DOCKER_SHORT_ARGS = frozenset("Phlmpv")
 
 
 class InstanceError(RuntimeError):
@@ -348,6 +375,13 @@ class XenoidConfig:
     network_dns_servers: list[str] = field(
         default_factory=lambda: ["1.1.1.1", "8.8.8.8"]
     )
+    gpu_mode: str = "auto"
+    gpu_render_node: str = ""
+    display_refresh_hz: int = 60
+    memory_mb: int = 4096
+    cpus: float = 4.0
+    shm_size_mb: int = 512
+    pids_limit: int = 4096
 
 
 def new_instance_config(
@@ -368,7 +402,7 @@ def new_instance_config(
 def _validate_config(cfg: XenoidConfig) -> None:
     validate_instance_name(cfg.instance_name)
     _validated_uuid(cfg.instance_id)
-    if cfg.schema_version != INSTANCE_SCHEMA_VERSION:
+    if type(cfg.schema_version) is not int or cfg.schema_version != INSTANCE_SCHEMA_VERSION:
         raise InstanceError("instance_identity_mismatch", "unsupported instance config schema")
     if cfg.backend not in {"colima-docker", "macos-colima", "linux-docker"}:
         raise InstanceError("resource_conflict", "unsupported backend")
@@ -388,20 +422,40 @@ def _validate_config(cfg: XenoidConfig) -> None:
     from .google_services import validate_provider_release
 
     validate_provider_release(cfg.google_services_provider, cfg.google_services_release)
-    if not isinstance(cfg.android_adb_port, int) or not 1024 <= cfg.android_adb_port <= 65535:
+    if type(cfg.android_adb_port) is not int or not 1024 <= cfg.android_adb_port <= 65535:
         raise InstanceError("resource_conflict", "invalid Android ADB port")
+    if cfg.gpu_mode not in ("auto", "drm", "guest"):
+        raise InstanceError("resource_conflict", "gpu_mode must be auto, drm, or guest")
+    if cfg.gpu_render_node != "":
+        node = (
+            _GPU_RENDER_NODE_RE.fullmatch(cfg.gpu_render_node)
+            if isinstance(cfg.gpu_render_node, str) else None
+        )
+        if node is None or not 128 <= int(node[1]) <= 255:
+            raise InstanceError("resource_conflict", "gpu_render_node must be empty or /dev/dri/renderD<N> (128-255)")
+    if type(cfg.display_refresh_hz) is not int or cfg.display_refresh_hz not in (60, 120):
+        raise InstanceError("resource_conflict", "display_refresh_hz must be 60 or 120")
+    if type(cfg.cpus) not in (int, float) or not 1.0 <= cfg.cpus <= 64.0:
+        raise InstanceError("resource_conflict", "cpus must be a number between 1 and 64")
+    for name, minimum, maximum in (
+        ("memory_mb", 2048, 65536),
+        ("shm_size_mb", 128, 8192),
+        ("pids_limit", 512, 65536),
+    ):
+        value = getattr(cfg, name)
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise InstanceError("resource_conflict", f"{name} must be an integer between {minimum} and {maximum}")
     if not isinstance(cfg.extra_docker_args, list) or not all(
         isinstance(value, str) for value in cfg.extra_docker_args
     ):
         raise InstanceError("resource_conflict", "extra_docker_args must be a string list")
     for argument in cfg.extra_docker_args:
-        option = argument.split("=", 1)[0]
-        attached_short = any(
-            argument.startswith(short) and argument != short
-            for short in ("-l", "-p", "-v")
-        )
-        if option in _CONTROLLED_DOCKER_ARGS or attached_short:
-            raise InstanceError("resource_conflict", "extra_docker_args overrides managed identity")
+        option = argument.partition("=")[0]
+        # Docker's pflag permits a memory argument immediately after -m or
+        # after bundled boolean shorthands (e.g. -itm4g).
+        short = option[1:].lstrip("iqt") if option.startswith("-") and not option.startswith("--") else ""
+        if argument == "--" or option in _CONTROLLED_DOCKER_ARGS or short[:1] in _CONTROLLED_DOCKER_SHORT_ARGS:
+            raise InstanceError("resource_conflict", "extra_docker_args overrides managed container options")
     if not isinstance(cfg.network_dns_servers, list) or not cfg.network_dns_servers:
         raise InstanceError("resource_conflict", "network_dns_servers must not be empty")
     normalized: set[str] = set()
@@ -786,6 +840,10 @@ def _allocate_lease_locked(
 
 def _config_from_dict(data: Mapping[str, Any]) -> XenoidConfig:
     normalized = dict(data)
+    if type(normalized.get("schema_version")) is int and normalized["schema_version"] == 1:
+        # Missing resource policy inherits the dataclass defaults. Loading
+        # alone must not rewrite the config or any committed ownership record.
+        normalized["schema_version"] = INSTANCE_SCHEMA_VERSION
     if normalized.get("image") in _OBSOLETE_DEFAULT_IMAGES:
         normalized["image"] = DEFAULT_IMAGE
     allowed = set(XenoidConfig.__dataclass_fields__)
@@ -974,15 +1032,10 @@ def initialize_instance(
             "resource_conflict",
             "init template and source instance are mutually exclusive",
         )
-    if (
-        overrides
-        and from_instance is not None
-        and set(overrides)
-        - {"google_services_provider", "google_services_release"}
-    ):
+    if from_instance is not None and overrides and set(overrides) - _INIT_RUNTIME_OVERRIDE_FIELDS:
         raise InstanceError(
             "resource_conflict",
-            "init source accepts only explicit Google-services overrides",
+            "init source accepts only explicit runtime resource and Google-services overrides",
         )
     config_path = instance_config_path(root, name)
     registry_root = (
@@ -1006,10 +1059,7 @@ def initialize_instance(
             )
             resolved_overrides = _config_template_overrides(template)
             if overrides:
-                allowed_override_keys = set(resolved_overrides) | {
-                    "google_services_provider",
-                    "google_services_release",
-                }
+                allowed_override_keys = set(resolved_overrides) | _INIT_RUNTIME_OVERRIDE_FIELDS
                 unknown_override = set(overrides) - allowed_override_keys
                 if unknown_override:
                     raise InstanceError(

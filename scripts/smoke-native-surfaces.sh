@@ -43,6 +43,8 @@ cat > "$TMP/surfaces.c" <<'C'
 #include <sys/auxv.h>
 #include <sys/sysinfo.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <sys/xattr.h>
 static int bad=0;
@@ -56,14 +58,33 @@ int main(){
   prctl(PR_SET_NAME,"gmain",0,0,0); char nm[16]={0}; prctl(PR_GET_NAME,nm,0,0,0); check(strcmp(nm,"main")==0,"prctl_name",nm);
   long configured=sysconf(_SC_NPROCESSORS_CONF), online=sysconf(_SC_NPROCESSORS_ONLN);
   check(configured==8 && online==8,"sysconf_cpu","8");
-  long pages=sysconf(_SC_PHYS_PAGES), available=sysconf(_SC_AVPHYS_PAGES);
-  check(pages==3145728 && available==1572864,"sysconf_pages","12GiB/6GiB");
   cpu_set_t affinity; CPU_ZERO(&affinity);
   check(sched_getaffinity(0,sizeof(affinity),&affinity)==0 && CPU_COUNT(&affinity)==8,"affinity_cpu","0-7");
-  struct sysinfo si={0};
-  check(sysinfo(&si)==0 && (unsigned long long)si.totalram*si.mem_unit==12884901888ULL
-        && (unsigned long long)si.freeram*si.mem_unit==6442450944ULL
-        && si.totalswap==0,"sysinfo_memory","12GiB/6GiB/0swap");
+  struct sysinfo libc_info={0}, raw_info={0};
+  check(sysinfo(&libc_info)==0 && syscall(SYS_sysinfo,&raw_info)==0,
+        "sysinfo_interfaces","libc and syscall");
+  long pages=sysconf(_SC_PHYS_PAGES), available=sysconf(_SC_AVPHYS_PAGES);
+  long long libc_free=(long long)libc_info.freeram*libc_info.mem_unit;
+  long long raw_free=(long long)raw_info.freeram*raw_info.mem_unit;
+  check(pages*getpagesize()==12884901888LL &&
+        llabs(available*(long long)getpagesize()-raw_free)<=4096,
+        "sysconf_pages","12 GiB total; kernel free pages");
+  check((unsigned long long)raw_info.totalram*raw_info.mem_unit==12884901888ULL
+        && raw_free>=3113851290LL && raw_free<=4724464025LL && llabs(raw_free-libc_free)<=4096
+        && raw_info.totalswap==0 && raw_info.procs>=430 && raw_info.procs<=540,
+        "sysinfo_memory","virtual memory bounds and libc/syscall agreement");
+  FILE *memory=fopen("/proc/meminfo", "r");
+  unsigned long long free_kib=0, available_kib=0, cached_kib=0, value;
+  char key[64];
+  while(memory && fscanf(memory,"%63s %llu kB\n",key,&value)==2){
+    if(!strcmp(key,"MemFree:")) free_kib=value;
+    if(!strcmp(key,"MemAvailable:")) available_kib=value;
+    if(!strcmp(key,"Cached:")) cached_kib=value;
+  }
+  if(memory) fclose(memory);
+  check(free_kib && llabs((long long)free_kib*1024-raw_free)<=4096
+        && available_kib==free_kib+cached_kib,
+        "meminfo_memory","MemFree matches sysinfo within 4 KiB");
   unsigned long p=getauxval(AT_PLATFORM); check(p && strcmp((char*)p,"aarch64")==0,"getauxval_platform",p?(char*)p:"null");
   ssize_t xattr_size=getxattr("/proc/self","security.selinux",NULL,0);
   char selinux_context[128]={0};

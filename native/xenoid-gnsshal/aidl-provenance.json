@@ -1,0 +1,9 @@
+{
+  "source": "https://android.googlesource.com/platform/hardware/interfaces/+/0162af698935100a590b7359581ac8b1b80693e5/gnss/aidl/aidl_api/android.hardware.gnss/2/",
+  "interface": "android.hardware.gnss",
+  "version": 2,
+  "hash": "fc957f1d3d261d065ff5e5415f2d21caa79c310f",
+  "license": "Apache-2.0",
+  "licenseUrl": "https://www.apache.org/licenses/LICENSE-2.0",
+  "notice": "Frozen AIDL sources are copied verbatim with their AOSP copyright and license headers. Generated NDK bindings are build output, not vendored source. No physical RF reception, modem assistance, calibrated antenna data, or hardware attestation is claimed."
+}

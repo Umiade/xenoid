@@ -17,6 +17,7 @@
 #define _GNU_SOURCE
 
 #include "../xenoid-gralloc/android_compat.h"
+#include "../xenoid-gralloc/display_profile.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -40,7 +41,6 @@
 #define RAVEN_CONFIG_60HZ 0
 #define RAVEN_CONFIG_120HZ 1
 #define RAVEN_CONFIG_COUNT 2
-#define RAVEN_DEFAULT_CONFIG RAVEN_CONFIG_120HZ
 #define RAVEN_PERIOD_60HZ_NS INT64_C(16666667)
 #define RAVEN_PERIOD_120HZ_NS INT64_C(8333333)
 #define BASE_HWC_PATH "/vendor/lib64/hw/hwcomposer.redroid.so"
@@ -427,7 +427,8 @@ static int raven_open(const hw_module_t* module, const char* id,
     wrapper->base = base;
     wrapper->base_dso = base_dso;
     wrapper->base_config = base_config;
-    wrapper->active_config = RAVEN_DEFAULT_CONFIG;
+    wrapper->active_config = raven_initial_refresh_hz() == 60 ? RAVEN_CONFIG_60HZ
+                                                             : RAVEN_CONFIG_120HZ;
     wrapper->base_procs.owner = wrapper;
     wrapper->base_procs.public_procs.invalidate = base_invalidate;
     wrapper->base_procs.public_procs.vsync = base_vsync;

@@ -34,7 +34,7 @@ RESULT_SCHEMA = "dev.xenoid.artifacts/v1"
 # edits that do not change build semantics keep existing records reusable.
 # Bump it whenever identity inputs, record semantics, or executed command
 # construction change in a way that must invalidate prior records.
-BUILDER_SCHEMA = 2
+BUILDER_SCHEMA = 3
 _DIGEST_STORE_NAME = "digests-v1.json"
 _DIGEST_STORE_SCHEMA = 1
 _DIGEST_RACY_WINDOW_NS = 2_000_000_000
@@ -337,6 +337,20 @@ _TARGET_LIST = (
         environment=(*_ANDROID_ENV, "XENOID_STANDALONE_APK"),
     ),
     _target(
+        "screenStreamer",
+        ("scripts/build-streamer.sh",),
+        (
+            "scripts/build-streamer.sh",
+            "scripts/android-sdk-root.sh",
+            "scripts/xenoid_archive.py",
+            "native/xenoid-streamer/src/**/*.java",
+        ),
+        (OutputSpec("native/xenoid-streamer/xenoid-streamer.jar", 0o644),),
+        "native/xenoid-streamer",
+        cpu_slots=2,
+        tools=("jdk", "android"),
+    ),
+    _target(
         "keymint",
         ("scripts/build-keymint.sh", "--build"),
         (
@@ -364,14 +378,14 @@ _TARGET_LIST = (
     _target(
         "input",
         ("scripts/build-native-input.sh",),
-        (*_COMMON_ANDROID, "scripts/build-native-input.sh", "native/xenoid-input/xenoid_input.c", "native/xenoid-input/Makefile", "native/xenoid-input/README.md"),
+        (*_COMMON_ANDROID, "scripts/build-native-input.sh", "native/xenoid-input/xenoid_input.c", "native/xenoid-input/xenoid_touch_impulse.h", "native/xenoid-input/Makefile", "native/xenoid-input/README.md"),
         (_out("native/xenoid-input/xenoid-input"),),
         "native/xenoid-input",
     ),
     _target(
         "hide",
         ("scripts/build-native-hide.sh",),
-        (*_COMMON_ANDROID, "scripts/build-native-hide.sh", "native/xenoid-hide/xenoid_hide.c", "native/xenoid-hide/Makefile"),
+        (*_COMMON_ANDROID, "scripts/build-native-hide.sh", "native/xenoid-hide/xenoid_hide.c", "native/xenoid-hide/xenoid_policy.c", "native/xenoid-hide/xenoid_policy.h", "native/xenoid-hide/Makefile"),
         (_out("native/xenoid-hide/xenoid-hide"),),
         "native/xenoid-hide",
     ),
@@ -408,6 +422,8 @@ _TARGET_LIST = (
             "native/xenoid-hide/xenoid_overlay.c",
             "native/xenoid-hide/xenoid_power_supply.c",
             "native/xenoid-hide/xenoid_power_supply.h",
+            "native/xenoid-kmod/xenoid_telemetry.h",
+            "native/xenoid-input/xenoid_touch_impulse.h",
         ),
         (_out("native/xenoid-hide/xenoid-overlay"),),
         "native/xenoid-hide",
@@ -415,7 +431,7 @@ _TARGET_LIST = (
     _target(
         "zygote",
         ("scripts/build-native-zygote.sh", "arm64"),
-        (*_COMMON_ANDROID, "scripts/build-native-zygote.sh", "native/xenoid-zygote/xenoid_zygote.c", "native/xenoid-zygote/xenoid_drm.c", "native/xenoid-zygote/xenoid_drm_sret.S", "native/xenoid-shim/xenoid_shim.c"),
+        (*_COMMON_ANDROID, "scripts/build-native-zygote.sh", "native/xenoid-zygote/xenoid_zygote.c", "native/xenoid-zygote/xenoid_gles_vk.c", "native/xenoid-zygote/xenoid_drm.c", "native/xenoid-zygote/xenoid_drm_sret.S", "native/xenoid-shim/xenoid_shim.c", "native/xenoid-hide/xenoid_policy.c", "native/xenoid-hide/xenoid_policy.h"),
         (_out("native/xenoid-zygote/libxenoid_zygote.so"),),
         "native/xenoid-zygote",
     ),
@@ -425,6 +441,24 @@ _TARGET_LIST = (
         (*_COMMON_ANDROID, "scripts/build-native-svcman.sh", "native/xenoid-svcman/xenoid_svcman.c"),
         (_out("native/xenoid-svcman/libxenoid_svcman.so"),),
         "native/xenoid-svcman",
+    ),
+    _target(
+        "audioHal",
+        ("scripts/build-audio-hal.sh", "arm64"),
+        (
+            *_COMMON_ANDROID,
+            "scripts/build-audio-hal.sh",
+            "native/xenoid-audiohal/audio_hw.c",
+            "native/xenoid-audiohal/audio_compat.h",
+            "runtime/redroid/audio_policy_configuration.xml",
+            "runtime/redroid/media_codecs_raven.xml",
+        ),
+        (
+            _out("native/xenoid-audiohal/audio.primary.raven.so"),
+            OutputSpec("runtime/redroid/audio_policy_configuration.xml", 0o644),
+            OutputSpec("runtime/redroid/media_codecs_raven.xml", 0o644),
+        ),
+        "native/xenoid-audiohal",
     ),
     _target(
         "sensorsHal",
@@ -438,6 +472,9 @@ _TARGET_LIST = (
             "native/xenoid-sensorshal/xenoid_sensors_hal.cpp",
             "native/xenoid-sensorshal/sensor_catalog.cpp",
             "native/xenoid-sensorshal/sensor_catalog.h",
+            "native/xenoid-sensorshal/xenoid_imu.h",
+            "native/xenoid-input/xenoid_touch_impulse.h",
+            "native/xenoid-gralloc/display_profile.h",
             "native/xenoid-sensorshal/aidl/**/*.aidl",
             "native/xenoid-sensorshal/android.hardware.sensors.ISensors.xml",
         ),
@@ -446,6 +483,33 @@ _TARGET_LIST = (
             OutputSpec("native/xenoid-sensorshal/android.hardware.sensors.ISensors.xml", 0o644),
         ),
         "native/xenoid-sensorshal",
+        cpu_slots=2,
+        environment=_PLATFORM_LIB_ENV,
+    ),
+    _target(
+        "gnssHal",
+        ("scripts/build-gnss-hal.sh", "arm64"),
+        (
+            *_COMMON_ANDROID,
+            "scripts/build-gnss-hal.sh",
+            "scripts/hal-build-lib.sh",
+            "scripts/platform-libs.sh",
+            "scripts/sanitize-aidl-output.py",
+            "native/xenoid-gnsshal/gnss_service.cpp",
+            "native/xenoid-gnsshal/gnss_model.cpp",
+            "native/xenoid-gnsshal/gnss_model.h",
+            "native/xenoid-gnsshal/aidl/**/*.aidl",
+            "native/xenoid-gnsshal/aidl/.hash",
+            "native/xenoid-gnsshal/aidl-provenance.json",
+            "native/xenoid-gnsshal/android.hardware.gnss.IGnss.xml",
+            "native/xenoid-gnsshal/android.hardware.gnss-service.raven.rc",
+        ),
+        (
+            _out("native/xenoid-gnsshal/android.hardware.gnss-service.raven"),
+            OutputSpec("native/xenoid-gnsshal/android.hardware.gnss.IGnss.xml", 0o644),
+            OutputSpec("native/xenoid-gnsshal/android.hardware.gnss-service.raven.rc", 0o644),
+        ),
+        "native/xenoid-gnsshal",
         cpu_slots=2,
         environment=_PLATFORM_LIB_ENV,
     ),
@@ -459,6 +523,7 @@ _TARGET_LIST = (
             "native/xenoid-gralloc/gralloc.cpp",
             "native/xenoid-gralloc/mapper.cpp",
             "native/xenoid-gralloc/framebuffer.cpp",
+            "native/xenoid-gralloc/display_profile.h",
             "native/xenoid-gralloc/gr.h",
             "native/xenoid-gralloc/gralloc_priv.h",
             "native/xenoid-gralloc/android_compat.h",
@@ -471,9 +536,34 @@ _TARGET_LIST = (
     _target(
         "hwcomposer",
         ("scripts/build-hwcomposer.sh", "arm64"),
-        (*_COMMON_ANDROID, "scripts/build-hwcomposer.sh", "native/xenoid-hwcomposer/hwcomposer_wrapper.c", "native/xenoid-gralloc/android_compat.h"),
+        (*_COMMON_ANDROID, "scripts/build-hwcomposer.sh", "native/xenoid-hwcomposer/hwcomposer_wrapper.c", "native/xenoid-gralloc/display_profile.h", "native/xenoid-gralloc/android_compat.h"),
         (_out("native/xenoid-hwcomposer/hwcomposer.raven.so"),),
         "native/xenoid-hwcomposer",
+    ),
+    _target(
+        "biometricsHal",
+        ("scripts/build-biometrics-hal.sh", "arm64"),
+        (
+            *_COMMON_ANDROID,
+            "scripts/build-biometrics-hal.sh",
+            "scripts/hal-build-lib.sh",
+            "scripts/platform-libs.sh",
+            "scripts/sanitize-aidl-output.py",
+            "native/xenoid-biometricshal/fingerprint_service.cpp",
+            "native/xenoid-biometricshal/fingerprint_session.h",
+            "native/xenoid-biometricshal/include/android/binder_stability.h",
+            "native/xenoid-biometricshal/aidl/**/*.aidl",
+            "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint.IFingerprint.xml",
+            "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven.rc",
+        ),
+        (
+            _out("native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven"),
+            OutputSpec("native/xenoid-biometricshal/android.hardware.biometrics.fingerprint.IFingerprint.xml", 0o644),
+            OutputSpec("native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven.rc", 0o644),
+        ),
+        "native/xenoid-biometricshal",
+        cpu_slots=2,
+        environment=_PLATFORM_LIB_ENV,
     ),
     _target(
         "cameraProvider",
@@ -542,7 +632,7 @@ _TARGET_LIST = (
     _target(
         "shimArm64",
         ("scripts/build-native-shim.sh", "arm64", "prop"),
-        (*_COMMON_ANDROID, "scripts/build-native-shim.sh", "native/xenoid-shim/xenoid_shim.c"),
+        (*_COMMON_ANDROID, "scripts/build-native-shim.sh", "native/xenoid-shim/xenoid_shim.c", "native/xenoid-hide/xenoid_policy.c", "native/xenoid-hide/xenoid_policy.h"),
         (_out("native/xenoid-shim/libxenoid_shim-arm64.so"),),
         "native/xenoid-shim",
     ),
@@ -555,8 +645,8 @@ _TARGET_LIST = (
     ),
     _target(
         "propArea",
-        ("scripts/build-native-for-arch.sh", "xenoid-prop-area", "native/xenoid-hide/xenoid_prop_area.c", "native/xenoid-hide/xenoid-prop-area", "arm64"),
-        (*_GENERIC_ANDROID, "native/xenoid-hide/xenoid_prop_area.c"),
+        ("scripts/build-native-for-arch.sh", "xenoid-prop-area", "native/xenoid-hide/xenoid_prop_area.c", "native/xenoid-hide/xenoid-prop-area", "arm64", "dynamic", "native/xenoid-hide/xenoid_policy.c"),
+        (*_GENERIC_ANDROID, "native/xenoid-hide/xenoid_prop_area.c", "native/xenoid-hide/xenoid_policy.c", "native/xenoid-hide/xenoid_policy.h"),
         (_out("native/xenoid-hide/xenoid-prop-area"),),
         "native/xenoid-hide",
     ),
@@ -577,6 +667,7 @@ CONSUMER_TARGETS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         "runtimeContext": (
             "daemon",
+            "screenStreamer",
             "keymint",
             "input",
             "hide",
@@ -588,6 +679,9 @@ CONSUMER_TARGETS: Mapping[str, tuple[str, ...]] = MappingProxyType(
             "zygote",
             "svcman",
             "sensorsHal",
+            "audioHal",
+            "gnssHal",
+            "biometricsHal",
             "gralloc",
             "hwcomposer",
             "cameraProvider",

@@ -206,12 +206,21 @@ public final class Camera2ProbeActivity extends Activity {
                 "camera capabilities differ");
         require(hardwareLevel != null
                         && hardwareLevel
-                        == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED,
+                        == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL,
                 "hardware level differs");
         require(characteristics.getPhysicalCameraIds().isEmpty(),
                 "unexpected physical camera ids");
-        require(minimumFocus != null && close(minimumFocus, 0.0f),
+        require(minimumFocus != null && close(minimumFocus,
+                        contract.lensFacing == CameraCharacteristics.LENS_FACING_FRONT ? 0.0f : 10.0f),
                 "focus distance differs");
+        int[] autofocusModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+        require(autofocusModes != null && (contract.lensFacing == CameraCharacteristics.LENS_FACING_FRONT
+                        ? Arrays.equals(autofocusModes, new int[]{CaptureRequest.CONTROL_AF_MODE_OFF})
+                        : Arrays.equals(autofocusModes, new int[]{0, 1, 2, 3, 4})),
+                "autofocus modes differ");
+        require(Boolean.TRUE.equals(characteristics.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE))
+                        && Boolean.TRUE.equals(characteristics.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE)),
+                "exposure and white-balance locks missing");
         require(maximumZoom != null && close(maximumZoom, 1.0f),
                 "digital zoom differs");
 
@@ -615,6 +624,7 @@ public final class Camera2ProbeActivity extends Activity {
             }
             SystemClock.sleep(100L);
             boolean maximumJpeg = captureMaximumJpeg(device, contract);
+            boolean autofocusLocks = probeAutofocusLocks(device, contract);
 
             device.close();
             device = null;
@@ -628,6 +638,7 @@ public final class Camera2ProbeActivity extends Activity {
             result.put("resultMetadata", resultMetadata);
             result.put("flashCapture", flashCapture);
             result.put("maximumJpeg", maximumJpeg);
+            result.put("autofocusLocks", autofocusLocks);
             result.put("repeating", repeatingCompleted && monotonic.get()
                     && repeatingYuv >= 4 && repeatingPrivate >= 4);
             result.put("burst", burstCallbacks && !burstFailed.get()
@@ -648,7 +659,7 @@ public final class Camera2ProbeActivity extends Activity {
             result.put("flushRecovery", flushRecovery);
             result.put("closeReopen", reopened);
             result.put("ok", multiOutput && torchContract
-                    && resultMetadata && flashCapture && maximumJpeg
+                    && resultMetadata && flashCapture && maximumJpeg && autofocusLocks
                     && repeatingCompleted && monotonic.get()
                     && repeatingYuv >= 4 && repeatingPrivate >= 4
                     && burstCallbacks && !burstFailed.get()
@@ -661,6 +672,41 @@ public final class Camera2ProbeActivity extends Activity {
         } finally {
             if (session != null) session.close();
             if (device != null) device.close();
+        }
+    }
+
+    private boolean probeAutofocusLocks(CameraDevice device, CameraContract contract) throws Exception {
+        boolean front = contract.lensFacing == CameraCharacteristics.LENS_FACING_FRONT;
+        try (CameraSupport.FrameReader reader = new CameraSupport.FrameReader(
+                320, 240, ImageFormat.YUV_420_888, 2, handler)) {
+            CameraCaptureSession session = CameraSupport.configure(
+                    device, Collections.singletonList(reader.surface()), handler);
+            try {
+                CaptureRequest.Builder request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                request.addTarget(reader.surface());
+                request.set(CaptureRequest.CONTROL_AF_MODE, front
+                        ? CaptureRequest.CONTROL_AF_MODE_OFF : CaptureRequest.CONTROL_AF_MODE_AUTO);
+                request.set(CaptureRequest.CONTROL_AE_LOCK, true);
+                request.set(CaptureRequest.CONTROL_AWB_LOCK, true);
+                int[] states = front ? new int[]{0, 0, 0, 0, 0} : new int[]{3, 3, 3, 4, 0};
+                for (int frame = 0; frame < states.length; frame++) {
+                    request.set(CaptureRequest.CONTROL_AF_TRIGGER, frame == 0
+                            ? CaptureRequest.CONTROL_AF_TRIGGER_START : frame == states.length - 1
+                            ? CaptureRequest.CONTROL_AF_TRIGGER_CANCEL : CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+                    TotalCaptureResult capture = CameraSupport.captureResult(session, request.build(), handler);
+                    CameraSupport.Frame image = reader.take();
+                    require(image.bytes > 0 && Long.valueOf(image.timestamp).equals(capture.get(CaptureResult.SENSOR_TIMESTAMP)),
+                            "autofocus capture timestamp differs");
+                    require(Integer.valueOf(states[frame]).equals(capture.get(CaptureResult.CONTROL_AF_STATE)),
+                            "autofocus transition differs");
+                    require(Integer.valueOf(CaptureResult.CONTROL_AE_STATE_LOCKED).equals(capture.get(CaptureResult.CONTROL_AE_STATE))
+                                    && Integer.valueOf(CaptureResult.CONTROL_AWB_STATE_LOCKED).equals(capture.get(CaptureResult.CONTROL_AWB_STATE)),
+                            "3A lock state differs");
+                }
+                return true;
+            } finally {
+                session.close();
+            }
         }
     }
 

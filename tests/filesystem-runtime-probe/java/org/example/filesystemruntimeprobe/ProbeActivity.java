@@ -63,6 +63,25 @@ public final class ProbeActivity extends Activity {
         super.onCreate(state);
         try {
             ordinary = new JSONObject(nativeProbe(getFilesDir().getAbsolutePath()));
+            boolean controlPackageVisible;
+            try {
+                getPackageManager().getPackageInfo("dev.xenoid.daemon", 0);
+                controlPackageVisible = true;
+            } catch (android.content.pm.PackageManager.NameNotFoundException hidden) {
+                controlPackageVisible = false;
+            }
+            ordinary.put("controlPackageVisible", controlPackageVisible);
+            boolean listed = false;
+            for (android.content.pm.PackageInfo info : getPackageManager().getInstalledPackages(0)) {
+                if ("dev.xenoid.daemon".equals(info.packageName)) listed = true;
+            }
+            ordinary.put("controlPackageListed", listed);
+            boolean launcherVisible = false;
+            Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            for (android.content.pm.ResolveInfo info : getPackageManager().queryIntentActivities(launcher, 0)) {
+                if ("dev.xenoid.daemon".equals(info.activityInfo.packageName)) launcherVisible = true;
+            }
+            ordinary.put("controlLauncherVisible", launcherVisible);
             Intent intent = new Intent(this, IsolationProbeService.class);
             if (!bindService(intent, connection, Context.BIND_AUTO_CREATE)) {
                 emit(errorObject(new IllegalStateException("isolated_bind_failed")));

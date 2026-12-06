@@ -15,6 +15,9 @@
           "name": "Telstra"
         }
       ],
+      "defaultLatitude": -33.866667,
+      "defaultLongitude": 151.216667,
+      "defaultAltitudeM": 0.0,
       "locales": [
         "en-AU"
       ],
@@ -44,6 +47,9 @@
           "name": "Telekom / T-mobile"
         }
       ],
+      "defaultLatitude": 52.5,
+      "defaultLongitude": 13.366667,
+      "defaultAltitudeM": 0.0,
       "locales": [
         "de-DE",
         "en-US"
@@ -75,6 +81,9 @@
           "name": "3"
         }
       ],
+      "defaultLatitude": 51.508333,
+      "defaultLongitude": -0.125278,
+      "defaultAltitudeM": 0.0,
       "locales": [
         "en-GB"
       ],
@@ -130,6 +139,9 @@
           "name": "HKT"
         }
       ],
+      "defaultLatitude": 22.283333,
+      "defaultLongitude": 114.15,
+      "defaultAltitudeM": 0.0,
       "locales": [
         "zh-Hant-HK",
         "en-HK"
@@ -160,6 +172,9 @@
           "name": "NTT DoCoMo"
         }
       ],
+      "defaultLatitude": 35.654444,
+      "defaultLongitude": 139.744722,
+      "defaultAltitudeM": 0.0,
       "locales": [
         "ja-JP",
         "en-US"
@@ -191,6 +206,9 @@
           "name": "Singtel"
         }
       ],
+      "defaultLatitude": 1.283333,
+      "defaultLongitude": 103.85,
+      "defaultAltitudeM": 0.0,
       "locales": [
         "en-SG",
         "zh-Hans-SG"
@@ -224,6 +242,9 @@
           "name": "T-Mobile"
         }
       ],
+      "defaultLatitude": 40.714167,
+      "defaultLongitude": -74.006389,
+      "defaultAltitudeM": 0.0,
       "locales": [
         "en-US",
         "es-US"

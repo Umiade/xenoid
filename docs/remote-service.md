@@ -22,8 +22,7 @@ remote users and model clients connect to.
 - `xenoid_up` calls the shared in-process convergence executor. It is the only remote operation whose success means the complete production runtime passed fresh acceptance.
 - Its only optional tool property is `skipBuild`; the service-added `instance` remains required. Runtime reuse is automatic.
 - `xenoid_status` and other reads are strictly observational and never start/repair bootstrap, build, retag, reconcile, or claim the full `up` contract.
-- V1 operates initialized instances. Create or clone them with the local CLI;
-  remote create, rename, delete, and lease release are intentionally absent.
+- Initialized instances are discovered automatically. Create, clone, and delete require the separate `admin` scope and remain restricted to this fixed project; ordinary control tokens cannot change lifecycle.
 
 The service must run as the same OS user, with the same `HOME`, project root,
 Docker/Colima access, and private `~/.xenoid` state as the normal Xenoid CLI.
@@ -78,10 +77,48 @@ Scopes are cumulative:
 | `read` | Authorized instance inventory and redacted status/health tools |
 | `control` | `read` plus `up`, stop, proxy/location/input/app/device and OTA control |
 | `root` | `read` plus explicit Android root-helper command execution |
-| `inspect` | `read` plus explicit Frida start/stop |
+| `inspect` | `read` plus explicit Frida/CA/PCAP and other bounded inspection controls |
+| `admin` | `read` and `control` plus fixed-project instance create/clone/delete |
 
-`root` and `inspect` are not implied by `control`. Create separate tokens when
-an analysis client genuinely needs those boundaries.
+`root` and `inspect` are not implied by `control`. `admin` is not implied by
+`inspect` or `root`. Create separate tokens when an analysis client genuinely
+needs those boundaries.
+
+## Web Console
+
+`./xenoid console --bind 127.0.0.1 --port 8765` starts the same authenticated
+service with its zero-dependency SPA enabled. `xenoid-service serve
+--enable-web-ui` enables the same assets on an existing deployment. Loopback is
+the default; Host and Origin allowlists are derived from the bind address and
+any explicit remote allowlist.
+
+- `/`, `/app.js`, and `/styles.css` are served only when the UI is enabled, with
+  a self-only CSP, `frame-ancestors 'none'`, and `X-Frame-Options: DENY`.
+- `/v1/instances/<instance>/stream` is an RFC 6455 endpoint. Authentication uses
+  `Sec-WebSocket-Protocol: xenoid.v1, xenoid.token.<token>`; credentials never
+  appear in query strings. Authenticated streams move out of the HTTP worker
+  pool into a dedicated stream pool (`--max-streams`, default `32`) with passive
+  ping/pong keepalive so a full 32-tile wall never starves HTTP/MCP traffic.
+  Active streams retain only the token SHA-256 digest, revalidate grants on a
+  bounded 1-second cadence and immediately before every control or stream-config
+  message, and close with status `1008` on revocation or scope/instance loss.
+  Binary messages carry the streamer's bounded XNDS frames. Input messages
+  additionally require `control`; read-only policy violations close with status
+  `1008`.
+- `GET /v1/instances` includes `"limits": {"requestsPerMinute": ..., "maxStreams": ...}`,
+  and `GET /v1/fleet/status?instances=...&concurrency=4` batches visible-page
+  telemetry (convergence state, country, proxy health, battery, foreground app)
+  into one request. The SPA derives JPEG fallback pacing directly from the
+  server's `requestsPerMinute` budget and reuses live tile DOM/streams in place
+  across telemetry refreshes and density/search updates.
+- Screenshot, APK/camera media, and proxy-source routes enforce the same token,
+  instance UUID, Host/Origin, scope, and size contracts as MCP. APK uploads use
+  random guest staging paths, stream in bounded chunks (up to 1 GiB), and clean
+  up in `finally`. Admin create/clone/delete never escapes the fixed project.
+- SPA tokens remain in `sessionStorage`, not `localStorage` or URLs. The UI
+  supports H.264/Opus playback with budgeted JPEG fallback, 4/9/16/32 fleet wall
+  with master sync, selector automation, snapshots, and role-gated inspection
+  controls.
 
 ## Start safely
 
@@ -170,9 +207,16 @@ Endpoints:
 | Endpoint | Authentication | Purpose |
 | --- | --- | --- |
 | `POST /mcp` | Bearer token | MCP Streamable HTTP |
-| `GET /v1/instances` | Bearer token with `read` | Authorized redacted inventory |
+| `GET /v1/instances` | Bearer token with `read` | Authorized redacted inventory and effective server limits |
+| `GET /v1/fleet/status` | Bearer token with `read` | Batched telemetry for up to 32 authorized instances |
+| `GET /v1/instances/<name>/stream` | WebSocket subprotocol token (`read`; `control` for input) | RFC 6455 H.264/Opus XNDS stream + low-latency input bridge |
+| `GET /v1/instances/<name>/screenshot` | Bearer token with `read` | Authenticated PNG/JPEG screenshot (`maxSize`, `format`, `quality`) |
+| `POST /v1/instances/<name>/apk` | Bearer token with `control` | Chunked APK upload (≤ 1 GiB) and install with `finally` cleanup |
+| `POST /v1/instances/<name>/camera/<kind>` | Bearer token with `control` | Chunked photo/video camera media upload |
+| `POST /v1/instances/<name>/proxy-source` | Bearer token with `control` | Direct proxy source import into daemon encrypted state |
+| `POST /v1/instances` / `DELETE /v1/instances/<name>` | Bearer token with `admin` | Fixed-project instance create/clone/delete |
+| `GET /`, `/app.js`, `/styles.css` | None when `--enable-web-ui` is set (Host/Origin/CSP enforced) | Built-in zero-dependency Web Console static assets |
 | `GET /healthz` | None, Host/Origin checks still apply | Process liveness only |
-
 The remote MCP catalog is deliberately smaller than local `xenoid-mcp`. Unrestricted host paths/code, builds, packaging, deployment, binderfs, kernel/eBPF changes, Keybox operations, credential-bearing proxy imports, and regeneration's destructive legacy escape are never network tools. Read tokens never implicitly start or repair daemon/rootd; call `xenoid_up` explicitly when convergence is required.
 
 `xenoid_proxy_clear` accepts optional `discardUnreadableState`. Omitted/false performs ordinary clear and refuses unreadable state. True is an explicit evidence-preserving source-less recovery that retains quarantine until absence of proxy routing/agent state is proved; authenticated import remains trusted-local CLI only.
@@ -247,12 +291,14 @@ preserve a configured Host value and apply the OAuth/token rules above.
 
 ## Operational notes
 
-- Default limits are 1 MiB/request, 8 concurrent requests, 120 requests/minute
-  per access name, and a 30-second socket timeout. TLS handshakes and HTTP
-  headers have a separate five-second deadline; every response closes the
-  connection. Connection and request admission also use bounded global,
-  per-address (IPv6 `/64`), and active-connection limits. All operator-facing
-  limits are configurable.
+- Default limits are 1 MiB/request (except bounded streaming upload routes),
+  `--max-concurrency` `8` (or `16` with `--enable-web-ui` / `./xenoid console`),
+  `--requests-per-minute` `120` per access name (or `600` with `--enable-web-ui`
+  / `./xenoid console`), `--max-streams` `32` in an independent stream pool, and
+  a 30-second socket timeout. Explicit CLI overrides always win. TLS handshakes
+  and HTTP headers have a separate five-second deadline; every non-WebSocket
+  response closes the connection. Connection and request admission also use
+  bounded global, per-address (IPv6 `/64`), and active-connection limits.
 - Remote work inherits one absolute budget: 60 seconds for reads, 900 seconds for ordinary mutations, and 7200 seconds for full `up`; shorter artifact/image/bootstrap/boot/proxy deadlines still win. Cancellation must terminate the owned local/remote process group, not merely drop the socket.
 - A second mutation for the same instance fails fast with `instance_busy`/HTTP 503. Long `up` calls on different instances may proceed; shared artifact output, content-image publication, and engine-host protection locks serialize only their actual shared resource.
 - Tokens, cookies, daemon/root credentials, proxy sources/keys, Keybox/SIM bytes, host/private paths, endpoint userinfo/query, stdout/stderr, raw commands/responses, captures, and assessment details are removed from network results.
@@ -265,5 +311,6 @@ Run the runtime-free service contracts after changes:
 
 ```bash
 python3 scripts/test-remote-service.py
+python3 scripts/test-web-console.py
 python3 scripts/test-mcp-contract.py
 ```

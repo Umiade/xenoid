@@ -634,6 +634,7 @@ class LiveAcceptance:
                 ("location", "location_not_ready"),
                 ("keybox", "keybox_not_ready"),
                 ("camera", "camera_not_ready"),
+                ("inspectionClean", "inspection_status_unavailable"),
             ):
                 checks.add(name, False, code)
             return {}
@@ -648,6 +649,7 @@ class LiveAcceptance:
             ("keybox", "keybox_status"),
             ("camera", "camera_status"),
             ("proxy", "proxy_status"),
+            ("inspection", "inspection_status"),
         ):
             method = getattr(client, method_name, None)
             value = self._call(method, budget) if callable(method) else {}
@@ -671,6 +673,14 @@ class LiveAcceptance:
             "daemonHealth",
             health.get("ok") is True,
             "daemon_health_not_ready",
+        )
+        inspection = statuses["inspection"]
+        checks.add(
+            "inspectionClean",
+            inspection.get("ok") is True and inspection.get("inspectionClean") is True,
+            "inspection_artifacts_present"
+            if inspection.get("ok") is True
+            else "inspection_status_unavailable",
         )
         runtime_epoch = bootstrap.get("runtimeEpoch")
         identifiers["runtimeEpoch"] = runtime_epoch
@@ -1092,7 +1102,7 @@ class LiveAcceptance:
             supplied = _mapping_at(snapshot, "componentActions", "live.componentActions")
         result: dict[str, Any] = {}
         check_names = {
-            "daemon": ("daemonTransport", "daemonBootstrap", "daemonHealth", "rootd"),
+            "daemon": ("daemonTransport", "daemonBootstrap", "daemonHealth", "inspectionClean", "rootd"),
             "identity": ("identity",),
             "location": ("location",),
             "proxy": (

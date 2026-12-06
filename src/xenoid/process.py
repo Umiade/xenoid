@@ -17,7 +17,7 @@ _TAIL_BYTES = 64 * 1024
 _TERM_GRACE_SECONDS = 5.0
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _URI = re.compile(
-    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)"
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]{0,63}://)"
     r"(?:(?P<userinfo>[^/@\s]+)@)?(?P<host>[^/?#\s]+)"
     r"(?P<path>/[^?#\s]*)?(?:\?(?P<query>[^#\s]*))?"
 )
@@ -35,6 +35,8 @@ class BoundedResult:
     stderr_tail: str
     duration_ms: int
     error_code: str | None = None
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
 
     @property
     def ok(self) -> bool:
@@ -53,6 +55,10 @@ class BoundedResult:
             result["stderrTail"] = self.stderr_tail
         if self.error_code:
             result["errorCode"] = self.error_code
+        if self.stdout_truncated:
+            result["stdoutTruncated"] = True
+        if self.stderr_truncated:
+            result["stderrTruncated"] = True
         return result
 
 
@@ -103,10 +109,12 @@ class Redactor:
         return _URI.sub(redact_uri, text)
 
 
-def _append_tail(buffer: bytearray, chunk: bytes) -> None:
+def _append_tail(buffer: bytearray, chunk: bytes, limit: int = _TAIL_BYTES) -> bool:
     buffer.extend(chunk)
-    if len(buffer) > _TAIL_BYTES:
-        del buffer[: len(buffer) - _TAIL_BYTES]
+    truncated = len(buffer) > limit
+    if truncated:
+        del buffer[: len(buffer) - limit]
+    return truncated
 
 
 def _signal_group(process: subprocess.Popen[bytes], sig: signal.Signals) -> None:
@@ -129,6 +137,7 @@ def run_bounded(
     known_values: Sequence[str] = (),
     progress: Callable[[str, str], None] | None = None,
     stdout_consumer: Callable[[bytes], None] | None = None,
+    max_output_bytes: int = _TAIL_BYTES,
 ) -> BoundedResult:
     """Run one local child in its own process group under an absolute deadline.
 
@@ -154,6 +163,14 @@ def run_bounded(
     ):
         return BoundedResult(
             "failed", None, "", "", 0, "process_input_bound_invalid"
+        )
+    if (
+        not isinstance(max_output_bytes, int)
+        or isinstance(max_output_bytes, bool)
+        or not 1024 <= max_output_bytes <= 2 * 1024 * 1024
+    ):
+        return BoundedResult(
+            "failed", None, "", "", 0, "process_output_bound_invalid"
         )
     if input_bytes is not None and len(input_bytes) > max_input_bytes:
         return BoundedResult(
@@ -206,6 +223,7 @@ def run_bounded(
             except OSError:
                 pass
     tails = {"stdout": bytearray(), "stderr": bytearray()}
+    truncated = {"stdout": False, "stderr": False}
     state = "passed"
     error_code: str | None = None
     terminating_at: float | None = None
@@ -286,7 +304,8 @@ def run_bounded(
                 if not chunk:
                     selector.unregister(key.fileobj)
                     continue
-                _append_tail(tails[str(key.data)], chunk)
+                if _append_tail(tails[str(key.data)], chunk, max_output_bytes):
+                    truncated[str(key.data)] = True
                 if key.data == "stdout" and stdout_consumer is not None:
                     try:
                         stdout_consumer(chunk)
@@ -354,4 +373,8 @@ def run_bounded(
     duration = max(0, int((time.monotonic() - started) * 1000))
     stdout = redactor(bytes(tails["stdout"]).decode("utf-8", "replace")).strip()
     stderr = redactor(bytes(tails["stderr"]).decode("utf-8", "replace")).strip()
-    return BoundedResult(state, returncode, stdout, stderr, duration, error_code)
+    return BoundedResult(
+        state, returncode, stdout, stderr, duration, error_code,
+        stdout_truncated=truncated["stdout"],
+        stderr_truncated=truncated["stderr"],
+    )

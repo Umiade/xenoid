@@ -441,6 +441,21 @@ def controlled_docker_args() -> None:
         "--restart=always",
         "--rm",
         "--label=owner=foreign",
+        "--memory",
+        "--memory=4096m",
+        "-m",
+        "-m=4096m",
+        "-m4096m",
+        "-itm4096m",
+        "--cpus=2",
+        "--cpu-period=100000",
+        "--cpu-quota=100000",
+        "--shm-size=1g",
+        "--pids-limit=1024",
+        "--device=/dev/dri:/dev/dri",
+        "--device-cgroup-rule=c 226:* rwm",
+        "--gpus=all",
+        "--",
     )
     for argument in rejected:
         require_error(
@@ -450,9 +465,117 @@ def controlled_docker_args() -> None:
             ),
         )
     allowed = config.new_instance_config(
-        "phone-a", ID_A, {"extra_docker_args": ["--cpus=2"]}
+        "phone-a", ID_A, {"extra_docker_args": ["--ulimit=nofile=1024:2048"]}
     )
-    require(allowed.extra_docker_args == ["--cpus=2"])
+    require(allowed.extra_docker_args == ["--ulimit=nofile=1024:2048"])
+
+
+@contract_case("runtimeResourceValidation")
+def runtime_resource_validation() -> None:
+    valid = {
+        "gpu_mode": ("auto", "drm", "guest"),
+        "gpu_render_node": ("", "/dev/dri/renderD128", "/dev/dri/renderD255"),
+        "display_refresh_hz": (60, 120),
+        "memory_mb": (2048, 65536),
+        "cpus": (1, 2.5, 64.0),
+        "shm_size_mb": (128, 8192),
+        "pids_limit": (512, 65536),
+    }
+    invalid = {
+        "gpu_mode": ("", "DRM", "docker", True, []),
+        "gpu_render_node": (
+            "/dev/dri/card0", "renderD128", "/dev/dri/renderD127", "/dev/dri/renderD256",
+            "/dev/dri/renderD0128", "/dev/dri/renderD128\n", True, [],
+        ),
+        "display_refresh_hz": (59, 61, 119, 121, 60.0),
+        "memory_mb": (2047, 65537, 2048.0),
+        "cpus": (0.999, 64.001),
+        "shm_size_mb": (127, 8193, 128.0),
+        "pids_limit": (511, 65537, 512.0),
+    }
+    for field, values in valid.items():
+        for value in values:
+            cfg = config.new_instance_config("phone-a", ID_A, {field: value})
+            require(getattr(cfg, field) == value)
+    for field, values in invalid.items():
+        if field in ("display_refresh_hz", "memory_mb", "cpus", "shm_size_mb", "pids_limit"):
+            values += (True, False, float("nan"), float("inf"), -float("inf"), "4096")
+        for value in values:
+            require_error(
+                "resource_conflict",
+                lambda: config.new_instance_config("phone-a", ID_A, {field: value}),
+            )
+
+
+@contract_case("runtimeResourceConfigMigration")
+def runtime_resource_config_migration() -> None:
+    with isolated_roots() as roots, fixed_uuids(ID_A, TX_A):
+        context, fresh, lease = initialize(roots, "phone-a")
+        legacy = asdict(fresh)
+        legacy["schema_version"] = 1
+        for field in config.RUNTIME_RESOURCE_FIELDS:
+            del legacy[field]
+        write_json(context.config_path, legacy)
+        before = context.config_path.read_bytes()
+        ownership = {
+            path: path.read_bytes() for path in (
+                context.state_root / "allocation.json",
+                context.state_root / "device-identity.json",
+                context.state_root / "location-identity.json",
+                roots.state / "registry.json",
+            )
+        }
+        loaded_context, loaded, loaded_lease = resolve(roots, "phone-a")
+        require((loaded_context, loaded_lease) == (context, lease))
+        require(lease.owner_labels["dev.xenoid.schema"] == "1")
+        require(loaded.schema_version == 2)
+        require(config.load_config(context) == loaded)
+        require((loaded.gpu_mode, loaded.gpu_render_node, loaded.display_refresh_hz,
+                 loaded.memory_mb, loaded.cpus, loaded.shm_size_mb, loaded.pids_limit)
+                == ("auto", "", 60, 4096, 4.0, 512, 4096))
+        changed = config.merge_config(context, {"display_refresh_hz": 120})
+        require(context.config_path.read_bytes() == before)
+        config.save_config(context, changed)
+        require(json.loads(context.config_path.read_text())["schema_version"] == 2)
+        require(resolve(roots, "phone-a") == (context, changed, lease))
+        require(all(path.read_bytes() == old for path, old in ownership.items()))
+        for version in (True, 1.0, 3, "1"):
+            write_json(context.config_path, {**legacy, "schema_version": version})
+            require_error("instance_identity_mismatch", lambda: config.load_config(context))
+
+
+@contract_case("runtimeResourceCloneAndTemplates")
+def runtime_resource_clone_and_templates() -> None:
+    with isolated_roots() as roots, fixed_uuids(ID_A, TX_A, ID_B, TX_B):
+        resource_settings = {
+            "gpu_mode": "drm",
+            "gpu_render_node": "/dev/dri/renderD137",
+            "display_refresh_hz": 120,
+            "memory_mb": 9000,
+            "cpus": 7.5,
+            "shm_size_mb": 1024,
+            "pids_limit": 8192,
+        }
+        source, src_cfg, _ = initialize(roots, "phone-a", resource_settings)
+        clone, cloned, clone_lease = config.initialize_instance(
+            "phone-b", project_root=roots.project, state_home=roots.state,
+            from_instance="phone-a", overrides={"memory_mb": 10000}, env={},
+        )
+        require(clone.instance_id != source.instance_id and clone_lease.slot == 1)
+        require(config.load_config(source) == src_cfg)
+        require(config.load_config(clone) == cloned)
+        require({field: getattr(cloned, field) for field in resource_settings}
+                == {**resource_settings, "memory_mb": 10000})
+    for filename, backend_name, mode in (
+        ("config-macos-colima.json", "colima-docker", "guest"),
+        ("config-linux-arm.json", "linux-docker", "auto"),
+    ):
+        with isolated_roots() as roots, fixed_uuids(ID_A, TX_A):
+            _, cfg, _ = config.initialize_instance(
+                "phone-a", project_root=roots.project, state_home=roots.state,
+                template_path=ROOT / "examples" / filename, env={},
+            )
+            require((cfg.backend, cfg.gpu_mode, cfg.display_refresh_hz) == (backend_name, mode, 60))
 
 
 @contract_case("legacyDefaultMigrationOnce")
@@ -752,7 +875,9 @@ def proxy_agent_key_is_one_shot() -> None:
         def _proxy_stop_agent(self) -> bool:
             return True
 
-        def _proxy_stage_manifest(self, _manifest: dict[str, Any]) -> None:
+        def _proxy_stage_manifest(
+            self, _manifest: dict[str, Any], **_kwargs: Any
+        ) -> None:
             return None
 
         def _proxy_stage_bytes(
@@ -1348,7 +1473,7 @@ def _restore_mocks(
     ), mock.patch.object(
         manager,
         "_proxy_stage_manifest",
-        side_effect=lambda document: staged.append(document),
+        side_effect=lambda document, **_kwargs: staged.append(document),
     ):
         yield SimpleNamespace(staged=staged)
 
@@ -1469,6 +1594,49 @@ def proxy_ownership_restore_rejects_invalid_ledger() -> None:
         # Unsafe file metadata still refuses before any read.
         require_error(
             "ownership_mismatch", lambda: attempt(payload, file_valid=False)
+        )
+
+
+@contract_case("proxyStageManifestPropagatesAllowStopped")
+def proxy_stage_manifest_propagates_allow_stopped() -> None:
+    with isolated_roots() as roots, fixed_uuids(ID_A, TX_A):
+        manager, expected, *_rest = _proxy_restore_fixture(roots)
+        observed_calls: list[dict[str, Any]] = []
+        payload = _canonical_json(expected)
+        expected_sha = hashlib.sha256(payload).hexdigest()
+
+        def fake_read_manifest(**kwargs: Any) -> dict[str, Any]:
+            observed_calls.append(dict(kwargs))
+            if kwargs.get("allow_stopped") is not True:
+                raise config.InstanceError(
+                    "runtime_identity_mismatch",
+                    "instance container state is invalid",
+                )
+            return expected
+
+        with mock.patch.object(
+            manager, "_proxy_install_directory", return_value=None
+        ), mock.patch.object(
+            manager, "_proxy_stage_bytes", return_value=None
+        ), mock.patch.object(
+            manager, "_proxy_remote_regular_valid", return_value=True
+        ), mock.patch.object(
+            manager, "_proxy_remote_sha256", return_value=expected_sha
+        ), mock.patch.object(
+            manager, "_proxy_root_simple", return_value=True
+        ), mock.patch.object(
+            manager, "_proxy_read_manifest", side_effect=fake_read_manifest
+        ):
+            manager._proxy_stage_manifest(expected, allow_stopped=True)
+        require(
+            observed_calls
+            == [
+                {
+                    "require_live": True,
+                    "allow_absent": False,
+                    "allow_stopped": True,
+                }
+            ]
         )
 
 

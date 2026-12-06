@@ -7,5 +7,12 @@
   "google_services_provider": "microg",
   "google_services_release": "microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0",
   "network_dns_servers": ["1.1.1.1", "8.8.8.8"],
+  "gpu_mode": "auto",
+  "gpu_render_node": "",
+  "display_refresh_hz": 60,
+  "memory_mb": 4096,
+  "cpus": 4.0,
+  "shm_size_mb": 512,
+  "pids_limit": 4096,
   "extra_docker_args": []
 }

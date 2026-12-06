@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 import sys
 sys.path.insert(0, str(ROOT / "src"))
 
-from xenoid import backend, cli, convergence, live_observe  # noqa: E402
+from xenoid import backend, cli, convergence, daemon_client, live_observe  # noqa: E402
 from xenoid.google_services import capability_model  # noqa: E402
 from xenoid.backend import RuntimeManager  # noqa: E402
 from xenoid.google_services import GoogleServicesError  # noqa: E402
@@ -422,6 +422,10 @@ class FakeManager:
         self.observe_count += 1
         self.calls.append(("observe", skip_build))
         return copy.deepcopy(self.snapshot)
+
+    def observe_runtime_envelope(self) -> dict[str, Any]:
+        self.calls.append(("envelope", None))
+        return copy.deepcopy(self.snapshot["runtime"])
 
     @contextlib.contextmanager
     def instance_operation_lock(self) -> Iterator[None]:
@@ -1015,14 +1019,14 @@ def up_dry_run_does_not_start_engine() -> None:
 @case("upResumesRegenerationBeforeGoogleAssetAcquisition")
 def up_resumes_regeneration_before_google_asset_acquisition() -> None:
     args = SimpleNamespace(
-        context=SimpleNamespace(instance_id=INSTANCE_ID),
+        context=SimpleNamespace(instance_id=INSTANCE_ID, state_root=ROOT / "fixture-state"),
         config=SimpleNamespace(google_services_provider="microg"),
         dry_run=False,
         skip_build=False,
     )
     pending = {"transactionId": "a" * 32, "phase": "google_reset"}
     expected = {"ok": True, "schema": "dev.xenoid.device-regenerate/v3"}
-    manager = SimpleNamespace(ensure_engine_started=lambda: {"ok": True})
+    manager = SimpleNamespace(context=args.context, ensure_engine_started=lambda: {"ok": True})
     with mock.patch.object(cli, "runtime", return_value=manager), \
          mock.patch.object(cli, "RegenerationJournal") as journal_type, \
          mock.patch.object(cli, "_execute_device_regeneration", return_value=expected) as resume, \
@@ -1040,7 +1044,7 @@ def up_resumes_regeneration_before_google_asset_acquisition() -> None:
 
 @case("corruptRegenerationJournalUsesCanonicalEnvelope")
 def corrupt_regeneration_journal_uses_canonical_envelope() -> None:
-    context = SimpleNamespace(instance_id=INSTANCE_ID)
+    context = SimpleNamespace(instance_id=INSTANCE_ID, state_root=ROOT / "fixture-state")
     args = SimpleNamespace(
         context=context,
         config=SimpleNamespace(google_services_provider="microg"),
@@ -1049,6 +1053,7 @@ def corrupt_regeneration_journal_uses_canonical_envelope() -> None:
         _operation_lock_held=True,
     )
     manager = SimpleNamespace(
+        context=context,
         ensure_engine_started=lambda: {"ok": True, "started": False},
     )
     invalid = cli.IdentityError(
@@ -3013,6 +3018,321 @@ def low_level_start_refuses_pending_convergence_journal() -> None:
             cleared.get("ok") is True,
             "cleared journal still refused low-level start",
         )
+
+
+def _inspection_status_document(mask: int = 0) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "schema": daemon_client.INSPECTION_STATUS_SCHEMA,
+        "inspectionClean": mask == 0,
+        "processesActive": bool(mask & 1),
+        "artifactsPresent": bool(mask & 2),
+        "caOverlayPresent": bool(mask & 4),
+        "restartRequired": bool(mask & 8),
+    }
+
+
+def _inspection_acceptance_checks(value: Any, *, supported: bool = True) -> live_observe._Checks:
+    client = object.__new__(daemon_client.DaemonClient)
+    client.request = mock.Mock(return_value=value)
+    peer = SimpleNamespace(
+        transport=lambda: {"ok": True, "transportReady": True},
+        bootstrap_status=lambda: {
+            "ok": True,
+            "state": "ready",
+            "runtimeEpoch": "ab" * 32,
+            "components": {
+                name: {"ok": True, "state": "ready"}
+                for name in ("root", "location", "keybox", "camera")
+            },
+        },
+        health=lambda: {"ok": True},
+        root_status=lambda: {"ok": True, "root": True},
+        location_status=lambda: {"ok": True},
+        keybox_status=lambda: {"ok": True},
+        camera_status=lambda: {"ok": True},
+        proxy_status=lambda: {"ok": True},
+    )
+    if supported:
+        peer.inspection_status = client.inspection_status
+    checks = live_observe._Checks()
+    live_observe.LiveAcceptance()._daemon_checks(
+        SimpleNamespace(daemon_client=lambda: peer),
+        {}, {}, {}, live_observe._Budget(None), checks,
+    )
+    return checks
+
+
+@case("inspectionPresenceBlocksProductionAcceptance")
+def inspection_presence_blocks_production_acceptance() -> None:
+    for mask in range(16):
+        checks = _inspection_acceptance_checks(_inspection_status_document(mask))
+        expected_code = "inspection_artifacts_present" if mask else "accepted"
+        require(
+            checks.values["inspectionClean"] == {
+                "ok": mask == 0, "code": expected_code,
+            },
+            f"inspection presence combination {mask} was misclassified",
+        )
+        require(checks.ok("daemonHealth", "rootd"), "inspection collapsed daemon health")
+        require(
+            checks.first_failure() == (expected_code if mask else None),
+            "inspection state did not gate production acceptance",
+        )
+
+
+@case("inspectionUnavailableAndMalformedFailClosed")
+def inspection_unavailable_and_malformed_fail_closed() -> None:
+    clean = _inspection_status_document()
+    invalid: list[Any] = [
+        None, [], {}, {"ok": False, "code": "daemon_unreachable"},
+        {"ok": False, "code": "daemon_unauthorized"},
+        {"ok": True, "inspectionClean": True},
+        {**clean, "schema": "dev.xenoid.inspection-status/v0"},
+        {**clean, "ok": 1},
+        {**clean, "inspectionClean": False},
+        {**clean, "processesActive": True},
+        {**clean, "artifactsPresent": True},
+        {**clean, "caOverlayPresent": True},
+        {**clean, "restartRequired": True},
+    ]
+    for flag in ("inspectionClean", "processesActive", "artifactsPresent", "caOverlayPresent", "restartRequired"):
+        invalid.append({name: value for name, value in clean.items() if name != flag})
+        invalid.extend({**clean, flag: value} for value in (0, 1, "false", "true", None))
+    for value in invalid:
+        checks = _inspection_acceptance_checks(value)
+        require(
+            checks.values["inspectionClean"] == {
+                "ok": False, "code": "inspection_status_unavailable",
+            },
+            "missing, contradictory, or malformed inspection evidence was accepted",
+        )
+        require(checks.first_failure() == "inspection_status_unavailable", "unsafe acceptance")
+    checks = _inspection_acceptance_checks(clean, supported=False)
+    require(not checks.ok("inspectionClean"), "old daemon without inspection API was accepted")
+    no_daemon = live_observe._Checks()
+    live_observe.LiveAcceptance()._daemon_checks(
+        object(), {}, {}, {}, live_observe._Budget(None), no_daemon,
+    )
+    require(not no_daemon.ok("inspectionClean"), "missing daemon was considered clean")
+
+
+@case("inspectionStatusDoesNotPublishRawEvidence")
+def inspection_status_does_not_publish_raw_evidence() -> None:
+    client = object.__new__(daemon_client.DaemonClient)
+    for document in (_inspection_status_document(), _inspection_status_document(15)):
+        client.request = mock.Mock(return_value={
+            **document,
+            "stdout": "private process and certificate evidence",
+            "command": "private root command",
+            "token": "private control credential",
+        })
+        require(
+            client.inspection_status(timeout=1.0) == document,
+            "raw inspection evidence crossed the public boundary",
+        )
+    client.request = mock.Mock(return_value={"ok": False, "stdout": "private error detail"})
+    require(
+        client.inspection_status() == {
+            "ok": False,
+            "schema": daemon_client.INSPECTION_STATUS_SCHEMA,
+            "inspectionClean": False,
+            "error": "inspection_status_unavailable",
+        },
+        "inspection failure exposed raw evidence or claimed readiness",
+    )
+
+
+@case("freshPreseedUsesOneBootAndLegacyStillReplaces")
+def fresh_preseed_uses_one_boot() -> None:
+    snapshot = healthy_snapshot()
+    snapshot["runtime"].update(state="absent", containerId=None, freshPreseedEligible=True)
+    snapshot["components"]["location"] = {"state": "pending", "host": {"pending": {"phase": "new"}}}
+    for name in ("daemon", "identity", "keybox", "camera", "google"):
+        snapshot["components"][name]["state"] = "unknown"
+    snapshot["components"]["protection"]["state"] = "unknown"
+    with manager_fixture(snapshot) as manager:
+        plan = planner_for(snapshot)
+        require(plan.boot_seed_action == "none", "fresh preseed incorrectly booted a seed container")
+        result = convergence.ConvergenceExecutor(manager, live_acceptance=FakeAcceptance(manager)).run()
+        require(result["ok"] is True, str(result.get("error")))
+        calls = [name for name, _ in manager.calls]
+        require(calls.count("start") == 1 and calls.count("create") == 1, "fresh up did not use exactly one boot")
+        require("seed-start" not in calls and "remove" not in calls, "fresh data performed a legacy replacement")
+        require(calls.count("envelope") > 1, "inter-phase checks missed the runtime envelope")
+    snapshot["runtime"].update(freshPreseedEligible=False, bootSeedRequired=True)
+    require(planner_for(snapshot).boot_seed_action == "initialize_replace", "legacy unseeded restart contract weakened")
+
+
+@case("runtimeEnvelopeRejectsOwnershipStorageAndIdentityFailures")
+def runtime_envelope_rejects_failures() -> None:
+    with manager_fixture() as manager:
+        executor = convergence.ConvergenceExecutor(manager)
+        journal = _create_journal(executor.journal, planner_for(healthy_snapshot()))
+        for changes in (
+            {"ownershipValid": False}, {"integrationIdentityValid": False},
+            {"storageValid": False}, {"containerId": "d" * 64},
+            {"dataUuid": TARGET_DATA_UUID}, {"rootfsUuid": TARGET_ROOTFS_UUID},
+        ):
+            envelope = {**healthy_snapshot()["runtime"], **changes}
+            error = expect_error(lambda: executor._validate_runtime_envelope(journal, envelope))
+            require(error.code == "convergence_state_conflict", "envelope failure was accepted")
+        before = manager.observe_count
+        executor._verify_after_phase(journal, skip_build=True)
+        require(manager.observe_count == before, "inter-phase verification ran full observation")
+
+
+@case("inspectionControlRestartsExactlyOnceAndRetriesCleanly")
+def inspection_control_restarts_exactly_once() -> None:
+    events: list[str] = []
+    current = {"mask": 1}
+    def inspection(**_kwargs: Any) -> dict[str, Any]:
+        return _inspection_status_document(current["mask"])
+    def stop() -> dict[str, Any]:
+        events.append("cleanup")
+        current["mask"] = 8
+        return inspection()
+    def start(**kwargs: Any) -> dict[str, Any]:
+        require(kwargs["expected_container_id"] == OLD_CONTAINER, "inspection recreated the container identity")
+        events.append("start")
+        current["mask"] = 0
+        return {"ok": True}
+    manager = SimpleNamespace(
+        reconcile_bootstrap=lambda: {"ok": True, "transportReady": True, "controlReady": True},
+        _cleanup_host_generated_frida_scripts=lambda: {"ok": True, "removedCount": 0},
+        daemon_client=lambda **_kwargs: SimpleNamespace(inspection_status=inspection, frida_stop=stop),
+        quiesce_owned_container=lambda **_kwargs: events.append("quarantine-stop") or {"ok": True},
+        start_owned_container=start,
+        data_sentinel=lambda **_kwargs: {"ok": True},
+    )
+    first = RuntimeManager.reconcile_control_plane(manager, expected_container_id=OLD_CONTAINER)
+    require(first["ok"] and first["inspectionRestarted"], "dirty inspection passed without restart")
+    require(events == ["cleanup", "quarantine-stop", "start"], "inspection ordering changed")
+    second = RuntimeManager.reconcile_control_plane(manager, expected_container_id=OLD_CONTAINER)
+    require(second["ok"] and not second["inspectionRestarted"], "clean retry restarted again")
+    require(len(events) == 3, "inspection cleanup restarted a clean init epoch")
+    current["mask"] = 8
+    manager.start_owned_container = lambda **_kwargs: {"ok": False, "error": "container_start_failed"}
+    failed = RuntimeManager.reconcile_control_plane(manager, expected_container_id=OLD_CONTAINER)
+    require(not failed["ok"] and failed["error"] == "container_start_failed", "interrupted inspection restart was accepted")
+
+
+@case("ownedRuntimeEnvelopeKeepsStorageErrorsFailClosed")
+def owned_runtime_envelope_storage_errors() -> None:
+    manager = SimpleNamespace(
+        context=SimpleNamespace(instance_id=INSTANCE_ID), lease=object(),
+        ensure_instance_lease=lambda: None,
+        _committed_storage_uuids=RuntimeManager._committed_storage_uuids,
+        _owned_container_record=lambda: ({"Id": OLD_CONTAINER, "State": {"Running": True}, "Config": {"Labels": {}}}, None),
+        _managed_container_labels_match=lambda _labels: True,
+    )
+    committed = {"state": "committed", "filesystemUuid": DATA_UUID, "rootfsFilesystemUuid": ROOTFS_UUID}
+    with mock.patch.object(backend, "StorageStateStore") as store:
+        store.return_value.load.return_value = committed
+        healthy = RuntimeManager.observe_runtime_envelope(manager)
+        require(healthy["storageValid"] and healthy["dataUuid"] == DATA_UUID, "envelope lost committed ownership")
+        store.return_value.load.side_effect = backend.StorageError("storage_state_invalid")
+        invalid = RuntimeManager.observe_runtime_envelope(manager)
+        require(not invalid["storageValid"] and invalid["storageError"] == "storage_state_invalid", "invalid storage was treated as fresh")
+        store.return_value.load.side_effect = None
+        store.return_value.load.return_value = None
+        require(not RuntimeManager.observe_runtime_envelope(manager)["storageValid"], "running container without committed storage passed")
+        manager._owned_container_record = lambda: (None, "instance container does not exist")
+        require(RuntimeManager.observe_runtime_envelope(manager)["storageValid"], "uninitialized fresh storage was rejected")
+        manager._owned_container_record = lambda: (None, "ownership invalid")
+        require(not RuntimeManager.observe_runtime_envelope(manager)["ownershipValid"], "foreign container passed")
+
+
+@case("imageProtectionRequiresDigestBoundLiveProducerProof")
+def image_protection_live_producer_proof() -> None:
+    shared = {"ok": True, "expectedDigest": PROTECTION_DIGEST, "currentDigest": PROTECTION_DIGEST,
+              "kernel": {"ok": True, "loaded": True}}
+    manager = SimpleNamespace(docker_exec=lambda *_args, **_kwargs: {"ok": True}, shared_protection_status=lambda: shared)
+    require(RuntimeManager.image_protection_status(manager)["ok"], "valid live producer proof rejected")
+    for bad in (
+        {**shared, "currentDigest": "f" * 64}, {**shared, "ok": False},
+        {**shared, "kernel": {"ok": True, "loaded": False}},
+    ):
+        manager.shared_protection_status = lambda bad=bad: bad
+        result = RuntimeManager.image_protection_status(manager)
+        require(not result["ok"] and not result["sharedProtection"]["ok"], "missing producer identity was accepted")
+
+
+@case("inspectionCleanupPreservesCustomAndSiblingScripts")
+def inspection_cleanup_preserves_scripts() -> None:
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        state = root / "instance"
+        config = root / "config/default/config.json"
+        for base in (state, config.parent):
+            (base / "frida").mkdir(parents=True)
+            (base / "frida/generated-owned.js").write_text("generated")
+            (base / "frida/custom.js").write_text("custom")
+        sibling = root / "config/sibling/frida/generated-owned.js"
+        sibling.parent.mkdir(parents=True)
+        sibling.write_text("sibling")
+        evidence = root / "private-evidence.js"
+        evidence.write_text("evidence")
+        (state / "frida/generated-link.js").symlink_to(evidence)
+        manager = SimpleNamespace(context=SimpleNamespace(state_root=state, config_path=config))
+        manager._instance_generated_frida_scripts = lambda: RuntimeManager._instance_generated_frida_scripts(manager)
+        result = RuntimeManager._cleanup_host_generated_frida_scripts(manager)
+        require(result["ok"] and result["removedCount"] == 2, "owned generated scripts were not cleaned")
+        require(evidence.read_text() == "evidence" and sibling.read_text() == "sibling", "cleanup deleted unrelated evidence")
+        require((state / "frida/generated-link.js").is_symlink(), "cleanup followed a symlink")
+        for base in (state, config.parent):
+            require((base / "frida/custom.js").read_text() == "custom", "cleanup deleted a custom script")
+
+
+@case("prepareLocationReplacementHandlesResumedArmedAndStoppedEpoch")
+def prepare_location_replacement_handles_resumed_armed_and_stopped_epoch() -> None:
+    from xenoid.location import LocationStateStore, location_runtime_epoch
+
+    with tempfile.TemporaryDirectory() as raw:
+        state_root = Path(raw)
+        store = LocationStateStore(state_root, ("8.8.8.8",))
+        store.ensure("00000000-0000-4000-8000-000000000001", "SG")
+        store.set_desired("SG")
+        cid_old = "1" * 64
+        cid_new = "2" * 64
+        old_epoch = location_runtime_epoch(cid_old)
+        new_epoch = location_runtime_epoch(cid_new)
+        store.mark_staged(old_epoch)
+        store.arm_restart()
+
+        started_calls: list[str] = []
+
+        def fake_start(**kwargs: Any) -> dict[str, Any]:
+            started_calls.append(str(kwargs.get("expected_container_id") or ""))
+            return {"ok": True}
+
+        # Case 1: stopped container still at armed epoch -> armed without starting it.
+        stopped_same = SimpleNamespace(
+            context=SimpleNamespace(state_root=state_root),
+            cfg=SimpleNamespace(network_dns_servers=("8.8.8.8",)),
+            _owned_container_record=lambda: ({"Id": cid_old, "State": {"Running": False}}, ""),
+            start_owned_container=fake_start,
+        )
+        res_same = RuntimeManager._prepare_location_for_replacement(stopped_same, cid_old)
+        require(
+            res_same == {"ok": True, "armed": True, "runtimeEpoch": old_epoch},
+            f"unexpected armed stopped result: {res_same}",
+        )
+        require(not started_calls, "stopped container was needlessly started before removal")
+
+        # Case 2: container already replaced to a new epoch while pending remained armed -> resume/skip.
+        resumed_new = SimpleNamespace(
+            context=SimpleNamespace(state_root=state_root),
+            cfg=SimpleNamespace(network_dns_servers=("8.8.8.8",)),
+            _owned_container_record=lambda: ({"Id": cid_new, "State": {"Running": False}}, ""),
+            start_owned_container=fake_start,
+        )
+        res_new = RuntimeManager._prepare_location_for_replacement(resumed_new, cid_new)
+        require(
+            res_new == {"ok": True, "skipped": True, "runtimeEpoch": new_epoch},
+            f"resumed armed epoch should skip replacement prep, got: {res_new}",
+        )
+        require(not started_calls, "resumed container was needlessly started")
 
 
 def main() -> int:

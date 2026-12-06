@@ -9,11 +9,14 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "xenoid_policy.h"
 
 #define PROP_BASE 128u
 #define PROP_VALUE_MAX 92u
 #define PROFILE_JSON "/data/local/tmp/xenoid-profile/effective.json"
 static int g_patch_identity = 0;
+static struct xenoid_hide_policy g_policy;
+static unsigned char g_policy_matched[XENOID_POLICY_MAX_ENTRIES];
 static int g_verified = 0;
 static char g_brand[PROP_VALUE_MAX] = "google";
 static char g_manufacturer[PROP_VALUE_MAX] = "Google";
@@ -92,6 +95,7 @@ static char *json_top_level_object(const char *json, const char *key){
   }
   return NULL;
 }
+
 static void json_copy_string(const char *json, const char *key, char *dst, size_t dstsz){
   if(!json || !key || !dst || dstsz==0) return;
   char needle[128]; snprintf(needle,sizeof(needle),"\"%s\"",key);
@@ -247,6 +251,11 @@ static int ends_with(const char *value, const char *suffix){
   return value_len>=suffix_len && !strcmp(value+value_len-suffix_len,suffix);
 }
 static const char *desired_value(const char *full){
+  /* Transport properties are owned by the host; app-only values live in the zygote view. */
+  if (!xenoid_policy_adb_property(full)) {
+    const char *override = xenoid_policy_property(&g_policy, full);
+    if (override) return override;
+  }
   if(!strcmp(full,"ro.debuggable")) return "0";
   if(!strcmp(full,"ro.secure")) return "1";
   if(!strcmp(full,"ro.adb.secure")) return "1";
@@ -279,13 +288,14 @@ static const char *desired_value(const char *full){
   if(!strcmp(full,"dalvik.vm.isa.x86.variant")) return "";
   if(!strcmp(full,"dalvik.vm.isa.x86_64.variant")) return "";
   if(!strcmp(full,"ro.boot.verifiedbootstate")) return "green";
-  if(!strcmp(full,"init.svc.adbd")) return "";
-  if(!strcmp(full,"sys.usb.config")) return "mtp";
-  if(!strcmp(full,"sys.usb.state")) return "mtp";
-  if(!strcmp(full,"persist.sys.usb.config")) return "mtp";
+  /* Preserve the existing property-area serial normalization for the zygote watcher. */
+  if(!strcmp(full,"init.svc.adbd")) return "stopped";
   if(strstr(full,"ro.boot.redroid_") || strstr(full,"ro.kernel.redroid.")) return "";
   if(!strcmp(full,"ro.boot.use_redroid_c2")) return "";
-  if(!strcmp(full,"init.svc.redroid_net")) return "stopped";
+  if(!strcmp(full,"ro.boot.use_memfd")) return "";
+  if(!strcmp(full,"ro.kernel.qemu")) return "";
+  if(!strcmp(full,"ro.boot.qemu")) return "";
+  if(!strcmp(full,"init.svc.redroid_net")) return "";
   if(!strcmp(full,"ro.boot.flash.locked")) return "1";
   if(!strcmp(full,"ro.boot.vbmeta.device_state")) return "locked";
   if(!strcmp(full,"ro.boot.veritymode")) return "enforcing";
@@ -319,7 +329,14 @@ static void traverse(area_t *a, uint32_t off, const char *prefix, int depth){
     char full[512];
     if(prefix && prefix[0]) snprintf(full,sizeof(full),"%s.%s",prefix,seg); else snprintf(full,sizeof(full),"%s",seg);
     const char *want=desired_value(full);
-    if(want && prop) patch_propinfo(a,prop,full,want);
+    if(want && prop) {
+      int verified = g_verified;
+      patch_propinfo(a,prop,full,want);
+      if (g_verified > verified) {
+        for (unsigned int i = 0; i < g_policy.property_count; i++)
+          if (!strcmp(full, g_policy.properties[i].name)) g_policy_matched[i] = 1;
+      }
+    }
     if(child) traverse(a,child,full,depth+1);
   }
   if(right) traverse(a,right,prefix,depth+1);
@@ -335,7 +352,17 @@ static int patch_area(const char *path){
 }
 int main(int argc, char **argv){
   load_profile_values();
-  for(int i=1;i<argc;i++) if(!strcmp(argv[i],"--identity")) g_patch_identity=1;
+  const char *policy_path = XENOID_POLICY_PATH;
+  int explicit_policy = 0;
+  for(int i=1;i<argc;i++){
+    if(!strcmp(argv[i],"--identity")) g_patch_identity=1;
+    else if(!strcmp(argv[i],"--policy") && i+1<argc) { policy_path=argv[++i]; explicit_policy=1; }
+    else { fprintf(stderr,"invalid_arguments\n"); return 64; }
+  }
+  if (xenoid_policy_load(policy_path, &g_policy)) {
+    if (!explicit_policy && errno == ENOENT) xenoid_policy_defaults(&g_policy);
+    else { fprintf(stderr,"hide_policy_invalid\n"); return 1; }
+  }
   int total=0;
   const char *files[]={
     "/dev/__properties__/u:object_r:userdebug_or_eng_prop:s0",
@@ -372,6 +399,12 @@ int main(int argc, char **argv){
      backend (ensure_android_adb_port) owns the internal adbd port lifecycle:
      it moves adbd to a non-5555 port first, then hides the property. Resetting
      the port to -1 here bounced adbd back to 5555 and broke the host mapping. */
+  for (unsigned int i = 0; i < g_policy.property_count; i++) {
+    if (!xenoid_policy_adb_property(g_policy.properties[i].name) && !g_policy_matched[i]) {
+      fprintf(stderr,"hide_policy_property_unavailable\n");
+      return 1;
+    }
+  }
   printf("total=%d\n",total);
   return g_verified>0?0:1;
 }
