@@ -25,8 +25,10 @@ unless --destructive is explicit. A source-free starting state is restored to
 source-free before exit.
 USAGE
 }
+INSTANCE_ARG=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --instance) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; INSTANCE_ARG="$2"; export XENOID_INSTANCE="$2"; shift 2 ;;
     --quick) MODE=quick; shift ;;
     --full) MODE=full; shift ;;
     --destructive) DESTRUCTIVE=1; shift ;;
@@ -72,19 +74,7 @@ from xenoid.util import which
 print(which('adb') or 'adb')
 PY
 )"
-ADB_TARGET="$(python3 - <<'PY'
-import os, sys
-sys.path.insert(0, 'src')
-from pathlib import Path
-from xenoid.config import resolve_instance
-name = os.environ.get('XENOID_INSTANCE') or 'default'
-try:
-    context, cfg, lease = resolve_instance(name, project_root=Path.cwd(), env={})
-    print(f"127.0.0.1:{lease.host_adb_port}")
-except Exception:
-    print('127.0.0.1:5555')
-PY
-)"
+ADB_TARGET="$(python3 "$ROOT/scripts/verify-adb-instance.py" ${INSTANCE_ARG:+--instance "$INSTANCE_ARG"})"
 PACKAGE="org.example.cameraruntimeprobe"
 REMOTE_FILES="/sdcard/Android/data/$PACKAGE/files"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/camera-runtime-probe.XXXXXX")"

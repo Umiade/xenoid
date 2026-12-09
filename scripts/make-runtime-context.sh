@@ -160,6 +160,7 @@ def canonicalize(root: Path) -> None:
             os.fsync(stream.fileno())
         descriptor = -1
         os.replace(temporary, root / "context-manifest.json")
+        os.utime(root / "context-manifest.json", ns=(0, 0), follow_symlinks=False)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -626,6 +627,20 @@ else
   echo "docker is required to extract runtime payloads from $IMAGE" >&2
   exit 1
 fi
+# The stock simulated HCI has no backend. Remove its init declaration and
+# override the base vendor VINTF entry before Android starts. Keep both in
+# the hashed build context; the base shell cannot run before APEX activation.
+cat > "$OUT/payload/android.hardware.bluetooth@1.1-service.sim.rc" <<'RC'
+# No Bluetooth HCI backend is provided.
+RC
+cat > "$OUT/payload/android.hardware.bluetooth.disabled.xml" <<'XML'
+<manifest version="1.0" type="device">
+    <hal format="hidl" override="true">
+        <name>android.hardware.bluetooth</name>
+        <transport>hwbinder</transport>
+    </hal>
+</manifest>
+XML
 cat > "$OUT/payload/init.gs101.rc" <<'RC'
 on early-init
     mkdir /dev/input 0755 root root
@@ -718,13 +733,15 @@ RC
 
 # The filename sorts before keystore2.rc, so within class early_hal the KeyMint
 # HAL registers in servicemanager before keystore2 starts and resolves devices.
-# It runs as the keystore user: the daemon's control client authenticates the
-# @teesim peer by that uid.
+# It runs as the keystore user: init creates /dev/socket/keymint-control as
+# 0600 keystore:keystore and passes the bound FD to the HAL, which listens
+# as the keystore user. The root control client authenticates the peer uid.
 cat > "$OUT/payload/android.hardware.security.keymint-service.rc" <<'RC'
 service vendor.keymint-aidl /system/bin/hw/android.hardware.security.keymint-service
     class early_hal
     user keystore
     group keystore
+    socket keymint-control stream 0600 keystore keystore
     interface aidl android.hardware.security.keymint.IKeyMintDevice/default
 RC
 
@@ -828,6 +845,8 @@ COPY --chmod=644 payload/android.hardware.gnss.IGnss.xml /vendor/etc/vintf/manif
 COPY --chmod=644 payload/android.hardware.gnss-service.raven.rc /vendor/etc/init/android.hardware.gnss-service.raven.rc
 COPY --chmod=755 payload/android.hardware.biometrics.fingerprint-service.raven /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.raven
 COPY --chmod=644 payload/android.hardware.biometrics.fingerprint.IFingerprint.xml /vendor/etc/vintf/manifest/android.hardware.biometrics.fingerprint.IFingerprint.xml
+COPY --chmod=644 payload/android.hardware.bluetooth@1.1-service.sim.rc /vendor/etc/init/android.hardware.bluetooth@1.1-service.sim.rc
+COPY --chmod=644 payload/android.hardware.bluetooth.disabled.xml /vendor/etc/vintf/manifest/android.hardware.bluetooth.disabled.xml
 COPY --chmod=644 payload/android.hardware.biometrics.fingerprint-service.raven.rc /vendor/etc/init/android.hardware.biometrics.fingerprint-service.raven.rc
 COPY --chmod=644 payload/libxenoid-ril.so /vendor/lib64/libril-gs101.so
 COPY --chmod=755 payload/android.hardware.radio.config-service.xenoid /vendor/bin/hw/android.hardware.radio.config-service.xenoid

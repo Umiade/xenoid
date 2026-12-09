@@ -103,6 +103,59 @@ final class KeyboxManager {
     synchronized Map<String, Object> status() {
         return statusMap(true, safeError);
     }
+
+    Map<String, Object> checkStatus(int timeoutMs) {
+        try (RootHelper.ConnectionHandle handle = RootHelper.newConnectionHandle();
+             RootHelper.ConnectionScope scope = RootHelper.bindConnectionHandle(handle)) {
+            handle.setTimeoutCapMs(timeoutMs);
+            return checkPersistedStatus(handle);
+        }
+    }
+
+    private synchronized Map<String, Object> checkPersistedStatus(RootHelper.ConnectionHandle handle) {
+        if (handle.boundedTimeoutMs(RootHelper.MIN_TIMEOUT_MS) <= 0) {
+            return responseFailure("rootd_command_timeout");
+        }
+        if (!ready) return responseFailure(safeError == null ? "native_unavailable" : safeError);
+
+        Snapshot snapshot = null;
+        byte[] seed = null;
+        try {
+            if (existsNoFollow(stateFile)) snapshot = readState();
+            seed = readWrappingSeed();
+            String result = revalidate(configured, seed, snapshot == null ? null : snapshot.xml,
+                    snapshot == null ? null : snapshot.seed, this::exchangeConfig);
+            if (handle.boundedTimeoutMs(RootHelper.MIN_TIMEOUT_MS) <= 0) {
+                return responseFailure("rootd_command_timeout");
+            }
+            if (!"ok".equals(result)) return responseFailure(result);
+            Map<String, Object> proof = statusMap(true, null);
+            proof.put("checked", true);
+            return proof;
+        } catch (KeyboxFailure failure) {
+            return responseFailure(failure.code);
+        } catch (Exception ignored) {
+            return responseFailure("invalid_keybox");
+        } finally {
+            if (snapshot != null) snapshot.destroy();
+            if (seed != null) Arrays.fill(seed, (byte) 0);
+        }
+    }
+
+    @FunctionalInterface
+    interface ConfigExchange {
+        String push(byte[] xml, byte[] seed, boolean migrate) throws Exception;
+    }
+
+    static String revalidate(boolean configured, byte[] seed, byte[] xml, byte[] stateSeed,
+                             ConfigExchange exchange) throws Exception {
+        // A missing configured snapshot is an error, not an empty configuration.
+        if (configured != (xml != null) || (configured && !MessageDigest.isEqual(seed, stateSeed))) {
+            return "invalid_keybox";
+        }
+        return exchange.push(xml, seed, false);
+    }
+
     synchronized void cleanupStaged(String stagingPath) {
         if (!validStagePath(stagingPath)) return;
         try {
@@ -362,19 +415,19 @@ final class KeyboxManager {
     }
 
     private String converge(byte[] xml, byte[] seed, KeyboxInfo info) {
+        String result = exchangeConfig(xml, seed, true);
+        if (!"ok".equals(result)) return result;
+        return selfTest(info) ? "ok" : "attestation_self_test_failed";
+    }
+
+    private String exchangeConfig(byte[] xml, byte[] seed, boolean migrate) {
         try {
             if (Build.VERSION.SDK_INT != 33) return "native_unavailable";
-            writeControlConfig(xml, seed, false);
-            String applied = RootHelper.runKeyboxClient(apkPath, "apply");
-            if (!"ok".equals(applied)) {
-                if ("native_rejected".equals(applied)) return "native_rejected";
-                if ("key_migration_unavailable".equals(applied)) {
-                    return "key_migration_unavailable";
-                }
-                return "native_unavailable";
-            }
-            if (!selfTest(info)) return "attestation_self_test_failed";
-            return "ok";
+            writeControlConfig(xml, seed, migrate);
+            String result = RootHelper.runKeyboxClient(apkPath, xml == null ? "clear" : "apply");
+            if ("ok".equals(result) || "native_rejected".equals(result)
+                    || "key_migration_unavailable".equals(result)) return result;
+            return "native_unavailable";
         } catch (KeyboxFailure failure) {
             return failure.code;
         } catch (Throwable ignored) {
@@ -387,7 +440,7 @@ final class KeyboxManager {
     private String convergeEmpty(byte[] seed) {
         try {
             if (Build.VERSION.SDK_INT != 33) return "native_unavailable";
-            writeControlConfig(null, seed, true);
+            writeControlConfig(null, seed, false);
             String result = RootHelper.runKeyboxClient(apkPath, "clear");
             return "ok".equals(result) ? "ok" : "clear_failed";
         } catch (Throwable ignored) {
@@ -694,33 +747,14 @@ final class KeyboxManager {
         syncDirectory();
     }
 
-    private void writeControlConfig(byte[] xml, byte[] seed, boolean empty) throws Exception {
+    private void writeControlConfig(byte[] xml, byte[] seed, boolean migrate) throws Exception {
         File temporary = new File(stateDirectory, ".control.tmp");
         deletePrivateFile(temporary);
         deletePrivateFile(controlFile);
         if (existsNoFollow(temporary) || existsNoFollow(controlFile)) throw new IOException();
-        long epoch = nextEpoch();
-        JSONObject boot = bootInfo(seed);
-        JSONObject remainder = profileRemainder();
         try (FileOutputStream output = new FileOutputStream(temporary)) {
             Os.chmod(temporary.getAbsolutePath(), 0600);
-            String rest = remainder.toString();
-            if (rest.length() < 2 || rest.charAt(0) != '{') throw new IOException();
-            if (empty) {
-                writeAscii(output, "{\"type\":\"config\",\"epoch\":" + epoch
-                        + ",\"bootInfo\":" + boot.toString()
-                        + ",\"profiles\":[{\"id\":\"platform\",\"keyboxB64\":\"\","
-                        + rest.substring(1) + "]}");
-            } else {
-                if (xml == null || xml.length <= 0) throw new IOException();
-                writeAscii(output, "{\"type\":\"config\",\"epoch\":" + epoch
-                        + ",\"bootInfo\":" + boot.toString()
-                        + ",\"profiles\":[{\"id\":\"default\",\"keyboxB64\":\"");
-                OutputStream base64 = Base64.getEncoder().wrap(new NonClosingOutputStream(output));
-                base64.write(xml);
-                base64.close();
-                writeAscii(output, "\"," + rest.substring(1) + "]}");
-            }
+            writeControlFrame(output, xml, seed, nextEpoch(), profileRemainder(), migrate);
             output.flush();
             output.getFD().sync();
         } catch (Throwable failure) {
@@ -738,7 +772,30 @@ final class KeyboxManager {
         syncDirectory();
     }
 
-    private JSONObject bootInfo(byte[] seed) throws Exception {
+    static void writeControlFrame(OutputStream output, byte[] xml, byte[] seed, long epoch,
+                                  JSONObject profile, boolean migrate) throws Exception {
+        String rest = profile.toString();
+        if (rest.length() < 2 || rest.charAt(0) != '{') throw new IOException();
+        // Migration is a daemon-client instruction. A proof uses the same KeyMint
+        // config without instructing the client to delete any legacy keys.
+        writeAscii(output, "{\"type\":\"config\",\"epoch\":" + epoch
+                + (migrate ? ",\"migrateAttestationKeys\":true" : "")
+                + ",\"bootInfo\":" + bootInfo(seed)
+                + ",\"profiles\":[{\"id\":\"");
+        if (xml == null) {
+            writeAscii(output, "platform\",\"keyboxB64\":\"\",");
+        } else {
+            if (xml.length == 0) throw new IOException();
+            writeAscii(output, "default\",\"keyboxB64\":\"");
+            try (OutputStream base64 = Base64.getEncoder().wrap(new NonClosingOutputStream(output))) {
+                base64.write(xml);
+            }
+            writeAscii(output, "\",");
+        }
+        writeAscii(output, rest.substring(1) + "]}");
+    }
+
+    private static JSONObject bootInfo(byte[] seed) throws Exception {
         if (seed == null || seed.length != SEED_BYTES) throw new IOException();
         byte[] verifiedBootKey = derive(seed, "xenoid-keymint-vb-key");
         byte[] verifiedBootHash = derive(seed, "xenoid-keymint-vb-hash");

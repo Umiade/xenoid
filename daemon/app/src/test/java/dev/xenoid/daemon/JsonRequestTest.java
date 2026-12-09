@@ -117,4 +117,21 @@ public class JsonRequestTest {
         assertEquals(digest, parsed.requireNonEmptyString("gsfAndroidIdSha256"));
         assertEquals(true, parsed.requireBoolean("offlineSeeded"));
     }
+
+    @Test public void optionalKeysAcceptExpectedBooleanAndRejectUnknownOrCoerced() {
+        JsonRequest withoutOpt = new JsonRequest("{\"profile\":{},\"regenerateUnique\":false}")
+                .requireKeysWithOptional(new String[]{"profile", "regenerateUnique"}, "validateOnly");
+        assertEquals(false, withoutOpt.optionalBoolean("validateOnly", false));
+
+        JsonRequest withOpt = new JsonRequest("{\"profile\":{},\"regenerateUnique\":false,\"validateOnly\":true}")
+                .requireKeysWithOptional(new String[]{"profile", "regenerateUnique"}, "validateOnly");
+        assertEquals(true, withOpt.optionalBoolean("validateOnly", false));
+
+        assertThrows(JsonRequest.InvalidRequest.class, () ->
+                new JsonRequest("{\"profile\":{},\"regenerateUnique\":false,\"extra\":1}")
+                        .requireKeysWithOptional(new String[]{"profile", "regenerateUnique"}, "validateOnly"));
+        assertThrows(JsonRequest.InvalidRequest.class, () ->
+                new JsonRequest("{\"profile\":{},\"regenerateUnique\":false,\"validateOnly\":\"true\"}")
+                        .optionalBoolean("validateOnly", false));
+    }
 }

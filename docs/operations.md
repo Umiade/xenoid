@@ -282,6 +282,19 @@ docker context create linux-arm --docker host=ssh://user@server
 
 With `backend=linux-docker`, Xenoid prepares binder and runtime protection on the selected Docker engine host and does not start local Colima.
 
+For an `ssh://` context, the instance's ADB port is published only on the
+engine's loopback interface. Xenoid manages a matching local loopback SSH
+forward and reuses it across commands. The SSH server must permit local TCP
+forwarding. When the engine credential is supplied by an SSH agent, remote
+build and ADB processes inherit `SSH_AUTH_SOCK`; key contents are not copied
+into instance configuration. On apt-managed engine hosts, the remote compiler
+branch installs `build-essential` when `cc` is missing; kernel protection still
+prepares the matching kernel headers separately. The read-only BPF capability
+probe uses the engine's privileged transport (`sudo -n` for non-root SSH
+users); missing probe authorization is reported separately from missing kernel
+support. A conflicting listener is an error; do not create a parallel
+manual tunnel. Stopping or replacing the instance closes its managed forward.
+
 ## Remote Xenoid service
 
 A remote Docker context is a backend transport for a trusted local CLI; it does
@@ -511,7 +524,7 @@ The daemon requires the init-managed native input service. Its persistent profil
 ./xenoid ebpf status
 ```
 
-`SharedProtectionManager` owns one root-managed kmod/eBPF deployment per selected Docker engine host. Its digest binds the engine/kernel/config/BTF/headers, source/build scripts, tools/loader, attach mode, and probe contract. Status reports safe engine hash, expected/current digest, reuse/replacement state, and maintenance requirement—never endpoints, host paths, tokens, or instance-private data.
+`SharedProtectionManager` owns one root-managed kmod/eBPF deployment per selected Docker engine host. Its digest binds the engine/kernel/config/BTF/headers, source/build scripts, tools/loader, attach mode, and probe contract. The engine kernel must enable BPF LSM and BTF with the required attach points; missing support fails with `shared_protection_access_hooks_unavailable` and does not produce a ready runtime. Status reports safe engine hash, expected/current digest, reuse/replacement state, and maintenance requirement—never endpoints, host paths, tokens, or instance-private data.
 
 A matching module/link/map inventory is reused across instances. eBPF replacement stages transactional pins before swapping; kmod replacement requires zero active owned runtimes and restores a digest-matched last-known-good module on failure. If a sibling runtime is active, `up` returns `shared_protection_reload_requires_maintenance` without disrupting it. Stop every owned runtime, then rerun `up`; public `stop` never unloads protection. Direct eBPF unload is maintenance-only and requires `./xenoid ebpf unload --maintenance` with zero active runtimes.
 

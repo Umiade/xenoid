@@ -11,8 +11,9 @@ final class RootHelper {
     private static final int MAX_COMMAND_BYTES = 4096;
     private static final int MAX_RESPONSE_BYTES = 400 * 1024;
     private static final int MAX_OUTPUT_CHARS = 64 * 1024;
-    private static final int MIN_TIMEOUT_MS = 100;
-    private static final int MAX_TIMEOUT_MS = 230000;
+    static final int DEFAULT_EXEC_TIMEOUT_MS = 20000;
+    static final int MIN_TIMEOUT_MS = 100;
+    static final int MAX_TIMEOUT_MS = 230000;
     private static final ThreadLocal<ConnectionHandle> THREAD_CONNECTION = new ThreadLocal<>();
     private static char[] cachedRootdToken = new char[0];
 
@@ -104,7 +105,11 @@ final class RootHelper {
     }
 
     static Map<String,Object> exec(String command) {
-        return execRootd(command, 20000, THREAD_CONNECTION.get());
+        return exec(command, DEFAULT_EXEC_TIMEOUT_MS);
+    }
+
+    static Map<String,Object> exec(String command, int timeoutMs) {
+        return execRootd(command, timeoutMs, THREAD_CONNECTION.get());
     }
 
     static Map<String,Object> exec(String command, int timeoutMs, ConnectionHandle handle) {
@@ -779,6 +784,7 @@ final class RootHelper {
         return path != null && path.matches("/data/local/tmp/\\.camera-upload-[0-9a-f]{32}");
     }
     private static final String INSPECTION_MARKER = "/data/system/.core/inspection-epoch";
+    private static final int INSPECTION_SCAN_TIMEOUT_MS = 120000;
 
     private static String readInspectionEpoch() {
         return "b=$(awk '$1 == \"btime\" { print $2 }' /proc/stat); "
@@ -824,7 +830,7 @@ final class RootHelper {
                 + readInspectionEpoch() + "old=$(cat " + INSPECTION_MARKER + "); "
                 + "test -n \"$old\"; [ \"$e\" != \"$old\" ] || r=1; fi; "
                 + "printf '%s%s%s%s\\n' \"$p\" \"$f\" \"$c\" \"$r\"";
-        Map<String,Object> observed = execRootd(command, 5000);
+        Map<String,Object> observed = execRootd(command, INSPECTION_SCAN_TIMEOUT_MS);
         Map<String,Object> out = new LinkedHashMap<>();
         out.put("schema", "dev.xenoid.inspection-status/v1");
         String evidence = String.valueOf(observed.get("stdout"));
@@ -864,7 +870,7 @@ final class RootHelper {
                 + "if ($i == \"-\" && $(i+1) == \"tmpfs\" && $(i+2) == \"xenoid-inspection-ca\") print $5 }' "
                 + "\"$m\" 2>/dev/null) || { test ! -e \"$m\" && continue; exit 1; }; "
                 + "for t in $targets; do nsenter -t \"$p\" -m -- umount \"$t\"; done; done";
-        Map<String,Object> action = execRootd(command, 10000);
+        Map<String,Object> action = execRootd(command, INSPECTION_SCAN_TIMEOUT_MS);
         Map<String,Object> after = inspectionStatus();
         if (!Boolean.TRUE.equals(action.get("ok")) || !Boolean.TRUE.equals(after.get("ok"))
                 || Boolean.TRUE.equals(after.get("processesActive"))
@@ -927,9 +933,13 @@ final class RootHelper {
     static Map<String,Object> profileEnv() { return exec("test -x /data/local/tmp/xenoid-profile-helper && /data/local/tmp/xenoid-profile-helper env || echo profile-helper-missing"); }
     static Map<String,Object> profileDump() { return exec("test -x /data/local/tmp/xenoid-profile-helper && /data/local/tmp/xenoid-profile-helper dump || cat /data/local/tmp/xenoid-profile/effective.json 2>/dev/null || true"); }
     static Map<String,Object> installApk(String path) {
+        return installApk(path, DEFAULT_EXEC_TIMEOUT_MS);
+    }
+
+    static Map<String,Object> installApk(String path, int timeoutMs) {
         boolean stagedTestApk = path != null && path.matches(
                 "/data/local/tmp/\\.apk-(?:upload|fleet)-[0-9a-f]{32}\\.apk");
-        return exec("pm install -r" + (stagedTestApk ? " -t" : "") + " " + shellQuote(path));
+        return exec("pm install -r" + (stagedTestApk ? " -t" : "") + " " + shellQuote(path), timeoutMs);
     }
     static Map<String,Object> uninstallPackage(String pkg) { return exec("pm uninstall " + shellQuote(pkg)); }
     static Map<String,Object> launchComponent(String component) { return exec("am start -n " + shellQuote(component)); }

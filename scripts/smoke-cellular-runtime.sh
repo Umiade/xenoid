@@ -9,16 +9,7 @@ from xenoid.util import which
 print(which('adb') or 'adb')
 PY
 )"
-ADB_TARGET="$(python3 - <<'PY'
-import pathlib
-import sys
-sys.path.insert(0, 'src')
-from xenoid.backend import RuntimeManager
-from xenoid.config import resolve_instance
-context, config, lease = resolve_instance(project_root=pathlib.Path.cwd())
-print(RuntimeManager(context, config, lease).adb_target)
-PY
-)"
+ADB_TARGET="$(python3 "$ROOT/scripts/verify-adb-instance.py")"
 PACKAGE="org.example.cellularruntimeprobe"
 EXPECTED="/tmp/xenoid-cellular-expected.json"
 LOG="/tmp/xenoid-cellular-probe.log"
@@ -165,8 +156,8 @@ for request in ('getaddr', 'getroute'):
             f'ordinary {request} send failed')
     require_operation(operation['receive'], f'ordinary {request}', 0, 0, f'ordinary {request}')
     require_identity(f'ordinary {request}', operation['receive'])
-require_identity('ordinary procRoutes', ordinary['procRoutes'])
-require_identity('ordinary procIpv6', ordinary['procIpv6'])
+for surface in ('procRoutes', 'procIpv6'):
+    require_operation(ordinary[surface], 'read', -1, 13, f'ordinary {surface}')
 require_identity('ordinary sysfs', ordinary['sysfs'])
 
 isolated = result['isolated']
@@ -182,7 +173,9 @@ for request in ('getlink', 'getaddr', 'getroute'):
     require_skipped(operation['bind'], f'isolated {request} bind')
     require_skipped(operation['sendto'], f'isolated {request} sendto')
     require_skipped(operation['receive'], f'isolated {request} receive')
-for surface in ('getifaddrs', 'ioctl', 'procRoutes', 'procIpv6', 'sysfs'):
+for surface in ('procRoutes', 'procIpv6'):
+    require_operation(isolated_native[surface], 'read', -1, 13, f'isolated {surface}')
+for surface in ('getifaddrs', 'ioctl', 'sysfs'):
     require_identity(f'isolated {surface}', isolated_native[surface], required=False)
 require(result['native']['uid'] != isolated_native['uid'], 'isolated probe did not use a distinct UID')
 print(json.dumps({

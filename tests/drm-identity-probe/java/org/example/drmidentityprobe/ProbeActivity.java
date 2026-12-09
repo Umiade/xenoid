@@ -28,6 +28,13 @@ public final class ProbeActivity extends Activity {
     }
 
     static native String nativeProbe();
+    private static native long nativeCreateIdentity();
+    private static native String nativeReadIdentity(long handle);
+    private static native void nativeReleaseIdentity(long handle);
+
+    private MediaDrm retainedDrm;
+    private long retainedNativeDrm;
+    private int identityReads;
 
     private static final int CONCURRENT_WORKERS_PER_API = 4;
     private static final int CONCURRENT_STRESS_WAVES = 4;
@@ -54,6 +61,12 @@ public final class ProbeActivity extends Activity {
         emitProbe();
     }
 
+    @Override protected void onDestroy() {
+        if (retainedDrm != null) retainedDrm.close();
+        if (retainedNativeDrm != 0) nativeReleaseIdentity(retainedNativeDrm);
+        super.onDestroy();
+    }
+
     private void emitProbe() {
         JSONObject out = new JSONObject();
         try {
@@ -75,6 +88,15 @@ public final class ProbeActivity extends Activity {
             for (int wave = 1; wave < CONCURRENT_STRESS_WAVES; wave++) {
                 validateWave(runConcurrentWave(CONCURRENT_WORKERS_PER_API), expectedId);
             }
+            // Keep both plugin objects open across the property update. Recreating
+            // them for every sample would miss a per-plugin identity cache.
+            if (retainedDrm == null) retainedDrm = new MediaDrm(WIDEVINE);
+            if (retainedNativeDrm == 0) retainedNativeDrm = nativeCreateIdentity();
+            waveCheck(expectedId.equals(hex(retainedDrm.getPropertyByteArray("deviceUniqueId"))),
+                    "retainedJavaIdentity");
+            waveCheck(retainedNativeDrm != 0 && expectedId.equals(nativeReadIdentity(retainedNativeDrm)),
+                    "retainedNativeIdentity");
+            out.put("retainedIdentityReads", ++identityReads);
             out.put("concurrentWorkersPerApi", CONCURRENT_WORKERS_PER_API);
             out.put("concurrentStressWaves", CONCURRENT_STRESS_WAVES);
             out.put("concurrentStressSucceeded", true);
@@ -151,15 +173,12 @@ public final class ProbeActivity extends Activity {
                 "javaDrmIdPropHidden",
                 systemPropertiesGet("persist.xenoid.drm.id").isEmpty());
         out.put("javaSupported", MediaDrm.isCryptoSchemeSupported(WIDEVINE));
+        out.put("javaMimeSupported", MediaDrm.isCryptoSchemeSupported(WIDEVINE, "video/mp4"));
+        out.put("javaMimeLevelSupported", MediaDrm.isCryptoSchemeSupported(WIDEVINE,
+                "video/mp4", MediaDrm.SECURITY_LEVEL_HW_SECURE_ALL));
         out.put(
                 "javaSupportedSchemesContainsWidevine",
                 MediaDrm.getSupportedCryptoSchemes().contains(WIDEVINE));
-        // Platform-faithful ClearKey contract: this redroid platform does not
-        // serve ClearKey plugins to clients at all (verified against stock
-        // libmediadrm in-guest: isCrypto=false, createPlugin=-1010, schemes
-        // empty), so the bridge must forward exactly that answer without
-        // crashing or inventing support. The Widevine identity is synthetic
-        // in-process and unaffected.
         out.put(
                 "javaSupportedSchemesContainsClearKey",
                 MediaDrm.getSupportedCryptoSchemes().contains(CLEARKEY));
@@ -169,26 +188,20 @@ public final class ProbeActivity extends Activity {
             out.put("javaVendor", drm.getPropertyString("vendor"));
             out.put("javaVersion", drm.getPropertyString("version"));
             out.put("javaDescription", drm.getPropertyString("description"));
-            out.put("javaHdcpConnectedLevel", drm.getConnectedHdcpLevel());
-            out.put("javaHdcpMaxLevel", drm.getMaxHdcpLevel());
             out.put("javaAlgorithms", drm.getPropertyString("algorithms"));
-            out.put("javaSecurityLevel", drm.getPropertyString("securityLevel"));
-            out.put("javaHdcpConnectedLevel", drm.getConnectedHdcpLevel());
-            out.put("javaHdcpMaxLevel", drm.getMaxHdcpLevel());
-            out.put(
-                    "javaRequiresSecureDecoderVideoAvc",
-                    drm.requiresSecureDecoder("video/avc"));
-            byte[] session = drm.openSession();
-            try {
-                out.put(
-                        "javaNumberOfOpenSessionsAfterOpen",
-                        drm.getPropertyString("numberOfOpenSessions"));
-            } finally {
-                drm.closeSession(session);
+            expectUnsupported("openSession", drm::openSession);
+            expectUnsupported("openSession(level)",
+                    () -> drm.openSession(MediaDrm.SECURITY_LEVEL_SW_SECURE_CRYPTO));
+            expectUnsupported("getProvisionRequest", drm::getProvisionRequest);
+            expectUnsupported("getConnectedHdcpLevel", drm::getConnectedHdcpLevel);
+            expectUnsupported("getMaxHdcpLevel", drm::getMaxHdcpLevel);
+            expectUnsupported("requiresSecureDecoder", () -> drm.requiresSecureDecoder("video/avc"));
+            expectUnsupported("requiresSecureDecoder(level)", () -> drm.requiresSecureDecoder(
+                    "video/avc", MediaDrm.SECURITY_LEVEL_SW_SECURE_CRYPTO));
+            for (String property : new String[] {"securityLevel", "hdcpLevel", "maxHdcpLevel"}) {
+                expectUnsupported(property, () -> drm.getPropertyString(property));
             }
-            out.put(
-                    "javaNumberOfOpenSessionsAfterClose",
-                    drm.getPropertyString("numberOfOpenSessions"));
+            out.put("javaPlaybackUnsupported", true);
             deviceUniqueId = hex(drm.getPropertyByteArray("deviceUniqueId"));
             out.put("javaDeviceUniqueId", deviceUniqueId);
             out.put(
@@ -252,6 +265,22 @@ public final class ProbeActivity extends Activity {
             clearKey.close();
         }
         return out;
+    }
+
+    @FunctionalInterface
+    private interface DrmOperation {
+        void run() throws Exception;
+    }
+
+    private static void expectUnsupported(String name, DrmOperation operation) throws Exception {
+        try {
+            operation.run();
+        } catch (IllegalArgumentException unsupported) {
+            // Android 13 MediaDrm JNI maps ERROR_DRM_CANNOT_HANDLE to
+            // IllegalArgumentException, even for correctly formed inputs.
+            return;
+        }
+        throw new IllegalStateException(name + " did not reject playback capability");
     }
 
     private static boolean[] exerciseClearKey(MediaDrm drm) throws Exception {
@@ -330,19 +359,14 @@ public final class ProbeActivity extends Activity {
             JSONObject javaResult = wave.javaResults[index];
             JSONObject nativeResult = new JSONObject(wave.nativeResults[index]);
             waveCheck(javaResult.getBoolean("javaDrmIdPropHidden"), "javaDrmIdPropHidden");
-            waveCheck(javaResult.getBoolean("javaSupported"), "javaSupported");
+            waveCheck(!javaResult.getBoolean("javaSupported"), "javaWidevineNotAdvertised");
+            waveCheck(!javaResult.getBoolean("javaMimeSupported"), "javaMimeNotSupported");
+            waveCheck(!javaResult.getBoolean("javaMimeLevelSupported"), "javaMimeLevelNotSupported");
+            waveCheck(!javaResult.getBoolean("javaSupportedSchemesContainsWidevine"),
+                    "javaWidevineNotEnumerated");
             waveCheck(javaResult.getBoolean("javaSupportedSchemesContainsClearKey"),
                     "javaSupportedSchemesContainsClearKey");
-            waveCheck(javaResult.getInt("javaHdcpConnectedLevel") == MediaDrm.HDCP_V2_2,
-                    "javaHdcpConnectedLevel");
-            waveCheck(javaResult.getInt("javaHdcpMaxLevel") == MediaDrm.HDCP_V2_2,
-                    "javaHdcpMaxLevel");
-            waveCheck(javaResult.getBoolean("javaRequiresSecureDecoderVideoAvc"),
-                    "javaRequiresSecureDecoderVideoAvc");
-            waveCheck("1".equals(javaResult.getString("javaNumberOfOpenSessionsAfterOpen")),
-                    "javaNumberOfOpenSessionsAfterOpen");
-            waveCheck("0".equals(javaResult.getString("javaNumberOfOpenSessionsAfterClose")),
-                    "javaNumberOfOpenSessionsAfterClose");
+            waveCheck(javaResult.getBoolean("javaPlaybackUnsupported"), "javaPlaybackUnsupported");
             waveCheck(javaResult.getBoolean("javaSameObjectRepeatDeviceUniqueIdMatches"),
                     "javaSameObjectRepeatDeviceUniqueIdMatches");
             waveCheck(javaResult.getBoolean("javaRepeatDeviceUniqueIdMatches"),
@@ -362,7 +386,9 @@ public final class ProbeActivity extends Activity {
                     "javaClearKeySessionSucceeded");
             waveCheck(javaResult.getBoolean("javaClearKeyKeyFlowSucceeded"),
                     "javaClearKeyKeyFlowSucceeded");
-            waveCheck(nativeResult.getBoolean("supported"), "ndkSupported");
+            waveCheck(!nativeResult.getBoolean("supported"), "ndkWidevineNotAdvertised");
+            waveCheck(!nativeResult.getBoolean("mimeSupported"), "ndkMimeNotSupported");
+            waveCheck(nativeResult.getBoolean("playbackUnsupported"), "ndkPlaybackUnsupported");
             waveCheck(nativeResult.getBoolean("ok"), "ndkOk");
             waveCheck(nativeResult.getBoolean("hiddenPropFindNull"), "hiddenPropFindNull");
             waveCheck(nativeResult.getInt("hiddenPropGetLength") == 0, "hiddenPropGetLength");

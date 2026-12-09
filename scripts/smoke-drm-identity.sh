@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Build and run an ordinary Java+NDK Widevine identity probe against the live runtime.
+# Validate direct Java+NDK Widevine identity and unsupported playback on the live runtime.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-INSTANCE="${XENOID_INSTANCE:-default}"
+INSTANCE_ARG=""
 if [[ "${1:-}" == "--instance" ]]; then
   [[ $# -eq 2 ]] || { echo "--instance requires a name" >&2; exit 2; }
-  INSTANCE="$2"
+  INSTANCE_ARG="$2"
+  export XENOID_INSTANCE="$2"
   shift 2
 fi
 [[ $# -eq 0 ]] || { echo "unknown argument: $1" >&2; exit 2; }
+[[ -n "${XENOID_INSTANCE:-}" ]] || { echo "DRM smoke requires an explicit test instance" >&2; exit 2; }
 
 ADB_BIN="$(python3 - <<'PY'
 import sys
@@ -18,18 +20,9 @@ from xenoid.util import which
 print(which('adb') or 'adb')
 PY
 )"
-ADB_TARGET="$(XENOID_INSTANCE="$INSTANCE" python3 - <<'PY'
-import os
-import pathlib
-import sys
-sys.path.insert(0, 'src')
-from xenoid.backend import RuntimeManager
-from xenoid.config import resolve_instance
-name = os.environ.get('XENOID_INSTANCE') or 'default'
-context, config, lease = resolve_instance(name, project_root=pathlib.Path.cwd(), env={})
-print(RuntimeManager(context, config, lease).adb_target)
-PY
-)"
+ADB_TARGET="$(python3 "$ROOT/scripts/verify-adb-instance.py" ${INSTANCE_ARG:+--instance "$INSTANCE_ARG"})"
+INSTANCE="$(XENOID_INSTANCE="${XENOID_INSTANCE:-}" python3 -c 'import os,sys; sys.path.insert(0,"src"); from pathlib import Path; from xenoid.config import resolve_instance; print(resolve_instance(os.environ.get("XENOID_INSTANCE") or None, project_root=Path.cwd())[0].instance_name)')"
+[[ "$INSTANCE" != default ]] || { echo "DRM smoke cannot rotate the default instance" >&2; exit 2; }
 PACKAGE="org.example.drmidentityprobe"
 REMOTE_RESULT="/sdcard/Android/data/$PACKAGE/files/probe-result.json"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/xenoid-drm-identity.XXXXXX")"
@@ -89,23 +82,18 @@ checks = {
     'schema': value.get('schema') == 'dev.xenoid.drm-identity-probe/v1',
     'ok': value.get('ok') is True,
     'request': value.get('request') == expected,
-    'javaSupported': value.get('javaSupported') is True,
-    'javaSupportedSchemesContainsWidevine': value.get('javaSupportedSchemesContainsWidevine') is True,
+    'javaSupported': value.get('javaSupported') is False,
+    'javaMimeSupported': value.get('javaMimeSupported') is False,
+    'javaMimeLevelSupported': value.get('javaMimeLevelSupported') is False,
+    'javaSupportedSchemesContainsWidevine': value.get('javaSupportedSchemesContainsWidevine') is False,
     'javaSupportedSchemesContainsClearKey': value.get('javaSupportedSchemesContainsClearKey') is True,
     'javaDrmIdPropHidden': value.get('javaDrmIdPropHidden') is True,
     'javaVendor': value.get('javaVendor') == 'Google',
     'javaVersion': value.get('javaVersion') == '16.1.0',
     'javaDescription': value.get('javaDescription') == 'Widevine CDM',
     'javaAlgorithms': value.get('javaAlgorithms') == '',
-    'javaSecurityLevel': value.get('javaSecurityLevel') == 'L1',
+    'javaPlaybackUnsupported': value.get('javaPlaybackUnsupported') is True,
     'javaDeviceUniqueId': value.get('javaDeviceUniqueId') == expected,
-    # MediaDrm.HDCP_V2_2 == 5 on Android 13 (1-based enum); coherent with
-    # the hdcpLevel/maxHdcpLevel property strings.
-    'javaHdcpConnectedLevel': value.get('javaHdcpConnectedLevel') == 5,
-    'javaHdcpMaxLevel': value.get('javaHdcpMaxLevel') == 5,
-    'javaRequiresSecureDecoderVideoAvc': isinstance(value.get('javaRequiresSecureDecoderVideoAvc'), bool),
-    'javaNumberOfOpenSessionsAfterOpen': value.get('javaNumberOfOpenSessionsAfterOpen') == '1',
-    'javaNumberOfOpenSessionsAfterClose': value.get('javaNumberOfOpenSessionsAfterClose') == '0',
     'javaSameObjectRepeatDeviceUniqueIdMatches': value.get('javaSameObjectRepeatDeviceUniqueIdMatches') is True,
     # The static ClearKey support query is timing-dependent on this
     # platform (lazy HAL cold/warm), so it is recorded but not asserted;
@@ -119,13 +107,14 @@ checks = {
     'concurrentStressWaves': isinstance(value.get('concurrentStressWaves'), int) and value['concurrentStressWaves'] >= 2,
     'concurrentStressSucceeded': value.get('concurrentStressSucceeded') is True,
     'nativeObject': isinstance(native, dict),
-    'nativeSupported': isinstance(native, dict) and native.get('supported') is True,
+    'nativeSupported': isinstance(native, dict) and native.get('supported') is False,
+    'nativeMimeSupported': isinstance(native, dict) and native.get('mimeSupported') is False,
+    'nativePlaybackUnsupported': isinstance(native, dict) and native.get('playbackUnsupported') is True,
     'nativeOk': isinstance(native, dict) and native.get('ok') is True,
     'nativeVendor': isinstance(native, dict) and native.get('vendor') == 'Google',
     'nativeVersion': isinstance(native, dict) and native.get('version') == '16.1.0',
     'nativeDescription': isinstance(native, dict) and native.get('description') == 'Widevine CDM',
     'nativeAlgorithms': isinstance(native, dict) and native.get('algorithms') == '',
-    'nativeSecurityLevel': isinstance(native, dict) and native.get('securityLevel') == 'L1',
     'nativeDeviceUniqueId': isinstance(native, dict) and native.get('deviceUniqueId') == expected,
     'nativeRepeatCreateSucceeded': isinstance(native, dict) and native.get('repeatCreateSucceeded') is True,
     'nativeRepeatDeviceUniqueIdMatches': isinstance(native, dict) and native.get('repeatDeviceUniqueIdMatches') is True,
@@ -175,7 +164,7 @@ SHELL_OBSERVED_ID="$("$ADB_BIN" -s "$ADB_TARGET" shell getprop persist.xenoid.dr
 [[ "$SHELL_OBSERVED_ID" == "$FIRST_ID" ]] || fail "shell getprop lost the staged DRM identity"
 probe_once "$FIRST_ID" "$TMP/first.json" || fail "first Java+NDK probe failed"
 
-log "asserting per-call rotation without userspace restart"
+log "asserting per-call rotation on retained Java and NDK plugins"
 root_set_id "$SECOND_ID" || fail "second DRM identity update failed"
 probe_once "$SECOND_ID" "$TMP/second.json" || fail "rotated Java+NDK probe failed"
 log "restoring live property and removing transient probe"
@@ -197,11 +186,14 @@ if first['javaDeviceUniqueId'] == second['javaDeviceUniqueId']:
     raise SystemExit('DRM identity did not rotate')
 if not isinstance(first.get('processPid'), int) or first['processPid'] != second.get('processPid'):
     raise SystemExit('DRM identity rotation was not observed in the same app process')
+if first.get('retainedIdentityReads') != 1 or second.get('retainedIdentityReads') != 2:
+    raise SystemExit('DRM identity rotation was not observed on retained plugin objects')
 print(json.dumps({
     'schema': 'dev.xenoid.drm-identity-smoke/v1',
     'ok': True,
     'instance': sys.argv[3],
     'javaAndNdkMatch': True,
     'rotatedInSameProcess': True,
+    'widevinePlaybackUnsupported': True,
 }, sort_keys=True, separators=(',', ':')))
 PY

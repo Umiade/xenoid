@@ -18,6 +18,7 @@ TEST_CLASSES = (
     "dev.xenoid.daemon.JsonRequestTest",
     "dev.xenoid.daemon.DaemonHttpServerTest",
     "dev.xenoid.daemon.HidePolicyTest",
+    "dev.xenoid.daemon.DeviceProfileManagerTest",
 )
 sys.path.insert(0, str(ROOT / "src"))
 from xenoid.process import run_bounded  # noqa: E402

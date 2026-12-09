@@ -755,7 +755,7 @@ bool buildStaticMetadata(const CameraProfile& profile, CameraMetadata* output,
             offModes);
     addCharacteristicOne<uint8_t>(
             &builder, &characteristicKeys,
-            MetadataTag::ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, 1);
+            MetadataTag::ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, 0);
     addCharacteristicOne<int32_t>(
             &builder, &characteristicKeys,
             MetadataTag::ANDROID_SYNC_MAX_LATENCY, -1);

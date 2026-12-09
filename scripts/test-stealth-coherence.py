@@ -31,7 +31,6 @@ REQUIRED_HARDWARE_FEATURES = frozenset({
     "android.hardware.camera.autofocus",
     "android.hardware.camera.flash",
     "android.hardware.camera.front",
-    "android.hardware.camera.level.full",
     "android.hardware.fingerprint",
     "android.hardware.audio.output",
     "android.hardware.audio.low_latency",
@@ -39,8 +38,6 @@ REQUIRED_HARDWARE_FEATURES = frozenset({
     "android.hardware.location",
     "android.hardware.location.gps",
     "android.hardware.location.network",
-    "android.hardware.bluetooth",
-    "android.hardware.bluetooth_le",
     "android.hardware.sensor.accelerometer",
     "android.hardware.sensor.barometer",
     "android.hardware.sensor.compass",
@@ -52,13 +49,15 @@ REQUIRED_HARDWARE_FEATURES = frozenset({
 })
 
 REQUIRED_UNAVAILABLE_FEATURES = frozenset({
+    "android.hardware.camera.level.full",
+    "android.hardware.bluetooth",
+    "android.hardware.bluetooth_le",
     "android.hardware.nfc",
     "android.hardware.uwb",
 })
 
 MUST_NOT_BE_UNAVAILABLE = frozenset({
     "android.hardware.camera.autofocus",
-    "android.hardware.camera.level.full",
     "android.hardware.fingerprint",
     "android.hardware.audio.output",
     "android.hardware.audio.low_latency",
@@ -66,8 +65,6 @@ MUST_NOT_BE_UNAVAILABLE = frozenset({
     "android.hardware.location",
     "android.hardware.location.gps",
     "android.hardware.location.network",
-    "android.hardware.bluetooth",
-    "android.hardware.bluetooth_le",
 })
 
 
@@ -452,6 +449,10 @@ int main(void) {
     expect_eq("ro.boot.verifiedbootstate", "green");
     expect_eq("ro.build.tags", "release-keys");
     expect_eq("ro.build.type", "user");
+    expect_eq("ro.build.product", "raven");
+    expect_eq("ro.build.flavor", "raven-user");
+    assert(desired_value("ro.serialno") == NULL);
+    assert(desired_value("ro.boot.serialno") == NULL);
     puts("prop_area_ok");
     return 0;
 }
@@ -560,7 +561,7 @@ static void record_cb(void *cookie, const char *name, const char *value, uint32_
             || strcmp(name, "vendor.rild.libpath") == 0) {
         s->leaked_hidden++;
     }
-    if (strstr(value, "redroid") || strstr(value, "swiftshader") || strstr(value, "xenoid")) {
+    if (strstr(value, "redroid") || strstr(value, "xenoid")) {
         s->leaked_value++;
     }
 }
@@ -631,8 +632,8 @@ int main(void) {
         }
         assert(xenoid_property_hidden("ro.product.model") == 0);
         char buf[128] = {0};
-        assert(__system_property_get("ro.hardware.egl", buf) > 0 && strcmp(buf, "mali") == 0);
-        assert(__system_property_get("ro.hardware.vulkan", buf) > 0 && strcmp(buf, "mali") == 0);
+        assert(__system_property_get("ro.hardware.egl", buf) > 0 && strcmp(buf, "swiftshader") == 0);
+        assert(__system_property_get("ro.hardware.vulkan", buf) > 0 && strcmp(buf, "pastel") == 0);
         for (size_t i = 0; i < sizeof(kHalRaven) / sizeof(kHalRaven[0]); i++) {
             assert(__system_property_get(kHalRaven[i], buf) > 0 && strcmp(buf, "raven") == 0);
         }
@@ -647,8 +648,8 @@ int main(void) {
         assert(state.leaked_hidden == 0);
         assert(state.leaked_value == 0);
         assert(state.saw_model == 1);
-        assert(strcmp(state.egl_seen, "mali") == 0);
-        assert(strcmp(state.vulkan_seen, "mali") == 0);
+        assert(strcmp(state.egl_seen, "swiftshader") == 0);
+        assert(strcmp(state.vulkan_seen, "pastel") == 0);
         assert(state.total == 14);
     }
     puts("zygote_props_ok");
@@ -755,12 +756,14 @@ def check_path_and_mount_hiding() -> dict[str, Any]:
     ebpf_src = (ROOT / "native/xenoid-ebpf/xenoid_pathhide.bpf.c").read_text(encoding="utf-8")
     kmod_src = (ROOT / "native/xenoid-kmod/xenoid_kmod.c").read_text(encoding="utf-8")
     dirent_src = (ROOT / "native/xenoid-kmod/xenoid_dirent.h").read_text(encoding="utf-8")
+    shim_src = (ROOT / "native/xenoid-shim/xenoid_shim.c").read_text(encoding="utf-8")
 
     _require(
         'mount("tmpfs", "/mnt/vendor/persist_staging", "tmpfs", 0, "mode=0700,uid=0,gid=0")' in pivot_src,
         "xenoid_pivot.c must mount tmpfs at /mnt/vendor/persist_staging with mode=0700,uid=0,gid=0",
     )
     _require('"/xenoid"' not in pivot_src, "xenoid_pivot.c still references legacy /xenoid mountpoint")
+    _require(".scope_registered" in pivot_src, "xenoid_pivot.c missing pre-init runtime scope barrier")
     _require(
         '"/mnt/vendor/persist_staging"' in overlay_src and '"/xenoid/overlay.d"' not in overlay_src,
         "xenoid_overlay.c must stage overlays under /mnt/vendor/persist_staging",
@@ -778,18 +781,34 @@ def check_path_and_mount_hiding() -> dict[str, Any]:
         '"/dev/socket/.inputd"',
         '"/dev/socket/.xenoid_audio_tap"',
         '"/sys/fs/selinux/"',
+        'SEC("lsm/file_open")',
+        'SEC("lsm/inode_getattr")',
+        'SEC("lsm/inode_permission")',
+        'SEC("lsm/inode_readlink")',
+        'SEC("lsm/socket_create")',
+        'SEC("lsm/ptrace_access_check")',
+        'SEC("lsm/path_unlink")',
+        'SEC("lsm/path_rmdir")',
+        'SEC("lsm/path_rename")',
+        "runtime_scopes",
+        "runtime_cgroups",
     ):
-        _require(token in ebpf_src, f"xenoid_pathhide.bpf.c missing hidden path marker {token}")
+        _require(token in ebpf_src, f"xenoid_pathhide.bpf.c missing BPF LSM hook/marker {token}")
     for token in (
-        '"/xenoid"',
-        '"persist_staging"',
-        '"/dev/socket/.inputd"',
-        '"/dev/socket/.xenoid_audio_tap"',
         '"iterate_dir"',
-        '"__arm64_sys_statx"',
-        '"/sys/fs/selinux/"',
+        '"show_mountinfo"',
+        '"show_vfsmnt"',
+        '"show_vfsstat"',
+        '"diskstats_show"',
+        '"vfs_statfs"',
+        "runtime_scope",
+        "POWER_SUPPLY_PROP_TECHNOLOGY",
     ):
         _require(token in kmod_src, f"xenoid_kmod.c missing kernel protection hook/marker {token}")
+    for removed in ("do_sys_openat2", "stash_put", "__arm64_sys_statx", "__arm64_sys_newfstatat"):
+        _require(removed not in kmod_src, f"xenoid_kmod.c still retains removed post-open/stash hook {removed}")
+    for removed in ("getauxval", "sched_getaffinity", "dl_iterate_phdr", "pthread_getname_np", "is_auxv_file", "is_environ_file", "is_limits_file"):
+        _require(removed not in shim_src, f"xenoid_shim.c still retains diverging userspace hook {removed}")
     for token in ('"su"', '"magisk"', '"zygisk"', '"frida"', '"xenoid"', '"redroid"', '".fs64"', '".inputd"', '"persist_staging"'):
         _require(token in dirent_src, f"xenoid_dirent.h missing dirent marker {token}")
 
@@ -851,10 +870,10 @@ def check_virtual_hal_contracts() -> dict[str, Any]:
     cam_meta = (ROOT / "native/xenoid-camerahal/camera_metadata.cpp").read_text(encoding="utf-8")
     _require(
         re.search(
-            r"ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL\s*,\s*1\b",
+            r"ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL\s*,\s*0\b",
             cam_meta,
         ) is not None,
-        "camera_metadata.cpp must advertise ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL = 1 (FULL)",
+        "camera_metadata.cpp must advertise ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL = 0 (LIMITED)",
     )
     _require(
         re.search(r"ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE\s*,\s*1\b", cam_meta) is not None,
@@ -889,7 +908,7 @@ def check_virtual_hal_contracts() -> dict[str, Any]:
         "gnssHal": gnss_res,
         "fingerprintHal": fp_res,
         "cameraControls": cam_res,
-        "cameraHardwareLevel": "FULL",
+        "cameraHardwareLevel": "LIMITED",
         "fingerprintStrength": "STRONG",
     }
 

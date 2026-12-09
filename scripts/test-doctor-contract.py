@@ -36,7 +36,7 @@ class FakeManager:
 
     def doctor(self) -> list[Check]:
         return [Check("host", True, "safe"), Check("scrcpy", False, "optional")]
-    def docker_env(self) -> dict[str, str]:
+    def engine_script_env(self) -> dict[str, str]:
         return {}
 
     def status(self) -> dict[str, object]:

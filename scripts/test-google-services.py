@@ -1546,7 +1546,8 @@ def test_google_status_accepts_verified_live_image_without_source_assets() -> No
         _inspect_docker_object=inspect,
         _container_has_lease_owner=lambda _container: True,
         _managed_container_labels_match=lambda _labels: True,
-        _android_boot_command=lambda: ["boot"],
+        _android_boot_command=lambda **_kwargs: ["boot"],
+        _runtime_scope_nonce=lambda: None,
         _volume_matches_lease=lambda _volume: True,
         _engine_host_shell=lambda *_args, **_kwargs: SimpleNamespace(
             returncode=0,

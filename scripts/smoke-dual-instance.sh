@@ -216,8 +216,8 @@ import json,sys
 v=json.load(open(sys.argv[1], encoding="utf-8"))
 e=v.get("ebpf", {})
 assert v.get("ok") is True and v.get("replacementRequired") is False
-assert e.get("links") == ["path","selinuxPermission","unameEntry","unameReturn"]
-assert e.get("maps") == ["denyCount","policyIdentity"]
+assert e.get("links") == ["fileOpen","inodeGetattr","inodePermission","inodeReadlink","socketCreate","ptraceAccessCheck","pathUnlink","pathRmdir","pathRename","unameEntry","unameReturn"]
+assert e.get("maps") == ["denyCount","policyIdentity","runtimeScopes","runtimeCgroups"]
 print(v["engineId"], v["currentDigest"])
 PY
 )" || fail "$INSTANCE_A protection inventory invalid"
@@ -226,8 +226,8 @@ import json,sys
 v=json.load(open(sys.argv[1], encoding="utf-8"))
 e=v.get("ebpf", {})
 assert v.get("ok") is True and v.get("replacementRequired") is False
-assert e.get("links") == ["path","selinuxPermission","unameEntry","unameReturn"]
-assert e.get("maps") == ["denyCount","policyIdentity"]
+assert e.get("links") == ["fileOpen","inodeGetattr","inodePermission","inodeReadlink","socketCreate","ptraceAccessCheck","pathUnlink","pathRmdir","pathRename","unameEntry","unameReturn"]
+assert e.get("maps") == ["denyCount","policyIdentity","runtimeScopes","runtimeCgroups"]
 print(v["engineId"], v["currentDigest"])
 PY
 )" || fail "$INSTANCE_B protection inventory invalid"
@@ -276,7 +276,7 @@ python3 - "$REPORT" "$A_ENGINE" "$A_PROTECTION" <<'PY'
 import json,sys
 p=sys.argv[1]
 v=json.load(open(p, encoding="utf-8"))
-v["sharedProtection"]={"engineId":sys.argv[2],"currentDigest":sys.argv[3],"links":["path","selinuxPermission","unameEntry","unameReturn"],"maps":["denyCount","policyIdentity"],"stopEachPreserved":True}
+v["sharedProtection"]={"engineId":sys.argv[2],"currentDigest":sys.argv[3],"links":["fileOpen","inodeGetattr","inodePermission","inodeReadlink","socketCreate","ptraceAccessCheck","pathUnlink","pathRmdir","pathRename","unameEntry","unameReturn"],"maps":["denyCount","policyIdentity","runtimeScopes","runtimeCgroups"],"stopEachPreserved":True}
 with open(p,"w",encoding="utf-8") as f: json.dump(v,f,indent=2); f.write("\n")
 PY
 

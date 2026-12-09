@@ -14,17 +14,14 @@
 // ClearKey behaves exactly like stock. Every delegated call captures the
 // delegate under a per-object lock and holds a strong reference for the
 // duration of the call, so a concurrent destroyPlugin can never free it
-// mid-call. When no identity is staged, the Widevine scheme reports itself
-// unsupported, exactly like a Widevine-less device.
-#include <errno.h>
-#include <fcntl.h>
+// mid-call. Widevine is never advertised for playback; direct construction
+// is available to read deviceUniqueId when an identity is staged.
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 
 /* ------------------------------------------------------------------ */
@@ -37,22 +34,13 @@ static const uint8_t XENOID_WIDEVINE_UUID[16] = {
 };
 
 #define XENOID_DRM_ID_PROP "persist.xenoid.drm.id"
-#define XENOID_DRM_STATUS_UNSUPPORTED (-22)
-/* DrmPlugin::SecurityLevel tops out at HW_SECURE_ALL=5 on Android 13
-   (SW_SECURE_CRYPTO=1 .. HW_SECURE_ALL=5; verified against the guest
-   framework dex constants and DrmHalHidl's level compare), which is the
-   level Widevine L1 reports. */
-#define XENOID_DRM_SECURITY_LEVEL_L1 5
+/* Android 13 MediaErrors.h defines this IDrm status_t, not an NDK media_status_t. */
+#define XENOID_DRM_CANNOT_HANDLE (-2006)
 
-/* Stock Widevine L1 on this device class advertises HDCP_V2_2 for both the
-   connected and maximum levels (matching the hdcpLevel property strings).
-   DrmPlugin::HdcpLevel is 1-based on Android 13 (HDCP_NONE=1 .. HDCP_V2_3=6,
-   matching the framework MediaDrm constants and the JNI identity mapping;
-   0 is HDCP_LEVEL_UNKNOWN). Verified against the guest framework dex. */
-#define XENOID_DRM_HDCP_LEVEL_V2_2 5
-/* Synthetic sessions are tracked per object so numberOfOpenSessions and
-   getNumberOfSessions agree with openSession/closeSession reality. */
-#define XENOID_DRM_MAX_SESSIONS 64
+__attribute__((visibility("hidden")))
+int xenoid_drm_cannot_handle(void) {
+    return XENOID_DRM_CANNOT_HANDLE;
+}
 
 /* ------------------------------------------------------------------ */
 /* Real-symbol resolution                                               */
@@ -65,8 +53,6 @@ typedef int (*vector_insert_at_t)(void *, size_t, size_t);
 typedef void (*vector_clear_t)(void *);
 typedef void *(*vector_edit_array_t)(void *);
 typedef void (*string8_set_to_t)(void *, const char *);
-typedef void *(*operator_new_t)(size_t);
-typedef void (*operator_delete_t)(void *);
 __attribute__((visibility("hidden")))
 extern void *xenoid_drm_call_real(void *factory, int *status, void *sret);
 
@@ -79,8 +65,6 @@ static vector_insert_at_t real_vector_insert_at;
 static vector_clear_t real_vector_clear;
 static vector_edit_array_t real_vector_edit_array;
 static string8_set_to_t real_string8_set_to;
-static operator_new_t real_operator_new;
-static operator_delete_t real_operator_delete;
 
 static pthread_once_t real_symbols_once = PTHREAD_ONCE_INIT;
 
@@ -110,10 +94,6 @@ static void resolve_real_symbols_once(void) {
         (refbase_dec_strong_t)dlsym(RTLD_NEXT, "_ZNK7android7RefBase9decStrongEPKv");
     real_string8_set_to =
         (string8_set_to_t)dlsym(RTLD_NEXT, "_ZN7android7String85setToEPKc");
-    real_operator_new =
-        (operator_new_t)dlsym(RTLD_NEXT, "_Znwm");
-    real_operator_delete =
-        (operator_delete_t)dlsym(RTLD_NEXT, "_ZdlPv");
 }
 
 static void resolve_real_symbols(void) {
@@ -133,17 +113,13 @@ struct XenoidDrm {
     void *refbase_vptr;            /* +24: RefBase sub-object vtable */
     void *mRefs;                   /* +32: weakref_impl at this+8 (verified) */
     pthread_mutex_t delegate_lock; /* serializes delegate capture/release */
-    pthread_mutex_t session_lock;  /* serializes the synthetic session table */
     pthread_mutex_t listener_lock;
     void *listener;
     void *listener_refbase;
-    uint32_t session_count;
-    uint8_t sessions[XENOID_DRM_MAX_SESSIONS][16];
 };
 
 static void *xenoid_drm_vtable[];
 static void *xenoid_refbase_vtable[];
-static uint32_t xenoid_drm_random32(void);
 
 
 /* android::Vector<uint8> out-parameter layout in this build:
@@ -151,15 +127,15 @@ static uint32_t xenoid_drm_random32(void);
    the JNI consumer expects (itemSize=1). */
 static int xenoid_fill_vector(void *vec, const uint8_t *data, size_t size) {
     if (!real_vector_insert_at || !real_vector_edit_array || !real_vector_clear) {
-        return XENOID_DRM_STATUS_UNSUPPORTED;
+        return -EINVAL;
     }
     real_vector_clear(vec);
     if (size == 0) return 0;
     if (real_vector_insert_at(vec, 0, size) != 0) {
-        return XENOID_DRM_STATUS_UNSUPPORTED;
+        return -EINVAL;
     }
     void *array = real_vector_edit_array(vec);
-    if (!array) return XENOID_DRM_STATUS_UNSUPPORTED;
+    if (!array) return -EINVAL;
     memcpy(array, data, size);
     return 0;
 }
@@ -188,52 +164,6 @@ static int xenoid_drm_read_identity(uint8_t out[16]) {
         else return -1;
         out[i] = (uint8_t)((hi << 4) | lo);
     }
-    return 0;
-}
-
-/* std::__1::vector<unsigned char> out-parameter: [begin,end,cap] pointers.
-   libc++ allocator<T>::allocate obtains this storage with scalar operator new,
-   and vector destruction returns it through the matching scalar delete. */
-static int xenoid_fill_std_vector(void *vec, const uint8_t *data, size_t size) {
-    if (!real_operator_new) return XENOID_DRM_STATUS_UNSUPPORTED;
-    uint8_t *begin = (uint8_t *)real_operator_new(size);
-    if (!begin) return XENOID_DRM_STATUS_UNSUPPORTED;
-    memcpy(begin, data, size);
-    uint8_t **slots = (uint8_t **)vec;
-    slots[0] = begin;
-    slots[1] = begin + size;
-    slots[2] = begin + size;
-    return 0;
-}
-
-static int xenoid_append_std_vector(
-        void *vec, const uint8_t *data, size_t size) {
-    if (!vec) return XENOID_DRM_STATUS_UNSUPPORTED;
-    uint8_t **slots = (uint8_t **)vec;
-    uint8_t *begin = slots[0];
-    uint8_t *end = slots[1];
-    size_t old_size = 0;
-    if (begin || end) {
-        if (!begin || !end || end < begin) return XENOID_DRM_STATUS_UNSUPPORTED;
-        old_size = (size_t)(end - begin);
-        if (old_size > 4096 || old_size % 16 != 0 || !real_operator_delete) {
-            return XENOID_DRM_STATUS_UNSUPPORTED;
-        }
-        for (size_t offset = 0; offset < old_size; offset += 16) {
-            if (size == 16 && !memcmp(begin + offset, data, 16)) return 0;
-        }
-    }
-    if (!real_operator_new || size > SIZE_MAX - old_size) {
-        return XENOID_DRM_STATUS_UNSUPPORTED;
-    }
-    uint8_t *replacement = (uint8_t *)real_operator_new(old_size + size);
-    if (!replacement) return XENOID_DRM_STATUS_UNSUPPORTED;
-    if (old_size) memcpy(replacement, begin, old_size);
-    memcpy(replacement + old_size, data, size);
-    if (begin) real_operator_delete(begin);
-    slots[0] = replacement;
-    slots[1] = replacement + old_size + size;
-    slots[2] = replacement + old_size + size;
     return 0;
 }
 
@@ -266,7 +196,7 @@ static void *xenoid_refbase_from_interface(void *object) {
 
 static void *xenoid_make_real_drm(int *status_out) {
     resolve_real_symbols();
-    int status = XENOID_DRM_STATUS_UNSUPPORTED;
+    int status = -EINVAL;
     void *real = NULL;
     if (real_make_drm) xenoid_drm_call_real(real_make_drm, &status, &real);
     void *refbase = real ? xenoid_refbase_from_interface(real) : NULL;
@@ -338,7 +268,6 @@ static void xenoid_drm_complete_dtor_impl(struct XenoidDrm *d) {
     xenoid_drm_release_delegate(d, 1);
     pthread_mutex_destroy(&d->listener_lock);
     pthread_mutex_destroy(&d->delegate_lock);
-    pthread_mutex_destroy(&d->session_lock);
     real_refbase_dtor((char *)d + 24);
 }
 
@@ -363,8 +292,8 @@ static void xenoid_refbase_deleting_dtor(void *self) {
 }
 /* AArch64 delegate trampolines replace synthetic `this` with the owned real
  * plugin, holding a strong reference on it for the duration of the call via
- * xenoid_drm_delegate_acquire/release. Slots with coherent synthetic answers
- * (21, 40, 41) are implemented in C below instead. */
+ * xenoid_drm_delegate_acquire/release. Without a delegate the trampolines
+ * return the same cannot-handle status as the native methods. */
 #define XENOID_DECLARE_DELEGATE(slot) \
     extern void xenoid_drm_delegate_##slot(void)
 XENOID_DECLARE_DELEGATE(8);
@@ -410,13 +339,7 @@ static int xenoid_drm_is_crypto_supported(void *self, const uint8_t *uuid,
                                           uint8_t *result) {
     struct XenoidDrm *d = xenoid_self(self);
     if (uuid && !memcmp(uuid, XENOID_WIDEVINE_UUID, 16)) {
-        uint8_t identity[16];
-        if (level <= XENOID_DRM_SECURITY_LEVEL_L1
-                && xenoid_drm_read_identity(identity) == 0) {
-            if (result) *result = 1;
-        } else if (result) {
-            *result = 0;
-        }
+        if (result) *result = 0;
         return 0;
     }
     void *delegate = xenoid_drm_delegate_acquire(d);
@@ -445,17 +368,16 @@ static int xenoid_drm_is_crypto_supported(void *self, const uint8_t *uuid,
 static int xenoid_drm_create_plugin(void *self, const uint8_t *uuid,
                                     const void *package_name) {
     struct XenoidDrm *d = xenoid_self(self);
-    (void)package_name;
     if (uuid && !memcmp(uuid, XENOID_WIDEVINE_UUID, 16)) {
         uint8_t identity[16];
         if (xenoid_drm_read_identity(identity) == 0) return 0;
-        return XENOID_DRM_STATUS_UNSUPPORTED;
+        return XENOID_DRM_CANNOT_HANDLE;
     }
     pthread_mutex_lock(&d->delegate_lock);
     int already_created = d->delegate != NULL;
     pthread_mutex_unlock(&d->delegate_lock);
     if (already_created) return 0;
-    int status = XENOID_DRM_STATUS_UNSUPPORTED;
+    int status = -EINVAL;
     void *real = xenoid_make_real_drm(&status);
     if (!real) return status;
     void *real_refbase = xenoid_refbase_from_interface(real);
@@ -512,37 +434,7 @@ static int xenoid_drm_open_session(void *self, int32_t level, void *session) {
         xenoid_drm_delegate_release(d, delegate);
         return status;
     }
-    (void)level;
-    /* Track synthetic sessions so numberOfOpenSessions/getNumberOfSessions
-       agree with reality: a unique id per openSession, fail-closed beyond
-       the advertised maximum. */
-    uint8_t id[16];
-    pthread_mutex_lock(&d->session_lock);
-    if (d->session_count >= XENOID_DRM_MAX_SESSIONS) {
-        pthread_mutex_unlock(&d->session_lock);
-        return XENOID_DRM_STATUS_UNSUPPORTED;
-    }
-    int unique = 0;
-    for (int attempt = 0; attempt < 8 && !unique; attempt++) {
-        uint32_t words[4];
-        for (int i = 0; i < 4; i++) words[i] = xenoid_drm_random32();
-        memcpy(id, words, sizeof(id));
-        unique = 1;
-        for (uint32_t s = 0; s < d->session_count; s++) {
-            if (!memcmp(d->sessions[s], id, sizeof(id))) {
-                unique = 0;
-                break;
-            }
-        }
-    }
-    if (!unique) {
-        pthread_mutex_unlock(&d->session_lock);
-        return XENOID_DRM_STATUS_UNSUPPORTED;
-    }
-    memcpy(d->sessions[d->session_count], id, sizeof(id));
-    d->session_count++;
-    pthread_mutex_unlock(&d->session_lock);
-    return xenoid_fill_vector(session, id, sizeof(id));
+    return XENOID_DRM_CANNOT_HANDLE;
 }
 
 static int xenoid_drm_close_session(void *self, const void *session) {
@@ -555,26 +447,7 @@ static int xenoid_drm_close_session(void *self, const void *session) {
         xenoid_drm_delegate_release(d, delegate);
         return status;
     }
-    /* session is an android::Vector<uint8>: [+8]=mArray [+16]=mSize. */
-    const uint8_t *id = session
-        ? *(const uint8_t *const *)((const char *)session + 8) : NULL;
-    size_t id_size = session
-        ? *(const size_t *)((const char *)session + 16) : 0;
-    if (!id || id_size != 16) return XENOID_DRM_STATUS_UNSUPPORTED;
-    pthread_mutex_lock(&d->session_lock);
-    for (uint32_t s = 0; s < d->session_count; s++) {
-        if (!memcmp(d->sessions[s], id, 16)) {
-            d->session_count--;
-            if (s < d->session_count) {
-                memmove(d->sessions[s], d->sessions[s + 1],
-                        (d->session_count - s) * 16);
-            }
-            pthread_mutex_unlock(&d->session_lock);
-            return 0;
-        }
-    }
-    pthread_mutex_unlock(&d->session_lock);
-    return XENOID_DRM_STATUS_UNSUPPORTED;
+    return XENOID_DRM_CANNOT_HANDLE;
 }
 
 static int xenoid_drm_get_security_level(void *self, const void *session,
@@ -588,9 +461,7 @@ static int xenoid_drm_get_security_level(void *self, const void *session,
         xenoid_drm_delegate_release(d, delegate);
         return status;
     }
-    (void)session;
-    if (level) *level = XENOID_DRM_SECURITY_LEVEL_L1;
-    return 0;
+    return XENOID_DRM_CANNOT_HANDLE;
 }
 
 static int xenoid_drm_get_number_of_sessions(void *self, uint32_t *current,
@@ -604,13 +475,7 @@ static int xenoid_drm_get_number_of_sessions(void *self, uint32_t *current,
         xenoid_drm_delegate_release(d, delegate);
         return status;
     }
-    if (current) {
-        pthread_mutex_lock(&d->session_lock);
-        *current = d->session_count;
-        pthread_mutex_unlock(&d->session_lock);
-    }
-    if (maximum) *maximum = XENOID_DRM_MAX_SESSIONS;
-    return 0;
+    return XENOID_DRM_CANNOT_HANDLE;
 }
 
 static int xenoid_drm_get_hdcp_levels(void *self, int32_t *connected,
@@ -624,10 +489,7 @@ static int xenoid_drm_get_hdcp_levels(void *self, int32_t *connected,
         xenoid_drm_delegate_release(d, delegate);
         return status;
     }
-    /* Coherent with the hdcpLevel/maxHdcpLevel property strings. */
-    if (connected) *connected = XENOID_DRM_HDCP_LEVEL_V2_2;
-    if (maximum) *maximum = XENOID_DRM_HDCP_LEVEL_V2_2;
-    return 0;
+    return XENOID_DRM_CANNOT_HANDLE;
 }
 
 static int xenoid_drm_get_property_string(void *self, const void *name,
@@ -643,24 +505,11 @@ static int xenoid_drm_get_property_string(void *self, const void *name,
     }
     const char *key = xenoid_string8_cstr(name);
     const char *result = NULL;
-    char sessions_text[16];
     if (!strcmp(key, "vendor")) result = "Google";
     else if (!strcmp(key, "version")) result = "16.1.0";
     else if (!strcmp(key, "description")) result = "Widevine CDM";
     else if (!strcmp(key, "algorithms")) result = "";
-    else if (!strcmp(key, "securityLevel")) result = "L1";
-    else if (!strcmp(key, "hdcpLevel")) result = "HDCP_V2_2";
-    else if (!strcmp(key, "maxHdcpLevel")) result = "HDCP_V2_2";
-    else if (!strcmp(key, "usageReportingSupport")) result = "False";
-    else if (!strcmp(key, "maxSessionCount")) result = "64";
-    else if (!strcmp(key, "numberOfOpenSessions")) {
-        pthread_mutex_lock(&d->session_lock);
-        snprintf(sessions_text, sizeof(sessions_text), "%u",
-                 (unsigned int)d->session_count);
-        pthread_mutex_unlock(&d->session_lock);
-        result = sessions_text;
-    }
-    if (!result) return XENOID_DRM_STATUS_UNSUPPORTED;
+    if (!result) return XENOID_DRM_CANNOT_HANDLE;
     xenoid_string8_assign(value, result);
     return 0;
 }
@@ -680,11 +529,11 @@ static int xenoid_drm_get_property_byte_array(void *self, const void *name,
     if (!strcmp(key, "deviceUniqueId")) {
         uint8_t identity[16];
         if (xenoid_drm_read_identity(identity) != 0) {
-            return XENOID_DRM_STATUS_UNSUPPORTED;
+            return -EINVAL;
         }
         return xenoid_fill_vector(value, identity, sizeof(identity));
     }
-    return XENOID_DRM_STATUS_UNSUPPORTED;
+    return XENOID_DRM_CANNOT_HANDLE;
 }
 
 static int xenoid_drm_set_listener(void *self, const void *listener) {
@@ -702,7 +551,7 @@ static int xenoid_drm_set_listener(void *self, const void *listener) {
        replacing and releasing the previous listener just like a real DrmHal. */
     void *client = listener ? *(void * const *)listener : NULL;
     void *client_refbase = xenoid_refbase_from_interface(client);
-    if (client && !client_refbase) return XENOID_DRM_STATUS_UNSUPPORTED;
+    if (client && !client_refbase) return -EINVAL;
     if (client_refbase) real_inc_strong(client_refbase, &d->listener);
 
     pthread_mutex_lock(&d->listener_lock);
@@ -713,18 +562,6 @@ static int xenoid_drm_set_listener(void *self, const void *listener) {
 
     if (previous_refbase) {
         real_dec_strong(previous_refbase, &d->listener);
-    }
-    return 0;
-}
-
-/* Stock Widevine L1 runs video entirely in the TEE, so a secure decoder is
-   required for video mime types and not for audio. IDrm passes the mime as
-   a plain const char* here (unlike getPropertyString's const String8&),
-   verified against DrmHal::requiresSecureDecoder(const char*, bool*). */
-static int xenoid_secure_decoder_required(const void *mime, uint8_t *required) {
-    if (required) {
-        const char *text = (const char *)mime;
-        *required = text && !strncmp(text, "video/", 6);
     }
     return 0;
 }
@@ -740,7 +577,7 @@ static int xenoid_drm_requires_secure_decoder(void *self, const void *mime,
         xenoid_drm_delegate_release(d, delegate);
         return status;
     }
-    return xenoid_secure_decoder_required(mime, required);
+    return XENOID_DRM_CANNOT_HANDLE;
 }
 
 static int xenoid_drm_requires_secure_decoder_level(void *self,
@@ -757,14 +594,11 @@ static int xenoid_drm_requires_secure_decoder_level(void *self,
         xenoid_drm_delegate_release(d, delegate);
         return status;
     }
-    (void)level;
-    return xenoid_secure_decoder_required(mime, required);
+    return XENOID_DRM_CANNOT_HANDLE;
 }
 
 static int xenoid_drm_get_supported_schemes(void *self, void *schemes) {
     struct XenoidDrm *d = xenoid_self(self);
-    uint8_t identity[16];
-    int identity_available = xenoid_drm_read_identity(identity) == 0;
     void *delegate = xenoid_drm_delegate_acquire(d);
     int factory_status = 0;
     int transient = 0;
@@ -782,21 +616,8 @@ static int xenoid_drm_get_supported_schemes(void *self, void *schemes) {
         } else {
             xenoid_drm_delegate_release(d, delegate);
         }
-    } else {
-        uint8_t **slots = (uint8_t **)schemes;
-        slots[0] = NULL;
-        slots[1] = NULL;
-        slots[2] = NULL;
     }
-    if (!identity_available) return status;
-    if (status != 0) {
-        uint8_t **slots = (uint8_t **)schemes;
-        slots[0] = NULL;
-        slots[1] = NULL;
-        slots[2] = NULL;
-        return xenoid_fill_std_vector(schemes, XENOID_WIDEVINE_UUID, 16);
-    }
-    return xenoid_append_std_vector(schemes, XENOID_WIDEVINE_UUID, 16);
+    return status;
 }
 
 /* RefBase lifecycle callbacks beyond destruction need no custom behavior. */
@@ -871,17 +692,6 @@ static void *xenoid_refbase_vtable[] = {
 /* ------------------------------------------------------------------ */
 /* The interposed factory                                               */
 
-static uint32_t xenoid_drm_random32(void) {
-    uint32_t value = 0;
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        ssize_t n = read(fd, &value, sizeof(value));
-        close(fd);
-        if (n == (ssize_t)sizeof(value)) return value;
-    }
-    return (uint32_t)(uintptr_t)&value ^ 0x9e3779b9u;
-}
-
 /* The interposed factory is entered through xenoid_drm_sret.S, which hands
    the caller's x8 sret destination over as the second argument (C cannot
    receive x8 reliably after compiler-generated prologue code). */
@@ -889,30 +699,35 @@ __attribute__((visibility("hidden")))
 void *xenoid_drm_make_impl(int *status, void *sret) {
     if (sret) *(void **)sret = NULL;
     if (!sret) {
-        if (status) *status = XENOID_DRM_STATUS_UNSUPPORTED;
+        if (status) *status = -EINVAL;
         return NULL;
     }
     resolve_real_symbols();
     if (!real_refbase_ctor || !real_refbase_dtor
             || !real_inc_strong || !real_dec_strong) {
-        if (status) *status = XENOID_DRM_STATUS_UNSUPPORTED;
+        if (status) *status = -EINVAL;
         return sret;
     }
     struct XenoidDrm *d = calloc(1, sizeof(*d));
     if (!d) {
-        if (status) *status = XENOID_DRM_STATUS_UNSUPPORTED;
+        if (status) *status = -EINVAL;
         return sret;
     }
     d->vptr = &xenoid_drm_vtable[3];
     /* Construct RefBase before replacing its vptr with the derived table. */
     real_refbase_ctor((char *)d + 24);
     d->refbase_vptr = &xenoid_refbase_vtable[3];
-    if (pthread_mutex_init(&d->listener_lock, NULL) != 0
-            || pthread_mutex_init(&d->delegate_lock, NULL) != 0
-            || pthread_mutex_init(&d->session_lock, NULL) != 0) {
+    if (pthread_mutex_init(&d->listener_lock, NULL) != 0) {
         real_refbase_dtor((char *)d + 24);
         free(d);
-        if (status) *status = XENOID_DRM_STATUS_UNSUPPORTED;
+        if (status) *status = -EINVAL;
+        return sret;
+    }
+    if (pthread_mutex_init(&d->delegate_lock, NULL) != 0) {
+        pthread_mutex_destroy(&d->listener_lock);
+        real_refbase_dtor((char *)d + 24);
+        free(d);
+        if (status) *status = -EINVAL;
         return sret;
     }
     *(void **)sret = d;

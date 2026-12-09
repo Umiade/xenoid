@@ -31,6 +31,7 @@ GOOGLE_CUTOVER_SCHEMA = "dev.xenoid.google-provider-cutover/v1"
 GOOGLE_ACCEPTANCE_NORMALIZED_SCHEMA = "dev.xenoid.google-release-acceptance-normalized/v1"
 GOOGLE_ATTESTATION_SCHEMA = "dev.xenoid.google-release-attestation/v1"
 GATE_DEPENDENCY_SNAPSHOT_SCHEMA = "dev.xenoid.gate-dependency-snapshot/v1"
+PERSISTENCE_PROOF_SCHEMA = "dev.xenoid.persistence-proof/v1"
 _PROGRESS_SCHEMA = "dev.xenoid.progress/v1"
 _SAFE_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
@@ -55,11 +56,125 @@ _ENVIRONMENT_KEYS = (
 
 
 _STDOUT_DOCUMENT_GATES: Mapping[str, tuple[str, str]] = {
+    "persistence-runtime": ("proof", PERSISTENCE_PROOF_SCHEMA),
     "google-runtime": ("result", GOOGLE_SMOKE_GATE_SCHEMA),
     "google-reproducibility": ("result", GOOGLE_REPRODUCIBILITY_SCHEMA),
     "google-provider-cutover-contract": ("result", GOOGLE_CUTOVER_SCHEMA),
     "google-release-acceptance": ("acceptance", GOOGLE_ACCEPTANCE_NORMALIZED_SCHEMA),
 }
+
+
+def _validate_persistence_proof(document: Any) -> bool:
+    """Verify sanitized behavioral proof for persistence-runtime recreate and restart."""
+    if not isinstance(document, Mapping):
+        return False
+    if set(document) != {"schema", "ok", "initial", "recreate", "restart"}:
+        return False
+    if document.get("schema") != PERSISTENCE_PROOF_SCHEMA or document.get("ok") is not True:
+        return False
+    initial = document.get("initial")
+    recreate = document.get("recreate")
+    restart = document.get("restart")
+    if not (
+        isinstance(initial, Mapping)
+        and isinstance(recreate, Mapping)
+        and isinstance(restart, Mapping)
+    ):
+        return False
+    if set(initial) != {"state", "containerIdSha256", "dataUuidSha256", "probeMatch"}:
+        return False
+    if (
+        initial.get("state") != "verified"
+        or initial.get("probeMatch") is not True
+        or not isinstance(initial.get("containerIdSha256"), str)
+        or _HEX_64.fullmatch(initial["containerIdSha256"]) is None
+        or not isinstance(initial.get("dataUuidSha256"), str)
+        or _HEX_64.fullmatch(initial["dataUuidSha256"]) is None
+    ):
+        return False
+    if set(recreate) != {
+        "state",
+        "beforeContainerIdSha256",
+        "afterContainerIdSha256",
+        "containerIdChanged",
+        "beforeDataUuidSha256",
+        "afterDataUuidSha256",
+        "dataUuidPreserved",
+        "probeMatch",
+    }:
+        return False
+    for key in (
+        "beforeContainerIdSha256",
+        "afterContainerIdSha256",
+        "beforeDataUuidSha256",
+        "afterDataUuidSha256",
+    ):
+        value = recreate.get(key)
+        if not isinstance(value, str) or _HEX_64.fullmatch(value) is None:
+            return False
+    if (
+        recreate.get("state") != "verified"
+        or recreate.get("containerIdChanged") is not True
+        or recreate.get("dataUuidPreserved") is not True
+        or recreate.get("probeMatch") is not True
+        or recreate["beforeContainerIdSha256"] != initial["containerIdSha256"]
+        or recreate["beforeDataUuidSha256"] != initial["dataUuidSha256"]
+        or recreate["afterContainerIdSha256"] == recreate["beforeContainerIdSha256"]
+        or recreate["afterDataUuidSha256"] != recreate["beforeDataUuidSha256"]
+    ):
+        return False
+    if set(restart) != {
+        "state",
+        "stopObserved",
+        "startObserved",
+        "afterContainerIdSha256",
+        "afterDataUuidSha256",
+        "dataUuidPreserved",
+        "probeMatch",
+    }:
+        return False
+    for key in ("afterContainerIdSha256", "afterDataUuidSha256"):
+        value = restart.get(key)
+        if not isinstance(value, str) or _HEX_64.fullmatch(value) is None:
+            return False
+    if (
+        restart.get("state") != "verified"
+        or restart.get("stopObserved") is not True
+        or restart.get("startObserved") is not True
+        or restart.get("dataUuidPreserved") is not True
+        or restart.get("probeMatch") is not True
+        or restart["afterContainerIdSha256"] != recreate["afterContainerIdSha256"]
+        or restart["afterDataUuidSha256"] != recreate["afterDataUuidSha256"]
+    ):
+        return False
+    return True
+
+
+def _persistence_proof_matches_identity(
+    proof: Mapping[str, Any], identity: Mapping[str, Any]
+) -> bool:
+    restart = proof["restart"]
+    for key, field in (("containerId", "afterContainerIdSha256"), ("dataUuid", "afterDataUuidSha256")):
+        value = identity.get(key)
+        if not isinstance(value, str) or not value:
+            return False
+        if restart[field] != hashlib.sha256(value.encode("utf-8")).hexdigest():
+            return False
+    return True
+
+
+_FULL_EVIDENCE_GATES: tuple[str, ...] = (
+    "filesystem-runtime",
+    "protection-runtime",
+    "persistence-runtime",
+    "dual-instance-runtime",
+    "cellular-runtime",
+    "camera-runtime",
+    "drm-runtime",
+    "google-runtime",
+    "stealth-runtime",
+    "split-install-runtime",
+)
 
 
 @dataclass(frozen=True)
@@ -218,6 +333,7 @@ _CONTRACTS = (
     _py("hide-policy-contract", "scripts/test-hide-policy.py", tools=("python3", "cc")),
     _py("camera-controls-contract", "scripts/test-camera-controls.py", tools=("python3", "c++")),
     _py("instance-storage-contract", "scripts/test-instance-storage.py", timeout=300),
+    _py("adb-transport-contract", "scripts/test-adb-transport.py"),
     _py("cellular-profile-contract", "scripts/test-cellular-profile.py"),
     _py("ril-source-contract", "scripts/test-ril-source.py"),
     _py("google-services-contract", "scripts/test-google-services.py"),
@@ -226,6 +342,24 @@ _CONTRACTS = (
     _py("remote-service-contract", "scripts/test-remote-service.py", timeout=300),
     _py("mcp-contract", "scripts/test-mcp-contract.py", timeout=300),
     _py("build-graph-contract", "scripts/test-build-contract.py", timeout=300),
+    _py(
+        "keymint-contract",
+        "scripts/test-keymint.py",
+        inputs=(
+            "scripts/test-keymint.py",
+            "scripts/fetch-keymint-deps.sh",
+            "src/xenoid/cli.py",
+            "src/xenoid/daemon_client.py",
+            "daemon/app/src/main/java/dev/xenoid/daemon/KeyboxManager.java",
+            "daemon/app/src/main/java/dev/xenoid/daemon/TeesimControlClient.java",
+            "daemon/app/src/main/java/dev/xenoid/daemon/XenoidDaemonService.java",
+            "daemon/app/src/main/java/dev/xenoid/daemon/DaemonHttpServer.java",
+            "native/xenoid-keymint/src/**/*",
+            "native/xenoid-keymint/rust/patches/*.patch",
+            "native/xenoid-keymint/rust/teesim-km/include/*.h",
+        ),
+        tools=("python3", "bash", "git", "c++"),
+    ),
     _py("ota-contract", "scripts/test-ota-contract.py", tools=("python3", "bash")),
     _py("snapshot-and-fleet-contract", "scripts/test-snapshots-and-fleet.py", timeout=300),
     _py("stealth-coherence-contract", "scripts/test-stealth-coherence.py", tools=("python3", "cc", "c++"), timeout=300),
@@ -276,6 +410,16 @@ _CONTRACTS = (
     ),
     _py("gate-runner-contract", "scripts/test-gates.py"),
     _py("doctor-observation-contract", "scripts/test-doctor-contract.py"),
+    _py(
+        "sensitive-audit-contract",
+        "scripts/test-sensitive-audit.py",
+        inputs=(
+            "scripts/test-sensitive-audit.py",
+            "scripts/audit-sensitive-data.py",
+            "src/xenoid/sensitive.py",
+        ),
+        tools=("python3", "git"),
+    ),
 )
 
 _SOURCE_SMOKES = (
@@ -315,7 +459,11 @@ GATE_CATALOG: tuple[GateSpec, ...] = (
     GateSpec(
         name="sensitive-data",
         command=("{python}", "scripts/audit-sensitive-data.py"),
-        inputs=("scripts/audit-sensitive-data.py", "src/xenoid/google_services.py"),
+        inputs=(
+            "scripts/audit-sensitive-data.py",
+            "src/xenoid/sensitive.py",
+            "src/xenoid/google_services.py",
+        ),
         timeout_seconds=180,
         cacheable=False,
         sensitive=True,
@@ -375,13 +523,14 @@ GATE_CATALOG: tuple[GateSpec, ...] = (
         name="protection-runtime",
         command=("scripts/smoke-ebpf.sh", "--verify-loaded"),
         inputs=_RUNTIME_INPUTS + (
+            "scripts/load-ebpf.sh",
             "native/xenoid-ebpf/Makefile",
             "native/xenoid-ebpf/*.c",
             "native/xenoid-kmod/Makefile",
             "native/xenoid-kmod/xenoid_kmod.c",
+            "native/xenoid-kmod/*.h",
         ),
         dependencies=("filesystem-runtime",),
-        timeout_seconds=900,
         cacheable=False,
         runtime_free=False,
         mutating=True,
@@ -480,15 +629,40 @@ GATE_CATALOG: tuple[GateSpec, ...] = (
         inputs=_RUNTIME_INPUTS + (
             "scripts/smoke-stealth-runtime.sh",
             "tests/stealth-runtime-probe/**/*",
-            "native/xenoid-zygote/xenoid_gles_vk.c",
+            "native/xenoid-zygote/**/*",
+            "native/xenoid-hide/**/*",
+            "native/xenoid-input/**/*",
+            "native/xenoid-camerahal/**/*",
+            "native/xenoid-sensorshal/**/*",
+            "native/xenoid-biometricshal/**/*",
+            "native/xenoid-keymint/src/**/*",
+            "native/xenoid-keymint/rust/**/*",
             "scripts/make-runtime-context.sh",
         ),
-        dependencies=("google-runtime",),
+        dependencies=("runtime-convergence",),
         timeout_seconds=1200,
         cacheable=False,
         runtime_free=False,
         mutating=True,
         tools=("bash", "adb", "javac", "keytool", "zip"),
+        category="live",
+        privileged=True,
+    ),
+    GateSpec(
+        name="split-install-runtime",
+        command=("scripts/smoke-split-install.sh",),
+        inputs=_RUNTIME_INPUTS + (
+            "scripts/smoke-split-install.sh",
+            "tests/install-set-probe/**/*",
+            "src/xenoid/research.py",
+            "src/xenoid/cli.py",
+        ),
+        dependencies=("stealth-runtime",),
+        timeout_seconds=900,
+        cacheable=False,
+        runtime_free=False,
+        mutating=True,
+        tools=("bash", "python3", "adb", "javac", "keytool"),
         category="live",
         privileged=True,
     ),
@@ -557,7 +731,15 @@ GATE_CATALOG: tuple[GateSpec, ...] = (
     ),
     GateSpec(
         name="ci-full",
-        dependencies=("ci-runtime", "cellular-runtime", "camera-runtime", "drm-runtime", "google-runtime", "stealth-runtime"),
+        dependencies=(
+            "ci-runtime",
+            "cellular-runtime",
+            "camera-runtime",
+            "drm-runtime",
+            "google-runtime",
+            "stealth-runtime",
+            "split-install-runtime",
+        ),
         cacheable=False,
         runtime_free=False,
         mutating=True,
@@ -1254,6 +1436,12 @@ class GateRunner:
                         "state": "failed",
                         "errorCode": "gate_result_document_invalid",
                     }
+                if spec.name == "persistence-runtime" and not _validate_persistence_proof(document):
+                    return {
+                        **gate_result,
+                        "state": "failed",
+                        "errorCode": "gate_behavioral_proof_invalid",
+                    }
                 gate_result[field] = document
             after_sha, after_command_sha = self._input_identity(spec, deadline)
             if after_sha != input_sha or after_command_sha != command_sha:
@@ -1587,14 +1775,7 @@ class GateRunner:
         deadline: float,
         cancelled: Event | None,
     ) -> bool:
-        required = (
-            "protection-runtime",
-            "persistence-runtime",
-            "dual-instance-runtime",
-            "cellular-runtime",
-            "camera-runtime",
-            "google-runtime",
-        )
+        required = _FULL_EVIDENCE_GATES
         gates = report.get("gates")
         if (
             report.get("ok") is not True
@@ -1602,7 +1783,7 @@ class GateRunner:
             or set(gates).issuperset(required) is not True
         ):
             return False
-        evidence_gates = {}
+        evidence_gates: dict[str, Any] = {}
         for name in required:
             value = gates.get(name)
             input_sha = value.get("inputSha256") if isinstance(value, Mapping) else None
@@ -1613,7 +1794,13 @@ class GateRunner:
                 or _HEX_64.fullmatch(input_sha) is None
             ):
                 return False
-            evidence_gates[name] = {"state": "passed", "inputSha256": input_sha}
+            entry: dict[str, Any] = {"state": "passed", "inputSha256": input_sha}
+            if name == "persistence-runtime":
+                proof = value.get("proof")
+                if not _validate_persistence_proof(proof):
+                    return False
+                entry["proof"] = proof
+            evidence_gates[name] = entry
         try:
             from .backend import RuntimeManager
             from .config import resolve_instance
@@ -1665,6 +1852,10 @@ class GateRunner:
             isinstance(identity["runtimeInventoryCount"], int)
             and not isinstance(identity["runtimeInventoryCount"], bool)
             and identity["runtimeInventoryCount"] >= 2
+        ):
+            return False
+        if not _persistence_proof_matches_identity(
+            evidence_gates["persistence-runtime"]["proof"], identity
         ):
             return False
         evidence_key = hashlib.sha256(identity["instanceId"].encode("utf-8")).hexdigest()
@@ -1780,14 +1971,7 @@ class GateRunner:
         instance_id: str,
         current_identity: Mapping[str, Any],
     ) -> dict[str, Any]:
-        required = {
-            "protection-runtime",
-            "persistence-runtime",
-            "dual-instance-runtime",
-            "cellular-runtime",
-            "camera-runtime",
-            "google-runtime",
-        }
+        required = set(_FULL_EVIDENCE_GATES)
         evidence_key = hashlib.sha256(instance_id.encode("utf-8")).hexdigest()
         path = self.cache_root / f"full-live-evidence-{evidence_key}.json"
         try:
@@ -1806,13 +1990,14 @@ class GateRunner:
             or data.get("instance") != instance_name
             or not isinstance(completed, int)
             or isinstance(completed, bool)
-            or not 0 <= now - completed <= 900
             or not isinstance(data.get("identity"), dict)
             or not isinstance(data.get("gates"), dict)
             or set(data["gates"]) != required
             or raw != (json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
         ):
             return {"ok": False, "errorCode": "full_live_evidence_invalid"}
+        if not 0 <= now - completed <= 900:
+            return {"ok": False, "errorCode": "full_live_evidence_stale"}
         expected_identity = {
             "instanceId": instance_id,
             "containerId": current_identity.get("containerId"),
@@ -1831,14 +2016,25 @@ class GateRunner:
             spec = self.specs.get(name)
             if spec is None or not isinstance(value, dict):
                 return {"ok": False, "errorCode": "full_live_evidence_invalid"}
+            if name == "persistence-runtime":
+                if (
+                    set(value) != {"state", "inputSha256", "proof"}
+                    or value.get("state") != "passed"
+                    or not _validate_persistence_proof(value.get("proof"))
+                ):
+                    return {"ok": False, "errorCode": "full_live_evidence_invalid"}
+                if not _persistence_proof_matches_identity(value["proof"], expected_identity):
+                    return {"ok": False, "errorCode": "full_live_evidence_identity_mismatch"}
+            else:
+                if set(value) != {"state", "inputSha256"} or value.get("state") != "passed":
+                    return {"ok": False, "errorCode": "full_live_evidence_invalid"}
             try:
                 input_sha, _ = self._input_identity(spec, time.monotonic() + 300)
             except GateInputError:
                 return {"ok": False, "errorCode": "full_live_evidence_stale"}
-            if value != {"state": "passed", "inputSha256": input_sha}:
+            if value.get("inputSha256") != input_sha:
                 return {"ok": False, "errorCode": "full_live_evidence_stale"}
         return {"ok": True, **data}
-
 
     @staticmethod
     def _private_directory_observed(path: Path) -> None:

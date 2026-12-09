@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from xenoid import cli, instrumentation, mcp_server  # noqa: E402
+from xenoid import cli, instrumentation, mcp_server, mock_daemon  # noqa: E402
 from xenoid.backend import RuntimeManager  # noqa: E402
 from xenoid.config import InstanceError, initialize_instance  # noqa: E402
 from xenoid.daemon_client import DaemonClient, INSPECTION_STATUS_SCHEMA  # noqa: E402
@@ -37,6 +38,7 @@ from xenoid.research import (  # noqa: E402
     PORT_FORWARD_SCHEMA,
     PROTECTED_CONTROL_PACKAGE,
     SYSTEM_CA_SCHEMA,
+    InspectedApk,
     ResearchController,
 )
 from xenoid.snapshots import SnapshotStore  # noqa: E402
@@ -130,7 +132,7 @@ class FakeDaemon:
     def transport(self, timeout: Optional[float] = None) -> dict[str, Any]:
         return {"transportReady": True}
 
-    def app_install(self, path: str) -> dict[str, Any]:
+    def app_install(self, path: str, timeout: Optional[float] = None) -> dict[str, Any]:
         self.calls.append(("app_install", path))
         return {"ok": True, "stdout": "Success"}
 
@@ -180,11 +182,13 @@ class FakeDaemon:
             "restartRequired": self.restart_required,
         }
 
-    def root_exec(self, command: str) -> dict[str, Any]:
+    def root_exec(self, command: str, timeout: Optional[float] = None) -> dict[str, Any]:
         self.calls.append(("root_exec", command))
         for prefix, reply in self.root_outputs.items():
             if prefix in command:
                 return dict(reply)
+        if command.startswith("pm install-write -S "):
+            return {"ok": True, "stdout": f"Success: streamed {command.split()[3]} bytes\n"}
         if command.startswith("pm list packages -U"):
             return {
                 "ok": True,
@@ -381,7 +385,15 @@ def app_commands_exclude_daemon_and_enforce_locks() -> None:
         context, config, lease = rows["phone-a"]
         fake_daemon = FakeDaemon()
         fake_runtime = FakeRuntime(context, config, lease, fake_daemon)
-        ctrl = ResearchController(fake_runtime, daemon_factory=lambda _t=15.0: fake_daemon)
+        apk_meta: dict[str, InspectedApk] = {}
+        def _inspect_apk(staged: Path, _deadline: float) -> InspectedApk:
+            import hashlib
+            return apk_meta[hashlib.sha256(staged.read_bytes()).hexdigest()]
+        ctrl = ResearchController(
+            fake_runtime,
+            daemon_factory=lambda _t=15.0: fake_daemon,
+            apk_inspector=_inspect_apk,
+        )
         lock_observations: list[tuple[str, bool]] = []
 
         orig_list = ctrl.app_list
@@ -437,12 +449,68 @@ def app_commands_exclude_daemon_and_enforce_locks() -> None:
                 code, denied = invoke("--instance", "phone-a", *blocked_argv)
                 require(code == 1 and denied.get("error") == "protected_package", f"daemon allowed for {blocked_argv}: {denied}")
 
+            import hashlib
+            signer = "c" * 64
             apk = make_apk(root / "sample-secret-dir.apk")
+            apk_sha = hashlib.sha256(apk.read_bytes()).hexdigest()
+            apk_meta[apk_sha] = InspectedApk(
+                package_name="com.example.app",
+                version_code=42,
+                split_name="",
+                min_sdk=30,
+                signers_sha256=(signer,),
+            )
             code, installed = invoke("--instance", "phone-a", "app", "install", str(apk))
             require(code == 0 and installed["ok"] is True, f"app install failed: {installed}")
             serialized = json.dumps(installed)
             require(str(root) not in serialized and ".apk-upload-" not in serialized, f"raw path leaked: {serialized}")
 
+            split1 = make_apk(root / "split_abi.apk", b"abi")
+            split1_sha = hashlib.sha256(split1.read_bytes()).hexdigest()
+            apk_meta[split1_sha] = InspectedApk(
+                package_name="com.example.app",
+                version_code=42,
+                split_name="config.arm64_v8a",
+                min_sdk=30,
+                signers_sha256=(signer,),
+            )
+            total_sz = apk.stat().st_size + split1.stat().st_size
+            fake_daemon.root_outputs["pm path --user 0"] = {"ok": True, "stdout": "---NOT_INSTALLED---\n"}
+            for flag, session, install_flags in (("-r", 7, "0x22"), ("-R", 8, "0x20")):
+                fake_daemon.root_outputs[f"pm install-create --user 0 {flag} -S {total_sz} --pkg com.example.app"] = {
+                    "ok": True, "stdout": f"Success: created install session [{session}]\n",
+                }
+                fake_daemon.root_outputs[f"awk -v id={session} '"] = {
+                    "ok": True,
+                    "stdout": (
+                        f"  Active Session {session}:\n"
+                        "    userId=0 mOriginalInstallerUid=0 mInstallerUid=0 createdMillis=1700000000000\n"
+                        f"    mode=1 installFlags={install_flags} sizeBytes={total_sz} appPackageName=com.example.app\n"
+                        "    isMultiPackage=false isStaged=false mSealed=false mCommitted=false mDestroyed=false\n"
+                        "---ACTIVE-END---\n"
+                    ),
+                }
+            fake_daemon.root_outputs["pm install-commit "] = {"ok": True, "stdout": "Success\n"}
+            code, split_installed = invoke("--instance", "phone-a", "app", "install", str(apk), "--split", str(split1))
+            require(
+                code == 0
+                and split_installed["ok"] is True
+                and split_installed["schema"] == APP_SCHEMA
+                and split_installed["packageName"] == "com.example.app"
+                and split_installed["versionCode"] == 42
+                and split_installed["splitCount"] == 1
+                and len(split_installed.get("setSha256", "")) == 64,
+                f"CLI split app install failed: {split_installed}",
+            )
+            require(str(root) not in json.dumps(split_installed) and ".apk-set-" not in json.dumps(split_installed), "CLI split path leaked")
+
+            # --no-replace passes explicit -R, and explicit --split forbids guest-only single-path shortcut
+            code_nr, split_nr = invoke("--instance", "phone-a", "app", "install", str(apk), "--split", str(split1), "--no-replace")
+            require(code_nr == 0 and split_nr["ok"] is True and split_nr["replace"] is False, f"CLI --no-replace failed: {split_nr}")
+            guest_shortcut_calls_before = sum(1 for kind, _ in fake_daemon.calls if kind == "app_install")
+            code_gs, denied_gs = invoke("--instance", "phone-a", "app", "install", "/data/local/tmp/nonexistent.apk", "--split", str(split1))
+            require(code_gs == 1 and denied_gs.get("error") == "apk_set_invalid", f"guest-only shortcut with --split must fail closed: {denied_gs}")
+            require(sum(1 for kind, _ in fake_daemon.calls if kind == "app_install") == guest_shortcut_calls_before, "explicit --split must never use guest-only single-path shortcut")
         require(
             lock_observations == [
                 ("app_list", False),
@@ -1054,10 +1122,133 @@ def capture_and_inspect_ca_frida_and_no_secret_leaks() -> None:
             require(mic["ok"] is True and mic["inspectionClean"] is True, f"mcp inspect cleanup: {mic}")
 
 
+def device_apply_validates_before_rotating_identity() -> None:
+    from xenoid.device_identity import DeviceIdentityStore
+
+    with project("phone-a") as (root, _, rows):
+        context, _, lease = rows["phone-a"]
+        store = DeviceIdentityStore(context)
+        store.initialize()
+        before = store.path.read_bytes()
+        canonical = json.loads((ROOT / "examples/fingerprints/pixel-raven-android13.json").read_text(encoding="utf-8"))
+        state = mock_daemon.STATE["fingerprint"]
+        bad_profile = root / "bad-profile.json"
+
+        # Verify DaemonClient.validate_fingerprint invokes /fingerprint/apply with validateOnly=True, regenerateUnique=False
+        recorded_requests: list[tuple[str, str, Any, Any]] = []
+        class _ProbeClient(DaemonClient):
+            def __init__(self) -> None:
+                pass
+            def request(self, method: str, path: str, body: Any = None, timeout: Any = None) -> dict[str, Any]:
+                recorded_requests.append((method, path, body, timeout))
+                return mock_daemon.response(path, method, body)
+
+        probe = _ProbeClient()
+        validated = probe.validate_fingerprint(canonical, timeout=15.0)
+        require(validated.get("validated") is True, f"valid candidate rejected: {validated}")
+        require(recorded_requests == [(
+            "POST", "/fingerprint/apply",
+            {"profile": canonical, "regenerateUnique": False, "validateOnly": True}, 15.0,
+        )], "validate-only request changed")
+
+        manager = mock.Mock(context=context)
+        with mock.patch.object(cli, "runtime", return_value=manager), mock.patch.object(cli, "daemon", return_value=probe):
+            for flags, field, bad_value in (
+                ((), "width", "1440x3120"), (("--keep-unique",), "height", 479), ((), "densityDpi", 50),
+            ):
+                invalid = {**canonical, "display": {**canonical["display"], field: bad_value}}
+                bad_profile.write_text(json.dumps(invalid), encoding="utf-8")
+                code, result = invoke("--instance", "phone-a", "device", "apply", str(bad_profile), *flags)
+                require(code == 1 and result.get("accepted") is False, f"invalid display.{field} accepted: {result}")
+        manager.reconcile_bootstrap.assert_not_called()
+        manager.location_runtime_container_id.assert_not_called()
+        require(all(body.get("validateOnly") is True for _, _, body, _ in recorded_requests),
+                "invalid explicit apply sent a mutating daemon request")
+        require(store.path.read_bytes() == before, "invalid explicit apply changed durable identity")
+        require(mock_daemon.STATE["fingerprint"] is state, "pure validation replaced mock fingerprint")
+
+
+def daemon_install_timeout_precedence() -> None:
+    with project("phone-a") as (_, _, rows):
+        context, _, lease = rows["phone-a"]
+        req_calls: list[tuple[str, str, Any, Any]] = []
+
+        class _RecordingClient(DaemonClient):
+            def request(self, method: str, path: str, body: Any = None, timeout: Any = None) -> dict[str, Any]:
+                req_calls.append((method, path, body, timeout))
+                return {"ok": True, "stdout": "Success\n"}
+
+        explicit_client = _RecordingClient(context, lease, ["docker"], timeout=4.25)
+        explicit_client.root_exec("id")
+        explicit_client.app_install("/data/local/tmp/a.apk")
+        explicit_client.root_exec("id", timeout=1.5)
+        explicit_client.app_install("/data/local/tmp/a.apk", timeout=2.5)
+
+        default_client = _RecordingClient(context, lease, ["docker"])
+        default_client.root_exec("id")
+        default_client.app_install("/data/local/tmp/a.apk")
+
+        require(
+            [c[3] for c in req_calls] == [4.25, 4.25, 1.5, 2.5, 60.0, 120.0],
+            f"DaemonClient timeout precedence violated: {req_calls}",
+        )
+
+        def exchange(method: str, reply: bytes, *, expire_during_headers: bool = False) -> tuple[dict[str, Any], bytes]:
+            clock = [10.0]
+            received = 0
+
+            class ResponseSocket(socket.socket):
+                def recv_into(self, buffer: Any) -> int:
+                    nonlocal received
+                    count = super().recv_into(buffer, min(8, len(buffer)) if expire_during_headers else len(buffer))
+                    received += count
+                    if expire_during_headers:
+                        clock[0] = 11.5
+                    return count
+
+            upstream, peer = socket.socketpair()
+            with ResponseSocket(fileno=upstream.detach()) as connection, peer:
+                client = DaemonClient(context, lease, ["docker"], timeout=4.25)
+
+                def token(**_kwargs: Any) -> None:
+                    clock[0] += 0.5
+
+                def connect(_address: Any, timeout: float) -> socket.socket:
+                    require(timeout == 1.0, f"connect budget did not subtract token lookup: {timeout}")
+                    clock[0] += 0.25
+                    return connection
+
+                peer.sendall(reply)
+                peer.shutdown(socket.SHUT_WR)
+                with mock.patch.object(client, "_get_token", side_effect=token), mock.patch(
+                    "xenoid.daemon_client.time.monotonic", side_effect=lambda: clock[0],
+                ), mock.patch("xenoid.daemon_client.socket.create_connection", side_effect=connect) as transport:
+                    result = getattr(client, method)("test", timeout=1.5)
+                wire = peer.recv(4096)
+                require(transport.call_count == 1, "ambiguous mutating request replayed")
+                require(b"X-Xenoid-Timeout-Ms: 750\r\n" in wire,
+                        "Android wire budget did not subtract token and connect time")
+                if expire_during_headers:
+                    require(received == 8, "transport continued reading after the absolute deadline")
+                return result, wire
+
+        interrupted, wire = exchange("root_exec", b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ok\":true}")
+        require(wire.startswith(b"POST /root/exec ") and interrupted.get("error") == "daemon_unreachable",
+                f"truncated commit reply not surfaced: {interrupted}")
+        success_reply = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+        installed, wire = exchange("app_install", success_reply)
+        require(wire.startswith(b"POST /app/install ") and installed == {"ok": True},
+                f"timed install failed: {installed}")
+        late, _ = exchange("root_exec", success_reply, expire_during_headers=True)
+        require(late.get("error") == "daemon_unreachable", f"accepted a response after the deadline: {late}")
+
+
 def main() -> int:
     checks = (
         parser_paths_cover_all_m4_commands,
         app_commands_exclude_daemon_and_enforce_locks,
+        device_apply_validates_before_rotating_identity,
+        daemon_install_timeout_precedence,
         logcat_bounded_read_and_actual_cli_follow,
         port_jdwp_and_network_profiles,
         test_instrument_holds_lock_wires_runner_and_exit_codes,

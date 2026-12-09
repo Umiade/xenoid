@@ -20,13 +20,15 @@ ENGINE_SSH="${XENOID_ENGINE_SSH:-}"
 ENGINE_SSH_PORT="${XENOID_ENGINE_SSH_PORT:-}"
 SSH=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
 [[ -n "$ENGINE_SSH_PORT" ]] && SSH+=(-p "$ENGINE_SSH_PORT")
+COLIMA=(colima)
+[[ -z "${XENOID_COLIMA_PROFILE:-}" ]] || COLIMA+=(--profile "$XENOID_COLIMA_PROFILE")
 
 is_darwin() { [[ "$(uname -s)" == "Darwin" ]]; }
 host_sh() {
   if [[ -n "$ENGINE_SSH" ]]; then
     printf '%s\n' "$1" | "${SSH[@]}" "$ENGINE_SSH" sudo sh -s
   elif is_darwin; then
-    colima ssh -- sudo sh -c "$1"
+    "${COLIMA[@]}" ssh -- sudo sh -c "$1"
   else
     sudo sh -c "$1"
   fi

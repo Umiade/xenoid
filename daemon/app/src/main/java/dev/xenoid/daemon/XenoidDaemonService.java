@@ -50,21 +50,38 @@ public class XenoidDaemonService extends Service {
     private volatile StreamerBridge streamerBridge;
     public IBinder onBind(Intent intent) { return null; }
     public int onStartCommand(Intent intent, int flags, int startId) { enterForeground(); startServer(); return START_STICKY; }
+    private final Object runtimeReplayLock = new Object();
+    private volatile boolean runtimeProfileReplayed;
+
+    private boolean replayRuntimeProfileOnce() {
+        if (runtimeProfileReplayed) return true;
+        synchronized (runtimeReplayLock) {
+            if (runtimeProfileReplayed) return true;
+            Map<String, Object> display =
+                    DeviceProfileManager.reapplyDisplayFromEffectiveProfile();
+            Map<String, Object> identity =
+                    DeviceProfileManager.reapplyRuntimeIdentityFromStagedProfile();
+            boolean displayDone = display != null
+                    && Boolean.TRUE.equals(display.get("ok"));
+            boolean identityDone = identity != null
+                    && Boolean.TRUE.equals(identity.get("ok"));
+            if (displayDone && identityDone) {
+                if (!display.containsKey("skipped")) {
+                    runtimeProfileReplayed = true;
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+
     {
         // wm overrides and net.hostname are runtime state lost on container
         // restart. Replay each instance's staged values after rootd returns.
         Thread reapply = new Thread(() -> {
             for (int attempt = 0; attempt < 30; attempt++) {
                 try {
-                    Map<String, Object> display =
-                            DeviceProfileManager.reapplyDisplayFromEffectiveProfile();
-                    Map<String, Object> identity =
-                            DeviceProfileManager.reapplyRuntimeIdentityFromStagedProfile();
-                    boolean displayDone = display != null
-                            && Boolean.TRUE.equals(display.get("ok"));
-                    boolean identityDone = identity != null
-                            && Boolean.TRUE.equals(identity.get("ok"));
-                    if (displayDone && identityDone) {
+                    if (replayRuntimeProfileOnce()) {
                         android.util.Log.i(
                                 "XenoidRuntime",
                                 "runtime profile replayed on attempt " + attempt);
@@ -185,8 +202,8 @@ public class XenoidDaemonService extends Service {
                     return XenoidDaemonService.bodyLimit(method, path);
                 }
 
-                @Override public Response dispatch(String method, String path, String body) {
-                    return XenoidDaemonService.this.dispatch(method, path, body);
+                @Override public Response dispatch(String method, String path, String body, int rootBudgetMs) {
+                    return XenoidDaemonService.this.dispatch(method, path, body, rootBudgetMs);
                 }
 
                 @Override public void stream(java.net.Socket client, String body) throws IOException {
@@ -410,13 +427,14 @@ public class XenoidDaemonService extends Service {
         if ("/inspect/status".equals(path)) return 0;
         if ("/stream/raw".equals(path) || "/screen/screenshot".equals(path)) return 4096;
         if ("/input/raw".equals(path)) return 0;
+        if ("POST".equals(method) && "/keybox/status".equals(path)) return 0;
         if (path.startsWith("/keybox/")) return KeyboxManager.MAX_REQUEST_BODY_BYTES;
         if (path.startsWith("/camera/")) return 2048;
         return MAX_DEFAULT_BODY_BYTES;
     }
 
 
-    private Response dispatch(String method, String path, String body) {
+    private Response dispatch(String method, String path, String body, int rootBudgetMs) {
         if ("/bootstrap/transport".equals(path)) {
             if (!"GET".equals(method) || (body != null && !body.isEmpty())) {
                 return bootstrapError(400, "invalid_request");
@@ -434,6 +452,16 @@ public class XenoidDaemonService extends Service {
             if ("/bootstrap/reconcile".equals(path)) {
                 if (!"POST".equals(method)) return bootstrapError(400, "invalid_request");
                 result = coordinator.reconcile(body);
+                if (result.status >= 200 && result.status < 300 && !runtimeProfileReplayed) {
+                    try {
+                        if (replayRuntimeProfileOnce()) {
+                            android.util.Log.i(
+                                    "XenoidRuntime",
+                                    "runtime profile replayed during bootstrap reconcile");
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
             } else if ("/bootstrap/status".equals(path)) {
                 if (!"GET".equals(method)) return bootstrapError(400, "invalid_request");
                 result = coordinator.status(body);
@@ -463,7 +491,7 @@ public class XenoidDaemonService extends Service {
                 return new Response(200, JsBridgeAutomationEngine.listJobs(false));
             }
             if ("/automation/jobs".equals(path) && "POST".equals(method)) {
-                return new Response(200, route(method, path, body));
+                return new Response(200, route(method, path, body, rootBudgetMs));
             }
             if (!path.matches("/automation/jobs/[0-9a-f]{32}(?:/cancel)?")) {
                 throw new JsonRequest.InvalidRequest();
@@ -480,7 +508,7 @@ public class XenoidDaemonService extends Service {
             }
             return new Response(200, JsBridgeAutomationEngine.jobStatus(jobId, false));
         }
-        return new Response(200, route(method, path, body));
+        return new Response(200, route(method, path, body, rootBudgetMs));
     }
 
     private static Response bootstrapError(int status, String code) {
@@ -490,7 +518,7 @@ public class XenoidDaemonService extends Service {
                 "errorCode", code));
     }
 
-    private Map<String,Object> route(String method, String path, String body) {
+    private Map<String,Object> route(String method, String path, String body, int rootBudgetMs) {
         try {
             if (path.equals("/health")) {
                 requireReadOnly(method, body);
@@ -513,7 +541,7 @@ public class XenoidDaemonService extends Service {
             if (path.startsWith("/proxy/")) return routeProxy(method, path, body);
             if (path.startsWith("/location/")) return routeLocation(method, path, body);
             if (path.startsWith("/camera/")) return routeCamera(method, path, body);
-            if (path.startsWith("/keybox/")) return routeKeybox(method, path, body);
+            if (path.startsWith("/keybox/")) return routeKeybox(method, path, body, rootBudgetMs);
             if (path.startsWith("/google-identity/")) {
                 return routeGoogleIdentity(method, path, body);
             }
@@ -522,7 +550,7 @@ public class XenoidDaemonService extends Service {
                     requireReadOnly(method, body);
                     return RootHelper.status();
                 case "/root/exec":
-                    return RootHelper.exec(post(method, body, "command").requireNonEmptyString("command"));
+                    return RootHelper.exec(post(method, body, "command").requireNonEmptyString("command"), rootBudgetMs);
                 case "/profile/helper/status":
                     requireReadOnly(method, body);
                     return RootHelper.profileStatus();
@@ -539,9 +567,15 @@ public class XenoidDaemonService extends Service {
                     return result;
                 }
                 case "/fingerprint/apply": {
-                    JsonRequest request = post(method, body, "profile", "regenerateUnique");
+                    JsonRequest.requireMethod(method, "POST");
+                    JsonRequest request = new JsonRequest(body)
+                            .requireKeysWithOptional(
+                                    new String[]{"profile", "regenerateUnique"},
+                                    "validateOnly");
                     request.requireObject("profile");
-                    return DeviceProfileManager.apply(this, body, request.requireBoolean("regenerateUnique"));
+                    boolean regenerateUnique = request.requireBoolean("regenerateUnique");
+                    boolean validateOnly = request.optionalBoolean("validateOnly", false);
+                    return DeviceProfileManager.apply(this, body, regenerateUnique, validateOnly);
                 }
                 case "/fingerprint/set": {
                     JsonRequest request = post(method, body, "field", "value");
@@ -638,7 +672,7 @@ public class XenoidDaemonService extends Service {
                     throw new JsonRequest.InvalidRequest();
                 }
                 case "/app/install":
-                    return RootHelper.installApk(post(method, body, "path").requireNonEmptyString("path"));
+                    return RootHelper.installApk(post(method, body, "path").requireNonEmptyString("path"), rootBudgetMs);
                 case "/app/uninstall":
                     return RootHelper.uninstallPackage(post(method, body, "package").requireNonEmptyString("package"));
                 case "/app/launch":
@@ -729,10 +763,17 @@ public class XenoidDaemonService extends Service {
         }
     }
 
-    private Map<String, Object> routeKeybox(String method, String path, String body) {
+    private Map<String, Object> routeKeybox(String method, String path, String body, int rootBudgetMs) {
         boolean sourceHandled = false;
         try {
             if ("/keybox/status".equals(path)) {
+                if ("POST".equals(method)) {
+                    JsonRequest.requireEmptyBody(body);
+                    if (!rootComponentReady()) return keyboxError("rootd_unavailable");
+                    KeyboxManager manager = keyboxManager;
+                    return manager == null
+                            ? keyboxError("native_unavailable") : manager.checkStatus(rootBudgetMs);
+                }
                 requireKeyboxMethod(method, "GET");
                 requireEmptyKeyboxBody(body);
                 KeyboxManager manager = keyboxManager;
@@ -760,6 +801,8 @@ public class XenoidDaemonService extends Service {
                         ? keyboxError("native_unavailable") : manager.clear();
             }
             return keyboxError("invalid_request");
+        } catch (JsonRequest.InvalidRequest invalid) {
+            throw invalid;
         } catch (CameraRequestFailure ignored) {
             return keyboxError("invalid_request");
         } catch (KeyboxMethodFailure failure) {

@@ -281,53 +281,11 @@ static Operation rawReadAttempt(const char *path) {
         operation.error = errno;
         return operation;
     }
-    std::string text;
-    char buffer[4096];
-    while (text.size() < 65536) {
-        errno = 0;
-        long count = syscall(__NR_read, fd, buffer, sizeof(buffer));
-        if (count < 0) {
-            operation.value = -1;
-            operation.error = errno;
-            break;
-        }
-        if (count == 0) {
-            operation.value = 0;
-            operation.error = 0;
-            break;
-        }
-        text.append(buffer, static_cast<size_t>(count));
-    }
-    int saved = operation.error;
+    char byte;
+    const long count = syscall(__NR_read, fd, &byte, sizeof(byte));
+    operation.error = count < 0 ? errno : 0;
+    operation.value = count < 0 ? -1 : 0;
     syscall(__NR_close, fd);
-    errno = saved;
-    if (operation.value != 0) return operation;
-
-    if (std::string(path) == "/proc/net/route") {
-        size_t offset = 0;
-        while (offset < text.size()) {
-            size_t end = text.find('\n', offset);
-            if (end == std::string::npos) end = text.size();
-            std::string line = text.substr(offset, end - offset);
-            char iface[IFNAMSIZ]{};
-            char destination[16]{};
-            if (sscanf(line.c_str(), "%15s %15s", iface, destination) == 2
-                    && std::string(iface) != "Iface") operation.ifaces.insert(iface);
-            offset = end + 1;
-        }
-    } else {
-        size_t offset = 0;
-        while (offset < text.size()) {
-            size_t end = text.find('\n', offset);
-            if (end == std::string::npos) end = text.size();
-            std::string line = text.substr(offset, end - offset);
-            char address[33]{}, index[9]{}, prefix[9]{}, scope[9]{}, flags[9]{}, iface[IFNAMSIZ]{};
-            if (sscanf(line.c_str(), "%32s %8s %8s %8s %8s %15s", address, index, prefix, scope, flags, iface) == 6) {
-                operation.ifaces.insert(iface);
-            }
-            offset = end + 1;
-        }
-    }
     return operation;
 }
 

@@ -6,10 +6,11 @@ SRC="$ROOT/native/xenoid-ebpf"
 if [[ ! "${XENOID_SHARED_PROTECTION_CAPABILITY:-}" =~ ^[0-9a-f]{64}$ ]]; then
   exec python3 "$ROOT/scripts/with-shared-protection-lock.py" "$0" "$@"
 fi
-MODE=""; SSH_TARGET=""; SSH_PORT=""; INPUT_DIGEST=""; TRANSACTION=""; ARTIFACT_SHA=""; ACTION=stage; DRY=0
+MODE=""; COLIMA_PROFILE=""; SSH_TARGET=""; SSH_PORT=""; INPUT_DIGEST=""; TRANSACTION=""; ARTIFACT_SHA=""; ACTION=stage; DRY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --colima) MODE=colima; shift ;;
+    --colima-profile) COLIMA_PROFILE="${2:-}"; shift 2 ;;
     --local) MODE=local; shift ;;
     --ssh) MODE=ssh; SSH_TARGET="${2:-}"; shift 2 ;;
     --ssh-port) SSH_PORT="${2:-}"; shift 2 ;;
@@ -27,8 +28,9 @@ done
 [[ "$MODE" != ssh || -n "$SSH_TARGET" ]] || { echo '{"ok":false,"error":"shared_protection_engine_unavailable"}'; exit 2; }
 [[ "$ACTION" != publish || "$ARTIFACT_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo '{"ok":false,"error":"shared_protection_artifact_invalid"}'; exit 2; }
 SSH=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new); [[ -z "$SSH_PORT" ]] || SSH+=(-p "$SSH_PORT"); [[ -z "$SSH_TARGET" ]] || SSH+=("$SSH_TARGET")
+COLIMA=(colima); [[ -z "$COLIMA_PROFILE" ]] || COLIMA+=(--profile "$COLIMA_PROFILE")
 WATCHDOG='cap=$1; shift; parent=$PPID; target=$$; (trap "" TERM; while kill -0 "$parent" 2>/dev/null && sudo -n test -f "$cap" 2>/dev/null; do sleep 0.1; done; kill -TERM -- -"$target" 2>/dev/null || true; sleep 5; kill -KILL -- -"$target" 2>/dev/null || true) & watcher=$!; set +e; "$@"; rc=$?; set -e; kill -KILL "$watcher" 2>/dev/null || true; wait "$watcher" 2>/dev/null || true; exit "$rc"'
-host() { case "$MODE" in colima) colima ssh -- setsid --wait sh -c "$WATCHDOG" xenoid-protection "$CAP_PATH" "$@" ;; ssh) local c; printf -v c '%q ' setsid --wait sh -c "$WATCHDOG" xenoid-protection "$CAP_PATH" "$@"; "${SSH[@]}" "$c" ;; local) setsid --wait sh -c "$WATCHDOG" xenoid-protection "$CAP_PATH" "$@" ;; esac; }
+host() { case "$MODE" in colima) "${COLIMA[@]}" ssh -- setsid --wait sh -c "$WATCHDOG" xenoid-protection "$CAP_PATH" "$@" ;; ssh) local c; printf -v c '%q ' setsid --wait sh -c "$WATCHDOG" xenoid-protection "$CAP_PATH" "$@"; "${SSH[@]}" "$c" ;; local) setsid --wait sh -c "$WATCHDOG" xenoid-protection "$CAP_PATH" "$@" ;; esac; }
 host_root() { host sudo -n "$@"; }
 CAP="${XENOID_SHARED_PROTECTION_CAPABILITY:-}"; CAP_PATH="/run/xenoid/shared-protection-capabilities/$CAP"
 [[ "$CAP" =~ ^[0-9a-f]{64}$ ]] || { echo '{"ok":false,"error":"shared_protection_lock_lost"}'; exit 1; }
@@ -43,6 +45,9 @@ if [[ "$ACTION" == stage ]]; then
   host_root test ! -e "$STAGE" || { echo '{"ok":false,"error":"shared_protection_staging_conflict"}'; exit 1; }
   host_root install -d -o root -g root -m 0700 "$STAGE"
   for name in Makefile loader.c xenoid_pathhide.bpf.c; do host_root sh -c "umask 077; cat > '$STAGE/$name'" < "$SRC/$name"; host_root chmod 0600 "$STAGE/$name"; done
+  if [[ "$MODE" != local ]] && ! host_root sh -c 'command -v clang >/dev/null 2>&1 && command -v llvm-strip >/dev/null 2>&1 && command -v bpftool >/dev/null 2>&1 && command -v make >/dev/null 2>&1 && test -f /usr/include/bpf/libbpf.h'; then
+    host_root sh -c 'apt-get update -qq && apt-get install -y -qq build-essential clang llvm libbpf-dev libelf-dev zlib1g-dev linux-tools-common "linux-tools-$(uname -r)"' >&2 || { echo '{"ok":false,"error":"shared_protection_ebpf_build_failed"}'; exit 1; }
+  fi
   host_root sh -c "cd '$STAGE' && make clean >/dev/null 2>&1 || true; SOURCE_DATE_EPOCH=0 make" >&2 || { echo '{"ok":false,"error":"shared_protection_ebpf_build_failed"}'; exit 1; }
   host_root test -f "$STAGED" && host_root test ! -L "$STAGED" || { echo '{"ok":false,"error":"shared_protection_ebpf_build_failed"}'; exit 1; }
   host_root chown root:root "$STAGED"; host_root chmod 0700 "$STAGED"

@@ -48,7 +48,7 @@ def _preflight(
         [str(project_root / "scripts/redroid-preflight.sh"), "--observe-only"],
         cwd=project_root,
         deadline=deadline,
-        env={**manager.docker_env(), "LC_ALL": "C", "TZ": "UTC"},
+        env={**manager.engine_script_env(), "LC_ALL": "C", "TZ": "UTC"},
         project_root=project_root,
     )
     data: dict[str, Any]

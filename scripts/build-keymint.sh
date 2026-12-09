@@ -10,7 +10,7 @@
 # The service registers android.hardware.security.keymint.IKeyMintDevice/default
 # so keystore2 resolves it through ordinary binder (a declared AIDL HAL always
 # wins over keystore2's in-process km_compat fallback). The daemon pushes the
-# resolved keybox profile over the @teesim control socket at runtime.
+# resolved keybox profile over /dev/socket/keymint-control at runtime.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -148,8 +148,8 @@ export CARGO_BUILD_JOBS="$JOBS"
 # --build: compile from the in-tree sources.
 [[ -f "$ARTIFACT_DIR/CMakeLists.txt" && -f "$ARTIFACT_DIR/src/keymint_service.cpp" ]] \
   || fail "source_invalid"
-# Always run the fetcher: it returns immediately when every checkout's HEAD
-# matches its pin and re-fetches otherwise, so .deps cannot silently drift.
+# Always run the fetcher: it verifies managed state, adopts recognized prior
+# builder-owned checkouts, and atomically refreshes .deps on pin/patch changes.
 bash "$ROOT/scripts/fetch-keymint-deps.sh" >/dev/null || fail "deps_missing"
 
 # Homebrew's rustup is keg-only; its proxies are not linked onto PATH.
@@ -210,8 +210,34 @@ if [[ -z "$NINJA" ]]; then NINJA="$(command -v ninja || true)"; fi
 WORK="$ROOT/.xenoid/cache/keymint-build"
 BUILD="$WORK/keymint"
 LOG="$WORK/build.log"
-STAMP="$(cat "$ROOT/scripts/fetch-keymint-deps.sh" "$ARTIFACT_DIR/CMakeLists.txt" \
-  | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-64)"
+STAMP="$(python3 - "$ROOT" "$ARTIFACT_DIR" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+artifact = pathlib.Path(sys.argv[2])
+paths = [
+    root / "scripts" / "build-keymint.sh",
+    root / "scripts" / "fetch-keymint-deps.sh",
+    artifact / "CMakeLists.txt",
+    artifact / "rust" / "build.sh",
+    artifact / "rust" / "Cargo.toml",
+    artifact / "rust" / "Cargo.lock",
+    artifact / ".deps" / "keymint" / ".xenoid-managed-state.json",
+]
+paths.extend(sorted((artifact / "rust" / "teesim-km").rglob("*")))
+paths.extend(sorted((artifact / "rust" / "patches").rglob("*")))
+h = hashlib.sha256()
+for path in paths:
+    if path.is_file():
+        h.update(str(path.relative_to(root)).encode("utf-8"))
+        h.update(b"\0")
+        h.update(path.read_bytes())
+        h.update(b"\0")
+print(h.hexdigest())
+PY
+)"
 STAMP="$STAMP $NDK $SDK $CMAKE $NINJA"
 if [[ ! -f "$WORK/stamp" || "$(cat "$WORK/stamp")" != "$STAMP" ]]; then
   rm -rf "$WORK"

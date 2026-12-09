@@ -17,7 +17,6 @@ REQUIRED_FEATURES = frozenset({
     "android.hardware.camera.autofocus",
     "android.hardware.camera.flash",
     "android.hardware.camera.front",
-    "android.hardware.camera.level.full",
     "android.hardware.fingerprint",
     "android.hardware.audio.output",
     "android.hardware.audio.low_latency",
@@ -25,8 +24,6 @@ REQUIRED_FEATURES = frozenset({
     "android.hardware.location",
     "android.hardware.location.gps",
     "android.hardware.location.network",
-    "android.hardware.bluetooth",
-    "android.hardware.bluetooth_le",
     "android.hardware.sensor.accelerometer",
     "android.hardware.sensor.barometer",
     "android.hardware.sensor.compass",
@@ -38,6 +35,9 @@ REQUIRED_FEATURES = frozenset({
 })
 
 FORBIDDEN_FEATURES = frozenset({
+    "android.hardware.bluetooth",
+    "android.hardware.bluetooth_le",
+    "android.hardware.camera.level.full",
     "android.hardware.camera.capability.manual_post_processing",
     "android.hardware.camera.capability.manual_sensor",
     "android.hardware.camera.capability.raw",

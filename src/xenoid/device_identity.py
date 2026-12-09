@@ -148,6 +148,7 @@ class IdentityRuntime(Protocol):
 
 class FingerprintClient(Protocol):
     def apply_fingerprint(self, profile: dict[str, Any], regenerate_unique: bool = True) -> dict[str, Any]: ...
+    def validate_fingerprint(self, profile: Mapping[str, Any]) -> dict[str, Any]: ...
 
 
 def _now() -> int:
@@ -920,8 +921,7 @@ class DeviceIdentityStore:
     def validate(self, raw: Mapping[str, Any]) -> dict[str, Any]:
         if (
             not isinstance(raw, Mapping)
-            or set(raw) != _STATE_KEYS
-            and set(raw) != _LEGACY_STATE_KEYS
+            or (set(raw) - {"pendingProfile"}) not in (_STATE_KEYS, _LEGACY_STATE_KEYS)
         ):
             raise IdentityError("device_identity_state_invalid", "invalid device identity state")
         if raw["schema"] != IDENTITY_SCHEMA or raw["instanceId"] != self.context.instance_id:
@@ -943,6 +943,21 @@ class DeviceIdentityStore:
                     "device_regeneration_state_invalid",
                     "stable identity matches neither regeneration before nor target",
                 )
+        pending_profile = raw.get("pendingProfile")
+        if "pendingProfile" in raw:
+            expected_ids = {
+                "android_id": stable["androidId"], "boot_id": pending["bootId"] if pending else None,
+                "serial": stable["serial"], "imei": stable["imei"], "imeisv": stable["imeisv"],
+            }
+            ids = pending_profile.get("ids") if isinstance(pending_profile, dict) else None
+            usb = pending_profile.get("usb") if isinstance(pending_profile, dict) else None
+            if (
+                pending is None or pending_stable is not None or not isinstance(pending_profile, dict)
+                or pending_profile.get("schema") != "dev.xenoid.fingerprint/v1"
+                or not isinstance(ids, dict) or any(ids.get(key) != value for key, value in expected_ids.items())
+                or (usb is not None and (not isinstance(usb, dict) or usb.get("serial") != stable["serial"]))
+            ):
+                raise IdentityError("device_identity_state_invalid", "invalid pending device profile")
         return {
             "schema": IDENTITY_SCHEMA,
             "instanceId": self.context.instance_id,
@@ -950,13 +965,15 @@ class DeviceIdentityStore:
             "active": active,
             "pending": pending,
             "pendingStable": pending_stable,
+            **({"pendingProfile": pending_profile} if pending_profile is not None else {}),
             "updatedAt": updated,
         }
 
     def initialize(self, candidates: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
         existing = self.load()
-        if existing is not None:
-            return existing
+        return existing if existing is not None else self.save(self._initial_state(candidates))
+
+    def _initial_state(self, candidates: Optional[Mapping[str, Any]]) -> dict[str, Any]:
         stable = _generate_stable()
         candidate_values = dict(candidates or {})
         for external, internal in _FIELD_MAP.items():
@@ -974,7 +991,7 @@ class DeviceIdentityStore:
             except IdentityError:
                 continue
         now = _now()
-        return self.save({
+        return {
             "schema": IDENTITY_SCHEMA,
             "instanceId": self.context.instance_id,
             "stable": stable,
@@ -982,12 +999,13 @@ class DeviceIdentityStore:
             "pending": None,
             "pendingStable": None,
             "updatedAt": now,
-        })
+        }
 
     def rotate_stable(self) -> dict[str, Any]:
         state = self.load()
         if state is None:
             state = self.initialize()
+        self._require_no_pending_profile(state)
         if state["pendingStable"] is not None:
             raise IdentityError(
                 "device_regeneration_pending",
@@ -1001,6 +1019,25 @@ class DeviceIdentityStore:
             "updatedAt": _now(),
         })
 
+    @staticmethod
+    def _require_no_pending_profile(state: Mapping[str, Any]) -> None:
+        if state.get("pendingProfile") is not None:
+            raise IdentityError("device_profile_apply_pending", "resume the pending device profile with up")
+
+    def prepare_profile_target(
+        self, state: dict[str, Any], container_id: str, profile: Mapping[str, Any], *, rotate_stable: bool,
+    ) -> dict[str, Any]:
+        self._require_no_pending_profile(state)
+        if state["pendingStable"] is not None:
+            raise IdentityError("device_regeneration_pending", "device regeneration owns the pending identity")
+        if rotate_stable:
+            state = {**state, "stable": _generate_stable(state["stable"]), "active": None, "pending": None}
+        boot = {**self._epoch_target(state, container_epoch(container_id)), "phase": "pending"}
+        return {
+            **state, "pending": boot, "updatedAt": _now(),
+            "pendingProfile": materialize_profile(profile, state, boot),
+        }
+
     def prepare_regeneration_stable(
         self,
         transaction_id: str,
@@ -1010,6 +1047,7 @@ class DeviceIdentityStore:
         state = self.load()
         if state is None:
             state = self.initialize()
+        self._require_no_pending_profile(state)
         pending = state["pendingStable"]
         if pending is not None:
             if pending["transactionId"] != transaction:
@@ -1131,28 +1169,22 @@ class DeviceIdentityStore:
         state = self.load()
         if state is None:
             raise IdentityError("device_identity_not_initialized", "device identity is not initialized")
-        epoch = container_epoch(container_id)
+        boot = self._epoch_target(state, container_epoch(container_id))
+        if boot is not state["active"] and boot is not state["pending"]:
+            state = self.save({**state, "pending": boot, "updatedAt": _now()})
+        return state, boot
+
+    @staticmethod
+    def _epoch_target(state: Mapping[str, Any], epoch: str) -> dict[str, Any]:
         pending = state["pending"]
         active = state["active"]
         if pending is not None and pending["containerEpoch"] == epoch:
-            return state, pending
-        if pending is not None and pending["containerEpoch"] == _SEED_EPOCH:
-            # Offline-seeded values bind to the first epoch they converge into,
-            # so the values written into the data image before boot match the
-            # ones applied after it.
-            boot = {**pending, "containerEpoch": epoch}
-            state = self.save({**state, "pending": boot, "updatedAt": _now()})
-            return state, state["pending"]
+            return pending
+        if pending is not None and (pending["containerEpoch"] == _SEED_EPOCH or state.get("pendingProfile") is not None):
+            return {**pending, "containerEpoch": epoch}
         if active is not None and active["containerEpoch"] == epoch:
-            return state, active
-        boot = {
-            "containerEpoch": epoch,
-            "bootId": _uuid4(),
-            "phase": "pending",
-            "createdAt": _now(),
-        }
-        state = self.save({**state, "pending": boot, "updatedAt": _now()})
-        return state, state["pending"]
+            return active
+        return {"containerEpoch": epoch, "bootId": _uuid4(), "phase": "pending", "createdAt": _now()}
 
     def seed_next_boot(self) -> dict[str, Any]:
         """Pre-seed the boot-scoped values the next new container epoch will use.
@@ -1172,7 +1204,7 @@ class DeviceIdentityStore:
             return pending
         boot = {
             "containerEpoch": _SEED_EPOCH,
-            "bootId": _uuid4(),
+            "bootId": pending["bootId"] if state.get("pendingProfile") is not None else _uuid4(),
             "phase": "pending",
             "createdAt": _now(),
         }
@@ -1186,6 +1218,7 @@ class DeviceIdentityStore:
                 return state
             raise IdentityError("device_identity_epoch_mismatch", "device identity epoch changed before commit")
         active = {**state["pending"], "phase": "applied"}
+        state.pop("pendingProfile", None)
         return self.save({**state, "active": active, "pending": None, "updatedAt": _now()})
 
     def stage_regeneration_boot(self, boot_id: str) -> dict[str, Any]:
@@ -1228,6 +1261,7 @@ class DeviceIdentityStore:
         state = self.load()
         if state is None:
             state = self.initialize()
+        self._require_no_pending_profile(state)
         if state["pendingStable"] is not None:
             raise IdentityError(
                 "device_regeneration_pending",
@@ -1280,6 +1314,44 @@ def public_identity_state(state: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def validate_instance_profile(client: FingerprintClient, profile: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(profile, Mapping):
+        return {"ok": False, "accepted": False, "error": "device_profile_invalid"}
+    validation = client.validate_fingerprint(profile)
+    if isinstance(validation, dict) and validation.get("ok") is True and validation.get("validated") is True:
+        return {"ok": True}
+    return {
+        "ok": False, "accepted": False, "error": "profile_field_apply_failed",
+        "validation": validation if isinstance(validation, dict) else {"ok": False},
+    }
+
+
+def stage_instance_profile_apply(
+    context: InstanceContext, runtime: IdentityRuntime, client: FingerprintClient,
+    profile: Mapping[str, Any], *, rotate_stable: bool,
+) -> dict[str, Any]:
+    validated = validate_instance_profile(client, profile)
+    if not validated["ok"]:
+        return validated
+    container_id = runtime.location_runtime_container_id()
+    if not container_id:
+        raise IdentityError("device_identity_runtime_invalid", "owned Android container is not running")
+    store = DeviceIdentityStore(context)
+    state = store.load()
+    adopted = False
+    if state is None:
+        candidates = runtime.collect_persisted_device_identity()
+        state = store._initial_state(candidates)
+        adopted = bool(candidates)
+    target = store.prepare_profile_target(state, container_id, profile, rotate_stable=rotate_stable)
+    validated = validate_instance_profile(client, target["pendingProfile"])
+    if not validated["ok"]:
+        return validated
+    # Commit the profile and its selected identities in one host state update.
+    store.save(target)
+    return {"ok": True, "adopted": adopted, "rotated": rotate_stable}
+
+
 def converge_instance_identity(
     context: InstanceContext,
     runtime: IdentityRuntime,
@@ -1287,7 +1359,13 @@ def converge_instance_identity(
     profile: Mapping[str, Any],
     *,
     rotate_stable: bool = False,
+    apply_request: bool = False,
 ) -> dict[str, Any]:
+    staged = None
+    if rotate_stable or apply_request:
+        staged = stage_instance_profile_apply(context, runtime, client, profile, rotate_stable=rotate_stable)
+        if not staged["ok"]:
+            return staged
     store = DeviceIdentityStore(context)
     state = store.load()
     adopted = False
@@ -1298,15 +1376,17 @@ def converge_instance_identity(
             key in candidates and candidates[key]
             for key in ("androidId", "android_id", "serial", "imei", "imeisv")
         )
-    if rotate_stable:
-        state = store.rotate_stable()
+    if staged is not None:
+        adopted = staged["adopted"]
     container_id = runtime.location_runtime_container_id()
     if not container_id:
         raise IdentityError("device_identity_runtime_invalid", "owned Android container is not running")
     state, boot = store.prepare_epoch(container_id)
-    effective = materialize_profile(profile, state, boot)
+    effective = state.get("pendingProfile")
+    if effective is None:
+        effective = materialize_profile(profile, state, boot)
     result = client.apply_fingerprint(effective, regenerate_unique=False)
-    if not isinstance(result, dict) or result.get("ok") is not True:
+    if not isinstance(result, dict) or result.get("ok") is not True or result.get("accepted") is not True:
         return {
             "ok": False,
             "error": "device_identity_apply_failed",

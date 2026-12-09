@@ -6,7 +6,6 @@
     <feature name="android.hardware.camera.autofocus" />
     <feature name="android.hardware.camera.flash" />
     <feature name="android.hardware.camera.front" />
-    <feature name="android.hardware.camera.level.full" />
     <feature name="android.hardware.fingerprint" />
 
     <feature name="android.hardware.audio.output" />
@@ -15,8 +14,6 @@
     <feature name="android.hardware.location" />
     <feature name="android.hardware.location.gps" />
     <feature name="android.hardware.location.network" />
-    <feature name="android.hardware.bluetooth" />
-    <feature name="android.hardware.bluetooth_le" />
 
     <!-- Every advertised sensor is backed by xenoid-sensorshal. -->
     <feature name="android.hardware.sensor.accelerometer" />
@@ -29,6 +26,9 @@
     <feature name="android.hardware.sensor.stepdetector" />
 
     <!-- Remove capabilities that the base image may advertise but Xenoid does not execute. -->
+    <unavailable-feature name="android.hardware.bluetooth" />
+    <unavailable-feature name="android.hardware.bluetooth_le" />
+    <unavailable-feature name="android.hardware.camera.level.full" />
     <unavailable-feature name="android.hardware.camera.capability.manual_post_processing" />
     <unavailable-feature name="android.hardware.camera.capability.manual_sensor" />
     <unavailable-feature name="android.hardware.camera.capability.raw" />

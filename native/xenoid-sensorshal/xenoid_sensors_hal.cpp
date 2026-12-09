@@ -4,6 +4,7 @@
 #include "sensor_catalog.h"
 #include "xenoid_imu.h"
 #include "../xenoid-gralloc/display_profile.h"
+#include <android/binder_ibinder.h>
 #include <android/binder_status.h>
 #include <android/log.h>
 #include <atomic>
@@ -104,6 +105,7 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
       Event, ::aidl::android::hardware::common::fmq::SynchronizedReadWrite>;
 
   ~XenoidSensorsHal() override {
+    std::lock_guard<std::mutex> lifecycleLock(lifecycle_mu_);
     stopWorker();
     std::lock_guard<std::mutex> lock(mu_);
     clearMappingsLocked();
@@ -111,6 +113,9 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
   }
 
   ScopedAStatus getSensorsList(std::vector<SensorInfo>* out) override {
+    if (!callerIsPrivileged()) {
+      return ScopedAStatus::fromExceptionCode(EX_SECURITY);
+    }
     *out = buildCatalog();
     __android_log_print(ANDROID_LOG_INFO, "xenoid-sensors",
                         "getSensorsList -> %zu sensors", out->size());
@@ -122,6 +127,10 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
       const ::aidl::android::hardware::common::fmq::MQDescriptor<
           int32_t, ::aidl::android::hardware::common::fmq::SynchronizedReadWrite>&,
       const std::shared_ptr<ISensorsCallback>&) override {
+    if (!callerIsPrivileged()) {
+      return ScopedAStatus::fromExceptionCode(EX_SECURITY);
+    }
+    std::lock_guard<std::mutex> lifecycleLock(lifecycle_mu_);
     stopWorker();
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -143,6 +152,9 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
   }
 
   ScopedAStatus activate(int32_t handle, bool enabled) override {
+    if (!callerIsPrivileged()) {
+      return ScopedAStatus::fromExceptionCode(EX_SECURITY);
+    }
     const SensorInfo* info = findSensor(handle);
     if (info == nullptr) return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     std::lock_guard<std::mutex> lock(mu_);
@@ -170,6 +182,9 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
   ScopedAStatus batch(
       int32_t handle, int64_t samplingPeriodNs,
       int64_t maxReportLatencyNs) override {
+    if (!callerIsPrivileged()) {
+      return ScopedAStatus::fromExceptionCode(EX_SECURITY);
+    }
     const SensorInfo* info = findSensor(handle);
     if (info == nullptr
         || !xenoid_sensor_period_valid(
@@ -188,6 +203,9 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
   }
 
   ScopedAStatus flush(int32_t handle) override {
+    if (!callerIsPrivileged()) {
+      return ScopedAStatus::fromExceptionCode(EX_SECURITY);
+    }
     if (findSensor(handle) == nullptr) {
       return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
@@ -203,25 +221,43 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
                                    : ScopedAStatus::fromServiceSpecificError(EAGAIN);
   }
 
-  ScopedAStatus injectSensorData(const Event& event) override {
-    return writeEventLocked(event) ? ScopedAStatus::ok()
-                                   : ScopedAStatus::fromServiceSpecificError(EAGAIN);
+  ScopedAStatus injectSensorData(const Event&) override {
+    if (!callerIsPrivileged()) {
+      return ScopedAStatus::fromExceptionCode(EX_SECURITY);
+    }
+    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
   }
 
   ScopedAStatus configDirectReport(int32_t, int32_t, ISensors::RateLevel,
                                    int32_t* out) override {
-    *out = -1;
-    return ScopedAStatus::ok();
+    if (!callerIsPrivileged()) {
+      return ScopedAStatus::fromExceptionCode(EX_SECURITY);
+    }
+    if (out != nullptr) *out = -1;
+    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
   }
   ScopedAStatus registerDirectChannel(const ISensors::SharedMemInfo&, int32_t* out) override {
-    *out = -1;
+    if (!callerIsPrivileged()) {
+      return ScopedAStatus::fromExceptionCode(EX_SECURITY);
+    }
+    if (out != nullptr) *out = -1;
+    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+  }
+  ScopedAStatus unregisterDirectChannel(int32_t) override {
+    if (!callerIsPrivileged()) {
+      return ScopedAStatus::fromExceptionCode(EX_SECURITY);
+    }
+    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+  }
+  ScopedAStatus setOperationMode(ISensors::OperationMode mode) override {
+    if (!callerIsPrivileged()) {
+      return ScopedAStatus::fromExceptionCode(EX_SECURITY);
+    }
+    if (mode != ISensors::OperationMode::NORMAL) {
+      return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+    }
     return ScopedAStatus::ok();
   }
-  ScopedAStatus unregisterDirectChannel(int32_t) override { return ScopedAStatus::ok(); }
-  ScopedAStatus setOperationMode(ISensors::OperationMode) override {
-    return ScopedAStatus::ok();
-  }
-
  private:
   struct Mapping {
     void* base = MAP_FAILED;
@@ -233,6 +269,10 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
     int64_t nextNs;
   };
 
+  static bool callerIsPrivileged() {
+    const uid_t uid = AIBinder_getCallingUid();
+    return uid == 0 || uid == 1000;
+  }
   static int64_t bootTimeNs() {
     timespec ts{};
     clock_gettime(CLOCK_BOOTTIME, &ts);
@@ -467,6 +507,7 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
     if (worker_.joinable()) worker_.join();
   }
 
+  std::mutex lifecycle_mu_;
   std::mutex mu_;
   std::vector<Mapping> mappings_;
   std::unordered_map<int32_t, ActiveSensor> active_;

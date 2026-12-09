@@ -348,6 +348,23 @@ def exact_catalog_and_virtual_dag() -> None:
             "shared xenoid-hide serialization set is incomplete")
 
 
+@contract_case("dockerSshAgentForwarding")
+def docker_ssh_agent_forwarding() -> None:
+    target = make_target("unit", environment=artifacts._DOCKER_ENV)
+    socket_path = "/tmp/xenoid-contract-agent.sock"
+    runner = FakeRunner()
+    with temporary_builder(
+        {target.name: target},
+        runner=runner,
+        environment={"DOCKER_CONTEXT": "synthetic-ssh", "SSH_AUTH_SOCK": socket_path},
+    ) as (_root, builder, _):
+        expect_status(builder.ensure(("unit",)), "unit", "built")
+    require(len(runner.environments) == 1, "synthetic build did not execute exactly once")
+    environment = runner.environments[0]
+    require(environment.get("DOCKER_CONTEXT") == "synthetic-ssh", "Docker context was not forwarded")
+    require(environment.get("SSH_AUTH_SOCK") == socket_path, "remote Docker build lost its SSH agent socket")
+
+
 @contract_case("sourceToolEnvironmentInvalidation")
 def source_tool_environment_invalidation() -> None:
     target = make_target("unit", environment=("CONTRACT_FEATURE",))

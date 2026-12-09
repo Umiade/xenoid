@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // xenoid_kmod.c — Xenoid kernel module: bottom-layer environment virtualization.
 //
-// v1 scope (per P2 decision):
-//  - open/openat: block hidden paths AFTER successful open (fd inspection, -ENOENT)
-//  - stat/access family: block hidden paths by filename stash (-ENOENT)
-//  - seq_read: sanitize proc text surfaces in place (mountinfo/mounts/cgroup,
-//    cpuinfo, meminfo, status, uid/gid maps, kallsyms, cmdline, version...)
-//  - uname / sched_getaffinity / sysinfo / statfs: post-call shaping
+// Scope:
+//  - iterate_dir: filter hidden directory entries before filldir actor runs
+//  - procfs producers: app mount and mapping views; runtime telemetry
+//  - sysinfo / statfs: kernel-buffer shaping
+//  - netlink, binder, SELinux compatibility surfaces and power supply
+//  - CPU accounting, process status, and scheduler affinity remain native
 //
+//  - File/inode/path open/getattr/permission/readlink/unlink/rename access enforcement
+//    lives exclusively in BPF LSM (native/xenoid-ebpf).
 // Everything is kprobe/kretprobe based: no syscall table patching or ABI hacks.
 #include <linux/module.h>
 #include <linux/version.h>
@@ -69,55 +71,6 @@ MODULE_DESCRIPTION("xenoid bottom-layer environment virtualization");
 MODULE_VERSION("0.1.0");
 
 
-/* ------------------------------------------------------------------ */
-/* Marker sets                                                         */
-/* ------------------------------------------------------------------ */
-static const char *path_markers[] = {
-    "magisk", "zygisk", "xposed", "lsposed", "riru", "edxposed",
-    "frida", "gum-js-loop", "gum_js_loop", "re.frida",
-    "xenoid-overlay", "xenoid-profile", "xenoid-frida", "xenoid-hide",
-    "libxenoid", ".fs64", ".netd-helper", "xenoid-hook",
-    "su.bin", "superuser", "Superuser",
-    "lxcfs", "dufs", "isulad", "lxc_volumns", "/lxc/",
-    "armcloud", "xu_daemon", "ro.gl.", "ro.com.cph",
-    "/data/system/.core/",
-    "/proc/fs/jbd2",
-    "redroid", "waydroid", "anbox",
-    "docker", "containerd", "overlayfs", "upperdir", "lowerdir", "workdir",
-    "dexguard", "dgbpf", "bpfdomain", "console_agent",
-    "tricky_store", "trickystore", "zygoteisk",
-    "adbd_config_prop",
-    "/xenoid", "persist_staging",
-    "/dev/socket/adbd",
-    "/dev/socket/.inputd",
-    "/dev/socket/.xenoid_audio_tap",
-    NULL
-};
-
-static bool str_has_any(const char *s, const char **markers)
-{
-    int i;
-    if (!s) return false;
-    for (i = 0; markers[i]; i++)
-        if (strstr(s, markers[i])) return true;
-    return false;
-}
-
-static bool path_has_dotdot_component(const char *path)
-{
-    const char *dotdot;
-
-    if (!path) return false;
-    dotdot = path;
-    while ((dotdot = strstr(dotdot, "..")) != NULL) {
-        if ((dotdot == path || dotdot[-1] == '/') &&
-            (dotdot[2] == '/' || dotdot[2] == '\0'))
-            return true;
-        dotdot += 2;
-    }
-    return false;
-}
-
 static uid_t current_android_appid(void)
 {
     return from_kuid_munged(current_user_ns(), current_euid()) % 100000;
@@ -135,18 +88,42 @@ static bool current_is_android_app(void)
     return appid >= 10000 && appid < 100000;
 }
 
-/* Scope every Android compatibility hook to the runtime's network namespace.
- * Host init_net and unrelated containers do not own rmnet_data0. */
+#ifndef F2FS_SUPER_MAGIC
+#define F2FS_SUPER_MAGIC 0xF2F52010
+#endif
+
+#define XENOID_DATA_BLOCK_SIZE 4096ULL
+#define XENOID_DATA_BLOCKS 31250000ULL
+#define XENOID_DATA_NAME_MAX 255ULL
+#define XENOID_DATA_STATFS_FLAGS 0x426ULL
+
+struct xenoid_statfs_net {
+	u64 fsid __aligned(8);
+	bool scope_registered;
+	u32 data_dev_major;
+	u32 data_dev_minor;
+	spinlock_t telemetry_lock;
+	u64 total_bytes;
+	u64 swap_bytes;
+	u32 boot_seed;
+	struct xenoid_memory_history memory;
+	struct xenoid_battery_sample battery;
+};
+
+static unsigned int xenoid_statfs_net_id;
+static bool xenoid_statfs_pernet_registered;
+
+/* Scope every Android compatibility hook to an explicitly registered Xenoid
+ * runtime network namespace. Host init_net, unregistered namespaces that happen
+ * to own rmnet_data0, and unrelated containers are never matched. */
 static bool net_is_xenoid_android_runtime(struct net *net)
 {
-    bool present;
-
-    if (!net)
+    if (!net || net == &init_net || !READ_ONCE(xenoid_statfs_pernet_registered))
         return false;
-    rcu_read_lock();
-    present = dev_get_by_name_rcu(net, "rmnet_data0") != NULL;
-    rcu_read_unlock();
-    return present;
+    {
+        struct xenoid_statfs_net *xnet = net_generic(net, xenoid_statfs_net_id);
+        return xnet && READ_ONCE(xnet->scope_registered);
+    }
 }
 
 static bool current_net_is_xenoid_android_runtime(void)
@@ -162,44 +139,14 @@ static bool current_is_xenoid_android_app(void)
            current_net_is_xenoid_android_runtime();
 }
 
-
-
-#ifndef F2FS_SUPER_MAGIC
-#define F2FS_SUPER_MAGIC 0xF2F52010
-#endif
-
-#define XENOID_DATA_BLOCK_SIZE 4096ULL
-#define XENOID_DATA_BLOCKS 31250000ULL
-#define XENOID_DATA_NAME_MAX 255ULL
-#define XENOID_DATA_STATFS_FLAGS 0x426ULL
-/*
- * Runtime-rotatable /data filesystem identity, scoped per network namespace
- * so concurrent Xenoid instances sharing this one module keep independent
- * FSIDs. The single 16-hex-digit parameter commits one aligned u64, so a
- * statfs caller can observe only the old identity or the new identity. Zero
- * means pass through. Parameter get/set operate on the caller's current
- * network namespace; writes are accepted only from a marked Xenoid Android
- * runtime (the namespace that owns rmnet_data0), which rejects host or
- * global commits.
- */
-struct xenoid_statfs_net {
-	u64 fsid __aligned(8);
-	spinlock_t telemetry_lock;
-	u64 total_bytes;
-	u64 swap_bytes;
-	u32 boot_seed;
-	struct xenoid_memory_history memory;
-	struct xenoid_battery_sample battery;
-};
-
-static unsigned int xenoid_statfs_net_id;
-static bool xenoid_statfs_pernet_registered;
-
 static int __net_init xenoid_statfs_net_init(struct net *net)
 {
 	struct xenoid_statfs_net *xnet = net_generic(net, xenoid_statfs_net_id);
 
 	WRITE_ONCE(xnet->fsid, 0);
+	WRITE_ONCE(xnet->scope_registered, false);
+	WRITE_ONCE(xnet->data_dev_major, 0);
+	WRITE_ONCE(xnet->data_dev_minor, 0);
 	spin_lock_init(&xnet->telemetry_lock);
 	xnet->total_bytes = XENOID_MEMORY_TOTAL_BYTES;
 	xnet->boot_seed = xenoid_boot_seed(XENOID_DEFAULT_BOOT_ID);
@@ -407,6 +354,88 @@ module_param_cb(statfs_fsid_reset, &statfs_fsid_reset_ops, NULL, 0200);
 MODULE_PARM_DESC(statfs_fsid_reset,
 		 "Clear /data statfs f_fsid in the caller's Xenoid network namespace");
 
+
+static int runtime_scope_set(const char *value, const struct kernel_param *kp)
+{
+	struct xenoid_statfs_net *xnet;
+	bool enabled;
+
+	(void)kp;
+	if (!value || kstrtobool(value, &enabled))
+		return -EINVAL;
+	if (!current->nsproxy || !current->nsproxy->net_ns ||
+	    current->nsproxy->net_ns == &init_net)
+		return -EPERM;
+	xnet = xenoid_statfs_net_state();
+	if (!xnet)
+		return -ENODEV;
+	WRITE_ONCE(xnet->scope_registered, enabled);
+	return 0;
+}
+
+static int runtime_scope_get(char *buffer, const struct kernel_param *kp)
+{
+	struct xenoid_statfs_net *xnet;
+	bool enabled = false;
+
+	(void)kp;
+	if (current->nsproxy && current->nsproxy->net_ns &&
+	    current->nsproxy->net_ns != &init_net) {
+		xnet = xenoid_statfs_net_state();
+		if (xnet)
+			enabled = READ_ONCE(xnet->scope_registered);
+	}
+	return scnprintf(buffer, PAGE_SIZE, "%u", enabled ? 1U : 0U);
+}
+
+static const struct kernel_param_ops runtime_scope_ops = {
+	.set = runtime_scope_set,
+	.get = runtime_scope_get,
+};
+module_param_cb(runtime_scope, &runtime_scope_ops, NULL, 0600);
+MODULE_PARM_DESC(runtime_scope,
+		 "Register/inspect Xenoid Android runtime scope for caller's non-host netns");
+
+static int data_block_dev_set(const char *value, const struct kernel_param *kp)
+{
+	struct xenoid_statfs_net *xnet;
+	unsigned int maj, min;
+	char extra;
+
+	(void)kp;
+	if (!current_net_is_xenoid_android_runtime())
+		return -EPERM;
+	xnet = xenoid_statfs_net_state();
+	if (!xnet || !READ_ONCE(xnet->scope_registered))
+		return -ENODEV;
+	if (!value || sscanf(value, "%u:%u %c", &maj, &min, &extra) != 2 || !maj)
+		return -EINVAL;
+	WRITE_ONCE(xnet->data_dev_major, maj);
+	WRITE_ONCE(xnet->data_dev_minor, min);
+	return 0;
+}
+
+static int data_block_dev_get(char *buffer, const struct kernel_param *kp)
+{
+	struct xenoid_statfs_net *xnet;
+	u32 maj = 0, min = 0;
+
+	(void)kp;
+	xnet = xenoid_statfs_net_state();
+	if (xnet) {
+		maj = READ_ONCE(xnet->data_dev_major);
+		min = READ_ONCE(xnet->data_dev_minor);
+	}
+	return scnprintf(buffer, PAGE_SIZE, "%u:%u", maj, min);
+}
+
+static const struct kernel_param_ops data_block_dev_ops = {
+	.set = data_block_dev_set,
+	.get = data_block_dev_get,
+};
+module_param_cb(data_block_dev, &data_block_dev_ops, NULL, 0600);
+MODULE_PARM_DESC(data_block_dev,
+		 "Per-network-namespace /data backing block device major:minor");
 static void unregister_statfs_pernet(void)
 {
 	if (!xenoid_statfs_pernet_registered)
@@ -430,27 +459,14 @@ struct statfs_ctx {
 
 static bool dentry_is_android_data(const struct dentry *dentry)
 {
-	const struct dentry *cursor = dentry;
 	const struct super_block *sb = dentry ? dentry->d_sb : NULL;
+	struct xenoid_statfs_net *xnet = xenoid_statfs_net_state();
 
-	/*
-	 * The Android runtime's writable ext4 mounts all come from its userdata
-	 * volume. Raven exposes that volume as F2FS. The optimized vfs_statfs
-	 * clone receives only the vfsmount root, so the writable superblock is
-	 * the stable identity for direct /data and its bind mounts.
-	 */
-	if (sb && READ_ONCE(sb->s_magic) == EXT4_SUPER_MAGIC && !sb_rdonly(sb))
-		return true;
-	while (cursor) {
-		if (cursor->d_name.len == 4 &&
-		    !memcmp(cursor->d_name.name, "data", 4) &&
-		    cursor->d_parent == cursor->d_sb->s_root)
-			return true;
-		if (cursor == cursor->d_parent || cursor == cursor->d_sb->s_root)
-			break;
-		cursor = cursor->d_parent;
-	}
-	return false;
+	if (!sb || READ_ONCE(sb->s_magic) != EXT4_SUPER_MAGIC || !xnet)
+		return false;
+	return sb->s_dev != 0 &&
+	       sb->s_dev == MKDEV(READ_ONCE(xnet->data_dev_major),
+				  READ_ONCE(xnet->data_dev_minor));
 }
 
 /*
@@ -511,21 +527,140 @@ static void shape_data_statfs(struct kstatfs *buf)
 }
 
 static bool statfs_cloned_abi;
+static bool statfs_dentry_wrapper;
 static bool statfs_needs_clone_success;
+
+#define XENOID_STATFS_WRAP_SLOTS 128
+
+struct statfs_wrap_slot {
+	struct task_struct *task;
+	struct kstatfs *buf;
+	bool in_use;
+	bool shaped;
+};
+
+struct statfs_wrap_ctx {
+	struct kstatfs *buf;
+	int slot;
+};
+
+static DEFINE_SPINLOCK(statfs_wrap_lock);
+static struct statfs_wrap_slot statfs_wrap_slots[XENOID_STATFS_WRAP_SLOTS];
+
+static int statfs_wrap_alloc(struct task_struct *task, struct kstatfs *buf)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&statfs_wrap_lock, flags);
+	for (i = 0; i < XENOID_STATFS_WRAP_SLOTS; i++) {
+		if (!statfs_wrap_slots[i].in_use) {
+			statfs_wrap_slots[i].in_use = true;
+			statfs_wrap_slots[i].shaped = false;
+			statfs_wrap_slots[i].task = task;
+			statfs_wrap_slots[i].buf = buf;
+			spin_unlock_irqrestore(&statfs_wrap_lock, flags);
+			return i;
+		}
+	}
+	spin_unlock_irqrestore(&statfs_wrap_lock, flags);
+	return -1;
+}
+
+static void statfs_wrap_mark_shaped(struct task_struct *task, struct kstatfs *buf)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&statfs_wrap_lock, flags);
+	for (i = 0; i < XENOID_STATFS_WRAP_SLOTS; i++) {
+		if (statfs_wrap_slots[i].in_use &&
+		    statfs_wrap_slots[i].task == task &&
+		    statfs_wrap_slots[i].buf == buf) {
+			statfs_wrap_slots[i].shaped = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&statfs_wrap_lock, flags);
+}
+
+static bool statfs_wrap_release(int slot)
+{
+	unsigned long flags;
+	bool shaped = false;
+
+	if (slot < 0 || slot >= XENOID_STATFS_WRAP_SLOTS)
+		return false;
+	spin_lock_irqsave(&statfs_wrap_lock, flags);
+	shaped = statfs_wrap_slots[slot].shaped;
+	statfs_wrap_slots[slot].in_use = false;
+	statfs_wrap_slots[slot].shaped = false;
+	statfs_wrap_slots[slot].task = NULL;
+	statfs_wrap_slots[slot].buf = NULL;
+	spin_unlock_irqrestore(&statfs_wrap_lock, flags);
+	return shaped;
+}
+
+static int statfs_wrap_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct statfs_wrap_ctx *ctx = (void *)ri->data;
+	struct kstatfs *buf = (struct kstatfs *)regs->regs[1];
+	int slot;
+
+	if (!current_is_xenoid_android_app() || !buf)
+		return 1;
+	slot = statfs_wrap_alloc(current, buf);
+	if (slot < 0)
+		return 1;
+	ctx->buf = buf;
+	ctx->slot = slot;
+	return 0;
+}
+
+static int statfs_wrap_post(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct statfs_wrap_ctx *ctx = (void *)ri->data;
+	bool shaped = statfs_wrap_release(ctx->slot);
+
+	if (shaped && ctx->buf && (long)regs_return_value(regs) == 0)
+		WRITE_ONCE(ctx->buf->f_flags, XENOID_DATA_STATFS_FLAGS);
+	return 0;
+}
+
+static struct kretprobe user_statfs_kp = {
+	.handler = statfs_wrap_post,
+	.entry_handler = statfs_wrap_pre,
+	.data_size = sizeof(struct statfs_wrap_ctx),
+	.kp = { .symbol_name = "user_statfs" },
+	.maxactive = 64,
+};
+
+static struct kretprobe fd_statfs_kp = {
+	.handler = statfs_wrap_post,
+	.entry_handler = statfs_wrap_pre,
+	.data_size = sizeof(struct statfs_wrap_ctx),
+	.kp = { .symbol_name = "fd_statfs" },
+	.maxactive = 64,
+};
 
 static int statfs_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct statfs_ctx *ctx = (void *)ri->data;
 	const struct dentry *dentry;
+	if (!current_is_xenoid_android_app())
+		return 1;
 
 	ctx->buf = (struct kstatfs *)regs->regs[1];
-	if (statfs_cloned_abi)
-		dentry = ((const struct vfsmount *)regs->regs[0])->mnt_root;
-	else
-		dentry = ((const struct path *)regs->regs[0])->dentry;
-	ctx->shape = current_is_android_app() &&
-		current_net_is_xenoid_android_runtime() &&
-		dentry_is_android_data(dentry);
+	if (statfs_dentry_wrapper) {
+		dentry = (const struct dentry *)regs->regs[0];
+	} else if (statfs_cloned_abi) {
+		const struct vfsmount *mnt = (const struct vfsmount *)regs->regs[0];
+		dentry = mnt ? mnt->mnt_root : NULL;
+	} else {
+		const struct path *path = (const struct path *)regs->regs[0];
+		dentry = path ? path->dentry : NULL;
+	}
+	ctx->shape = dentry_is_android_data(dentry);
 	return 0;
 }
 
@@ -537,12 +672,22 @@ static int statfs_post(struct kretprobe_instance *ri, struct pt_regs *regs)
 	    (statfs_needs_clone_success && (long)regs_return_value(regs) != 0))
 		return 0;
 	shape_data_statfs(ctx->buf);
+	if (statfs_dentry_wrapper)
+		statfs_wrap_mark_shaped(current, ctx->buf);
 	return 0;
 }
 
 static char statfs_symbol[128] = "vfs_statfs";
 module_param_string(statfs_symbol, statfs_symbol, sizeof(statfs_symbol), 0444);
 MODULE_PARM_DESC(statfs_symbol, "Resolved vfs_statfs implementation symbol");
+
+static char statfs_abi[32];
+module_param_string(statfs_abi, statfs_abi, sizeof(statfs_abi), 0444);
+MODULE_PARM_DESC(statfs_abi, "Verified vfs_statfs argument and return layout (BTF or header-verified canonical)");
+
+static char active_probes[256] = "security_netlink_send binder_transaction vfs_statfs iterate_dir meminfo_proc_show show_interrupts int_seq_next show_softirqs diskstats_show";
+module_param_string(active_probes, active_probes, sizeof(active_probes), 0444);
+MODULE_PARM_DESC(active_probes, "Actual attached kretprobe inventory");
 
 static char deployment_digest[65];
 module_param_string(deployment_digest, deployment_digest,
@@ -582,310 +727,6 @@ static struct kretprobe statfs_kp = {
 	.data_size = sizeof(struct statfs_ctx),
 	.kp = { .symbol_name = statfs_symbol },
 	.maxactive = 32,
-};
-
-struct affinity_ctx {
-	struct cpumask *mask;
-	bool shape;
-};
-
-static int affinity_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct affinity_ctx *ctx = (void *)ri->data;
-
-	ctx->mask = (struct cpumask *)regs->regs[1];
-	ctx->shape = current_is_android_app() &&
-		     current_net_is_xenoid_android_runtime();
-	return 0;
-}
-
-static int affinity_post(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct affinity_ctx *ctx = (void *)ri->data;
-	int cpu;
-
-	if (!ctx->shape || !ctx->mask || (long)regs_return_value(regs) != 0)
-		return 0;
-	cpumask_clear(ctx->mask);
-	for (cpu = 0; cpu < 8 && cpu < nr_cpu_ids; cpu++)
-		cpumask_set_cpu(cpu, ctx->mask);
-	return 0;
-}
-
-static struct kretprobe affinity_kp = {
-	.handler = affinity_post,
-	.entry_handler = affinity_pre,
-	.data_size = sizeof(struct affinity_ctx),
-	.kp = { .symbol_name = "sched_getaffinity" },
-	.maxactive = 32,
-};
-
-static bool path_hidden(const char *path)
-{
-    if (!path) return false;
-    /* Privileged side (system/shell/root: our daemon, PackageManager scans,
-       adbd tooling) and unrelated namespaces always see real paths;
-       unprivileged runtime apps get -ENOENT. */
-    if (!current_is_xenoid_android_app()) return false;
-    /* Stock Android policy keeps the adbd control socket outside app domains. */
-    if (!strcmp(path, "/dev/socket/adbd"))
-        return true;
-    return path_has_dotdot_component(path) || str_has_any(path, path_markers);
-}
-
-/* Stock sepolicy grants no application domain any selinuxfs access, so
- * opening a control node already fails with -EACCES via the shared eBPF
- * policy. Reads of the node metadata (stat and friends) must fail the same
- * way or a behavioral probe can tell the control plane is fake. */
-static bool path_selinux_control(const char *path)
-{
-    if (!path) return false;
-    if (!current_is_xenoid_android_app()) return false;
-    return strstr(path, "/sys/fs/selinux/") != NULL;
-}
-
-/* Stock sepolicy leaves isolated_app with no grant at all on non-pid procfs
- * files: not just open/read (neverallow) but even getattr, so stat() on
- * /proc/version and friends fails with -EACCES for sandboxed processes.
- * Per-pid entries keep their owner-domain labels and stay reachable. */
-static bool path_denied_isolated_proc(const char *path)
-{
-    const char *rest;
-
-    if (!path || strncmp(path, "/proc/", 6))
-        return false;
-    if (!current_is_isolated_android_app())
-        return false;
-    rest = path + 6;
-    if (!strncmp(rest, "self", 4) || !strncmp(rest, "thread-self", 11))
-        return false;
-    if (*rest >= '0' && *rest <= '9')
-        return false;
-    return true;
-}
-
-
-/* ------------------------------------------------------------------ */
-/* Per-task filename stash for stat/access blocking                    */
-/* ------------------------------------------------------------------ */
-#define STASH_SIZE 64
-struct path_stash {
-    struct task_struct *task;
-    long veto;
-    char path[256];
-};
-static struct path_stash stash[STASH_SIZE];
-static DEFINE_SPINLOCK(stash_lock);
-
-static void stash_put(const char __user *upath)
-{
-    unsigned long flags;
-    int i;
-    char buf[256];
-    long n;
-    long veto;
-    if (!upath) return;
-    n = strncpy_from_user(buf, upath, sizeof(buf) - 1);
-    if (n <= 0) return;
-    buf[sizeof(buf) - 1] = 0;
-    if (path_selinux_control(buf))
-        veto = -EACCES;
-    else if (path_hidden(buf))
-        veto = -ENOENT;
-    else
-        return;
-    spin_lock_irqsave(&stash_lock, flags);
-    for (i = 0; i < STASH_SIZE; i++) {
-        if (stash[i].task == current || stash[i].task == NULL) {
-            stash[i].task = current;
-            stash[i].veto = veto;
-            strscpy(stash[i].path, buf, sizeof(stash[i].path));
-            spin_unlock_irqrestore(&stash_lock, flags);
-            return;
-        }
-    }
-    spin_unlock_irqrestore(&stash_lock, flags);
-}
-
-/* Stock sepolicy grants every domain getattr on selinuxfs files and search on
- * the directory; only read/write is denied to apps. The stat family must
- * therefore succeed while open and access(R_OK) fail with -EACCES. */
-static void stash_put_kind(const char __user *upath, bool allow_selinux_getattr,
-			   bool allow_isolated_proc_existence)
-{
-    unsigned long flags;
-    int i;
-    char buf[256];
-    long n;
-    long veto;
-    if (!upath) return;
-    n = strncpy_from_user(buf, upath, sizeof(buf) - 1);
-    if (n <= 0) return;
-    buf[sizeof(buf) - 1] = 0;
-    if (path_selinux_control(buf)) {
-        if (allow_selinux_getattr)
-            return;
-        veto = -EACCES;
-    } else if (path_denied_isolated_proc(buf) && !allow_isolated_proc_existence) {
-        veto = -EACCES;
-    } else if (path_hidden(buf)) {
-        veto = -ENOENT;
-    } else {
-        return;
-    }
-    spin_lock_irqsave(&stash_lock, flags);
-    for (i = 0; i < STASH_SIZE; i++) {
-        if (stash[i].task == current || stash[i].task == NULL) {
-            stash[i].task = current;
-            stash[i].veto = veto;
-            strscpy(stash[i].path, buf, sizeof(stash[i].path));
-            spin_unlock_irqrestore(&stash_lock, flags);
-            return;
-        }
-    }
-    spin_unlock_irqrestore(&stash_lock, flags);
-}
-
-static long stash_take(void)
-{
-    unsigned long flags;
-    int i;
-    long veto = 0;
-    spin_lock_irqsave(&stash_lock, flags);
-    for (i = 0; i < STASH_SIZE; i++) {
-        if (stash[i].task == current) {
-            veto = stash[i].veto;
-            stash[i].task = NULL;
-            stash[i].veto = 0;
-            stash[i].path[0] = 0;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&stash_lock, flags);
-    return veto;
-}
-
-
-
-/* ------------------------------------------------------------------ */
-/* kprobe: open/openat post — close fd and return -ENOENT for hidden   */
-/* ------------------------------------------------------------------ */
-static int open_post_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    long retval = regs_return_value(regs);
-    struct file *f;
-    char *buf, *path;
-    bool hidden;
-
-
-    if (retval < 0) return 0;
-    f = fget((unsigned int)retval);
-    if (!f) return 0;
-    buf = kmalloc(512, GFP_ATOMIC);
-    if (buf) {
-        path = d_path(&f->f_path, buf, 512);
-        if (!IS_ERR(path)) {
-            /* isolated_app gets no grant on non-pid procfs files (stock). */
-            if (path_denied_isolated_proc(path)) {
-                fput(f);
-                close_fd((unsigned int)retval);
-                regs_set_return_value(regs, -EACCES);
-                kfree(buf);
-                return 0;
-            }
-            hidden = strncmp(path, "/memfd:", 7) && path_hidden(path);
-            if (hidden) {
-                fput(f);
-                close_fd((unsigned int)retval);
-                regs_set_return_value(regs, -ENOENT);
-                kfree(buf);
-                return 0;
-            }
-        }
-        kfree(buf);
-    }
-    fput(f);
-    return 0;
-}
-
-static struct kretprobe open_kp = {
-    .handler = open_post_handler,
-    .kp = { .symbol_name = "do_sys_openat2" },
-    .maxactive = 32,
-};
-
-
-/* ------------------------------------------------------------------ */
-/* kprobe: stat/access — stash filename in pre, veto in post           */
-/* ------------------------------------------------------------------ */
-static int stat_pre_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct pt_regs *sr = (struct pt_regs *)regs->regs[0];
-    const char __user *upath = sr ? (const char __user *)sr->regs[1] : NULL;
-    /* stat/statx = getattr: selinuxfs getattr is allowed on stock, but
-     * isolated_app has no grant on non-pid procfs files at all. */
-    stash_put_kind(upath, true, false);
-    return 0;
-}
-static int access_pre_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct pt_regs *sr = (struct pt_regs *)regs->regs[0];
-    const char __user *upath = sr ? (const char __user *)sr->regs[1] : NULL;
-    long mode = sr ? (long)sr->regs[2] : 0;
-    /* access(F_OK) is a lookup-only existence check: allowed on stock even for
-     * isolated_app on denied-node types. access(R_OK) on a selinuxfs node is
-     * a read-permission probe: denied. */
-    if (mode == 0)
-        stash_put_kind(upath, true, true);
-    else
-        stash_put_kind(upath, false, false);
-    return 0;
-}
-static int stat_post_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    long veto = stash_take();
-    if (veto)
-        regs_set_return_value(regs, veto);
-    return 0;
-}
-static struct kretprobe stat_kp = {
-    .handler = stat_post_handler,
-    .entry_handler = stat_pre_handler,
-    .kp = { .symbol_name = "__arm64_sys_newfstatat" },
-    .maxactive = 32,
-};
-static struct kretprobe statx_kp = {
-    .handler = stat_post_handler,
-    .entry_handler = stat_pre_handler,
-    .kp = { .symbol_name = "__arm64_sys_statx" },
-    .maxactive = 32,
-};
-static struct kretprobe access_kp = {
-    .handler = stat_post_handler,
-    .entry_handler = access_pre_handler,
-    .kp = { .symbol_name = "__arm64_sys_faccessat2" },
-    .maxactive = 32,
-};
-static struct kretprobe faccessat_kp = {
-    .handler = stat_post_handler,
-    .entry_handler = access_pre_handler,
-    .kp = { .symbol_name = "__arm64_sys_faccessat" },
-    .maxactive = 32,
-};
-
-/* Keep filename-backed filesystem probes consistent across the syscall family. */
-static int unlinkat_pre_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct pt_regs *sr = (struct pt_regs *)regs->regs[0];
-    const char __user *upath = sr ? (const char __user *)sr->regs[1] : NULL;
-    stash_put_kind(upath, false, false);
-    return 0;
-}
-static struct kretprobe unlinkat_kp = {
-    .handler = stat_post_handler,
-    .entry_handler = unlinkat_pre_handler,
-    .kp = { .symbol_name = "__arm64_sys_unlinkat" },
-    .maxactive = 32,
 };
 
 /* Wrap directory production, never the filled user buffer. The callback is
@@ -1102,23 +943,6 @@ static size_t normalize_art_boot_memfd(char *record, size_t len)
 }
 
 
-/* Keep Android linker text mappings consistent with executable ELF
- * permissions without changing mapped bytes. */
-static void normalize_linker_text_perm(char *buf, size_t len)
-{
-    size_t i;
-
-    if (!bounded_has(buf, len, "/apex/com.android.runtime/bin/linker64"))
-        return;
-    for (i = 0; i + 4 <= len; i++) {
-        if (!memcmp(buf + i, "rwxp", 4)) {
-            buf[i + 1] = '-';
-            return;
-        }
-    }
-}
-
-
 static int maps_seq_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
     struct maps_seq_ctx *ctx = (void *)ri->data;
@@ -1146,76 +970,10 @@ static int maps_seq_post(struct kretprobe_instance *ri, struct pt_regs *regs)
         seq->count = ctx->count;
         return 0;
     }
-    normalize_linker_text_perm(record, record_len);
     record_len = normalize_art_boot_memfd(record, record_len);
     seq->count = ctx->count + record_len;
     return 0;
 }
-struct status_seq_ctx {
-    struct seq_file *seq;
-    size_t count;
-    kuid_t target_uid;
-};
-
-static int status_seq_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct status_seq_ctx *ctx = (void *)ri->data;
-    struct task_struct *task = (struct task_struct *)regs->regs[3];
-
-    ctx->seq = (struct seq_file *)regs->regs[0];
-    ctx->count = ctx->seq ? ctx->seq->count : 0;
-    ctx->target_uid = task ? task_uid(task) : GLOBAL_ROOT_UID;
-    return 0;
-}
-
-/* Stock Android clears supplementary groups and sets no_new_privs for
- * isolated processes. Container runtimes must report the same state to
- * readers of /proc/<pid>/status. */
-static int status_seq_post(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct status_seq_ctx *ctx = (void *)ri->data;
-    struct seq_file *seq = ctx->seq;
-    char *record, *groups, *groups_end, *nnp;
-    size_t len, tail;
-    uid_t appid;
-
-    if (!seq || !seq->buf || seq->count <= ctx->count)
-        return 0;
-    if (!current_net_is_xenoid_android_runtime())
-        return 0;
-    appid = from_kuid_munged(current_user_ns(), ctx->target_uid) % 100000;
-    if (appid < 90000 || appid >= 100000)
-        return 0;
-
-    record = seq->buf + ctx->count;
-    len = seq->count - ctx->count;
-
-    nnp = bounded_find(record, len, "NoNewPrivs:\t0\n");
-    if (nnp)
-        nnp[sizeof("NoNewPrivs:\t") - 1] = '1';
-
-    groups = bounded_find(record, len, "Groups:\t");
-    if (groups) {
-        groups_end = memchr(groups, '\n', record + len - groups);
-        if (groups_end) {
-            groups += sizeof("Groups:\t") - 1;
-            tail = (record + len) - (groups_end + 1);
-            if (groups_end > groups)
-                memmove(groups, groups_end, tail + 1);
-            seq->count = ctx->count + (len - (groups_end - groups));
-        }
-    }
-    return 0;
-}
-
-static struct kretprobe status_seq_kp = {
-    .handler = status_seq_post,
-    .entry_handler = status_seq_pre,
-    .data_size = sizeof(struct status_seq_ctx),
-    .kp = { .symbol_name = "proc_pid_status" },
-    .maxactive = 32,
-};
-
 
 static struct kretprobe maps_seq_kp = {
     .handler = maps_seq_post,
@@ -1248,31 +1006,83 @@ static struct kretprobe smaps_seq_kp = {
 #define XENOID_DATA_SUPER_OPTIONS \
     "rw," XENOID_DATA_F2FS_OPTIONS
 
+static bool dentry_name_matches(const struct dentry *dentry, const char *name);
+
+struct mount_seq_ctx {
+    struct seq_file *seq;
+    size_t count;
+    bool is_data;
+    bool hide_overlay;
+};
+
+static bool mnt_root_is_internal_overlay(struct vfsmount *mnt)
+{
+    struct dentry *cur;
+    struct super_block *sb;
+    int depth;
+
+    if (!mnt || !mnt->mnt_root)
+        return false;
+    cur = mnt->mnt_root;
+    sb = cur->d_sb;
+    /* Internal staging binds of loop0/loop1 stat/inflight over the projected
+     * /sys/devices/virtual/block/sda entries must not appear as loop devices
+     * in application-visible mountinfo/mounts/mountstats. */
+    if (sb && sb->s_type && !strcmp(sb->s_type->name, "sysfs")) {
+        struct dentry *parent;
+
+        if (!strcmp(cur->d_name.name, "stat") ||
+            !strcmp(cur->d_name.name, "inflight")) {
+            parent = cur->d_parent;
+            if (parent && !strncmp(parent->d_name.name, "loop", 4))
+                return true;
+        }
+    }
+    for (depth = 0; depth < 8 && cur; depth++) {
+        if (dentry_name_matches(cur, "overlay.d") ||
+            dentry_name_matches(cur, "persist_staging") ||
+            dentry_name_matches(cur, "xenoid") ||
+            dentry_name_matches(cur, ".core"))
+            return true;
+        if (cur == cur->d_parent || cur == cur->d_sb->s_root)
+            break;
+        cur = cur->d_parent;
+    }
+    return false;
+}
+
 static int mount_seq_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-    struct maps_seq_ctx *ctx = (void *)ri->data;
+    struct mount_seq_ctx *ctx = (void *)ri->data;
     struct seq_file *seq = (struct seq_file *)regs->regs[0];
+    struct vfsmount *mnt = (struct vfsmount *)regs->regs[1];
 
-    if (!current_is_android_app() || !current_net_is_xenoid_android_runtime() ||
-        !seq)
+    /* Like statfs, maintenance sees the real ext4 backing filesystem. */
+    if (!current_is_xenoid_android_app() || !seq)
         return 1;
     ctx->seq = seq;
     ctx->count = seq->count;
+    ctx->hide_overlay = mnt_root_is_internal_overlay(mnt);
+    ctx->is_data = !ctx->hide_overlay && mnt && dentry_is_android_data(mnt->mnt_root);
     return 0;
 }
 
-static bool mount_seq_record(struct maps_seq_ctx *ctx, struct seq_file **seq_out,
-                             char **record_out, size_t *record_len_out)
+static bool mount_seq_record(struct mount_seq_ctx *ctx, struct pt_regs *regs,
+                             struct seq_file **seq_out, char **record_out,
+                             size_t *record_len_out)
 {
     struct seq_file *seq = ctx->seq;
     char *record;
     size_t record_len;
 
-    if (!seq || !seq->buf || seq->count <= ctx->count)
+    /* Keep SEQ_SKIP, errors and seq_file's buffer-growth retry intact. */
+    if ((int)regs_return_value(regs) != 0 || !seq->buf ||
+        seq_has_overflowed(seq) || seq->count <= ctx->count)
         return false;
     record = seq->buf + ctx->count;
     record_len = seq->count - ctx->count;
-    if (bounded_has(record, record_len, " /overlay.d/") ||
+    if (ctx->hide_overlay ||
+        bounded_has(record, record_len, " /overlay.d/") ||
         bounded_has(record, record_len, " /mnt/vendor/persist_staging") ||
         bounded_has(record, record_len, " /xenoid") ||
         bounded_has(record, record_len, " /data/system/.core/")) {
@@ -1339,7 +1149,7 @@ static bool vfsmnt_record_is_data(const char *record, size_t record_len)
 static int mountinfo_seq_post(struct kretprobe_instance *ri,
                               struct pt_regs *regs)
 {
-    struct maps_seq_ctx *ctx = (void *)ri->data;
+    struct mount_seq_ctx *ctx = (void *)ri->data;
     struct seq_file *seq;
     char *record;
     size_t record_len;
@@ -1348,10 +1158,9 @@ static int mountinfo_seq_post(struct kretprobe_instance *ri,
     u32 dev_major;
     u32 dev_minor;
 
-    (void)regs;
-    if (!mount_seq_record(ctx, &seq, &record, &record_len))
+    if (!mount_seq_record(ctx, regs, &seq, &record, &record_len))
         return 0;
-    if (!bounded_has(record, record_len, " / /data ") ||
+    if (!ctx->is_data || !bounded_has(record, record_len, " / /data ") ||
         !parse_mountinfo_identity(record, record_len, &mount_id, &parent_id,
                                   &dev_major, &dev_minor))
         return 0;
@@ -1366,14 +1175,13 @@ static int mountinfo_seq_post(struct kretprobe_instance *ri,
 
 static int mounts_seq_post(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-    struct maps_seq_ctx *ctx = (void *)ri->data;
+    struct mount_seq_ctx *ctx = (void *)ri->data;
     struct seq_file *seq;
     char *record;
     size_t record_len;
 
-    (void)regs;
-    if (!mount_seq_record(ctx, &seq, &record, &record_len) ||
-        !vfsmnt_record_is_data(record, record_len))
+    if (!mount_seq_record(ctx, regs, &seq, &record, &record_len) ||
+        !ctx->is_data || !vfsmnt_record_is_data(record, record_len))
         return 0;
     seq->count = ctx->count;
     seq_printf(seq, XENOID_DATA_MOUNT_SOURCE " /data f2fs "
@@ -1382,18 +1190,16 @@ static int mounts_seq_post(struct kretprobe_instance *ri, struct pt_regs *regs)
     return 0;
 }
 
-
 static int mountstats_seq_post(struct kretprobe_instance *ri,
                                struct pt_regs *regs)
 {
-    struct maps_seq_ctx *ctx = (void *)ri->data;
+    struct mount_seq_ctx *ctx = (void *)ri->data;
     struct seq_file *seq;
     char *record;
     size_t record_len;
 
-    (void)regs;
-    if (!mount_seq_record(ctx, &seq, &record, &record_len) ||
-        !bounded_has(record, record_len, " mounted on /data "))
+    if (!mount_seq_record(ctx, regs, &seq, &record, &record_len) ||
+        !ctx->is_data || !bounded_has(record, record_len, " mounted on /data "))
         return 0;
     seq->count = ctx->count;
     seq_printf(seq, "device " XENOID_DATA_MOUNT_SOURCE
@@ -1404,7 +1210,7 @@ static int mountstats_seq_post(struct kretprobe_instance *ri,
 static struct kretprobe mountinfo_seq_kp = {
     .handler = mountinfo_seq_post,
     .entry_handler = mount_seq_pre,
-    .data_size = sizeof(struct maps_seq_ctx),
+    .data_size = sizeof(struct mount_seq_ctx),
     .kp = { .symbol_name = "show_mountinfo" },
     .maxactive = 64,
 };
@@ -1412,7 +1218,7 @@ static struct kretprobe mountinfo_seq_kp = {
 static struct kretprobe mounts_seq_kp = {
     .handler = mounts_seq_post,
     .entry_handler = mount_seq_pre,
-    .data_size = sizeof(struct maps_seq_ctx),
+    .data_size = sizeof(struct mount_seq_ctx),
     .kp = { .symbol_name = "show_vfsmnt" },
     .maxactive = 64,
 };
@@ -1420,50 +1226,78 @@ static struct kretprobe mounts_seq_kp = {
 static struct kretprobe mountstats_seq_kp = {
     .handler = mountstats_seq_post,
     .entry_handler = mount_seq_pre,
-    .data_size = sizeof(struct maps_seq_ctx),
+    .data_size = sizeof(struct mount_seq_ctx),
     .kp = { .symbol_name = "show_vfsstat" },
     .maxactive = 64,
 };
 
-
-/* Capture readlinkat paths at entry and apply path policy at return.
- * Do not inspect or suppress anonymous-fd targets: those are process-owned
- * capabilities, not hidden filesystem paths, and explicit Frida inspection
- * injects through /proc/self/fd/N. */
-struct readlink_saved_args {
-    int hide_path;
-};
-static int readlink_pre_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+/* Live /proc/diskstats scoping: expose only this runtime's backing /data block
+ * device as "sda" with real kernel I/O counters, hiding host/sibling disks. */
+static int diskstats_seq_post(struct kretprobe_instance *ri,
+                              struct pt_regs *regs)
 {
-    struct readlink_saved_args *saved = (struct readlink_saved_args *)ri->data;
-    struct pt_regs *sr = (struct pt_regs *)regs->regs[0];
-    const char __user *upath = sr ? (const char __user *)sr->regs[1] : NULL;
-    char path[128];
+    struct maps_seq_ctx *ctx = (void *)ri->data;
+    struct seq_file *seq = ctx->seq;
+    struct xenoid_statfs_net *xnet;
+    char *record, *end, *p, *name_start, *name_end;
+    u32 want_maj, want_min, rec_maj, rec_min;
+    size_t old_len, tail;
 
-    saved->hide_path = 0;
-    if (!upath)
+    (void)regs;
+    if (!seq || !seq->buf || seq->count <= ctx->count)
         return 0;
-    memset(path, 0, sizeof(path));
-    if (strncpy_from_user(path, upath, sizeof(path) - 1) <= 0)
+    xnet = xenoid_statfs_net_state();
+    if (!xnet)
         return 0;
-    if (path_hidden(path))
-        saved->hide_path = 1;
+    want_maj = READ_ONCE(xnet->data_dev_major);
+    want_min = READ_ONCE(xnet->data_dev_minor);
+    if (!want_maj)
+        return 0;
+
+    record = seq->buf + ctx->count;
+    end = seq->buf + seq->count;
+    p = record;
+    while (p < end && *p == ' ')
+        p++;
+    if (!parse_mount_uint((const char **)&p, end, &rec_maj))
+        goto drop;
+    while (p < end && *p == ' ')
+        p++;
+    if (!parse_mount_uint((const char **)&p, end, &rec_min))
+        goto drop;
+    if (rec_maj != want_maj || rec_min != want_min)
+        goto drop;
+    while (p < end && *p == ' ')
+        p++;
+    name_start = p;
+    while (p < end && *p != ' ' && *p != '\n')
+        p++;
+    name_end = p;
+    old_len = (size_t)(name_end - name_start);
+    if (old_len == 0)
+        return 0;
+    if (old_len >= 3) {
+        tail = (size_t)(end - name_end);
+        memcpy(name_start, "sda", 3);
+        if (old_len > 3) {
+            memmove(name_start + 3, name_end, tail);
+            seq->count -= (old_len - 3);
+        }
+    }
+    return 0;
+drop:
+    seq->count = ctx->count;
     return 0;
 }
-static int readlink_post_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-    struct readlink_saved_args *saved = (struct readlink_saved_args *)ri->data;
-    if (saved->hide_path)
-        regs_set_return_value(regs, -ENOENT);
-    return 0;
-}
-static struct kretprobe readlink_kp = {
-    .handler = readlink_post_handler,
-    .entry_handler = readlink_pre_handler,
-    .kp = { .symbol_name = "__arm64_sys_readlinkat" },
-    .data_size = sizeof(struct readlink_saved_args),
-    .maxactive = 32,
+
+static struct kretprobe diskstats_seq_kp = {
+    .handler = diskstats_seq_post,
+    .entry_handler = telemetry_seq_pre,
+    .data_size = sizeof(struct maps_seq_ctx),
+    .kp = { .symbol_name = "diskstats_show" },
+    .maxactive = 64,
 };
+
 
 
 
@@ -1999,69 +1833,6 @@ static struct kretprobe tiocsti_kp = {
 	.maxactive = 32,
 };
 
-/* Android's SELinux policy prevents isolated processes from creating network
- * sockets. The generic Linux kernel permits them, so normalize successful
- * socket creation at the LSM hook that owns the decision. Unix-domain sockets
- * remain available for Binder and local IPC; kernel-originated sockets and
- * pre-existing LSM errors are unchanged. */
-struct socket_create_ctx { bool deny; };
-static int socket_create_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct socket_create_ctx *c = (void *)ri->data;
-	int family = (int)regs->regs[0];
-	int kern = (int)regs->regs[3];
-
-	c->deny = !kern && family != AF_UNIX &&
-		  current_is_isolated_android_app() &&
-		  current_net_is_xenoid_android_runtime();
-	return 0;
-}
-static int socket_create_post(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct socket_create_ctx *c = (void *)ri->data;
-
-	if (c->deny && (long)regs_return_value(regs) == 0)
-		regs_set_return_value(regs, -EACCES);
-	return 0;
-}
-static struct kretprobe socket_create_kp = {
-	.handler = socket_create_post,
-	.entry_handler = socket_create_pre,
-	.data_size = sizeof(struct socket_create_ctx),
-	.kp = { .symbol_name = "security_socket_create" },
-	.maxactive = 32,
-};
-
-/* Android isolates untrusted services from ptrace even when both tasks share
- * the same isolated UID. Enforce that domain boundary at the LSM decision
- * point so libc and direct-syscall callers observe the same result. */
-struct ptrace_access_ctx { bool deny; };
-static int ptrace_access_pre(struct kretprobe_instance *ri,
-			     struct pt_regs *regs)
-{
-	struct ptrace_access_ctx *c = (void *)ri->data;
-
-	c->deny = current_is_isolated_android_app() &&
-		  current_net_is_xenoid_android_runtime();
-	return 0;
-}
-static int ptrace_access_post(struct kretprobe_instance *ri,
-			      struct pt_regs *regs)
-{
-	struct ptrace_access_ctx *c = (void *)ri->data;
-
-	if (c->deny && (long)regs_return_value(regs) == 0)
-		regs_set_return_value(regs, -EPERM);
-	return 0;
-}
-static struct kretprobe ptrace_access_kp = {
-	.handler = ptrace_access_post,
-	.entry_handler = ptrace_access_pre,
-	.data_size = sizeof(struct ptrace_access_ctx),
-	.kp = { .symbol_name = "security_ptrace_access_check" },
-	.maxactive = 32,
-};
-
 /* Ordinary apps may create route-netlink sockets, but privileged RTM_GETLINK
  * requires the Android nlmsg_readpriv permission. Deny only that message at
  * security_netlink_send(); permitted GETADDR/GETROUTE requests and privileged
@@ -2567,6 +2338,7 @@ static int xb_get_property(struct power_supply *psy, enum power_supply_property 
     case POWER_SUPPLY_PROP_VOLTAGE_NOW: val->intval = sample.voltage_mv * 1000; break;
     case POWER_SUPPLY_PROP_TEMP:        val->intval = sample.temperature_deci_c; break;
     case POWER_SUPPLY_PROP_HEALTH:      val->intval = xb_health(sample.health); break;
+    case POWER_SUPPLY_PROP_TECHNOLOGY:  val->intval = POWER_SUPPLY_TECHNOLOGY_LION; break;
     case POWER_SUPPLY_PROP_CHARGE_TYPE:
         val->intval = sample.status == 2
             ? POWER_SUPPLY_CHARGE_TYPE_STANDARD : POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
@@ -2648,20 +2420,21 @@ static struct power_supply *xb_charger_devices[ARRAY_SIZE(xb_chargers)];
 /* init / exit                                                         */
 /* ------------------------------------------------------------------ */
 static struct kretprobe *rprobes[] = {
-    &open_kp, &stat_kp, &statx_kp, &access_kp,
-    &faccessat_kp, &unlinkat_kp, &readlink_kp, &maps_seq_kp, &smaps_seq_kp,
-    &mountinfo_seq_kp, &mounts_seq_kp, &mountstats_seq_kp, &status_seq_kp,
-    &affinity_kp, &statfs_kp,
+    &maps_seq_kp, &smaps_seq_kp,
+    &mountinfo_seq_kp, &mounts_seq_kp, &mountstats_seq_kp,
+    &statfs_kp,
     &meminfo_seq_kp, &interrupts_seq_kp, &interrupts_next_kp, &softirqs_seq_kp,
-    &directory_kp,
+    &diskstats_seq_kp, &directory_kp,
 };
 static struct kretprobe *seclabel_rprobes[] = {
     &igs_kp, &vfs_xattr_kp, &aa_gpa_kp, &tiocsti_kp,
-    &socket_create_kp, &ptrace_access_kp, &netlink_send_kp,
+    &netlink_send_kp,
 };
 static unsigned int rprobes_registered;
 static unsigned int seclabel_rprobes_registered;
 static struct kretprobe *sysinfo_registered;
+static bool user_statfs_registered;
+static bool fd_statfs_registered;
 static bool binder_transaction_registered;
 static bool selinux_groups_registered;
 static bool selinux_context_registered;
@@ -2685,6 +2458,14 @@ static void unregister_protection(void)
     while (rprobes_registered > 0) {
         rprobes_registered--;
         unregister_kretprobe(rprobes[rprobes_registered]);
+    }
+    if (fd_statfs_registered) {
+        unregister_kretprobe(&fd_statfs_kp);
+        fd_statfs_registered = false;
+    }
+    if (user_statfs_registered) {
+        unregister_kretprobe(&user_statfs_kp);
+        user_statfs_registered = false;
     }
     if (sysinfo_registered) {
         unregister_kretprobe(sysinfo_registered);
@@ -2787,9 +2568,62 @@ static int __init xenoid_kmod_init(void)
         goto fail;
     }
     selinux_class_registered = true;
-    statfs_cloned_abi = strcmp(statfs_symbol, "vfs_statfs") != 0;
-    statfs_needs_clone_success =
-        !strstr(statfs_symbol, ".part.") && !strstr(statfs_symbol, ".constprop.");
+    BUILD_BUG_ON(!__builtin_types_compatible_p(
+        typeof(vfs_statfs),
+        int(const struct path *, struct kstatfs *)));
+    BUILD_BUG_ON(!__builtin_types_compatible_p(
+        typeof(user_statfs),
+        int(const char __user *, struct kstatfs *)));
+    BUILD_BUG_ON(!__builtin_types_compatible_p(
+        typeof(fd_statfs),
+        int(int, struct kstatfs *)));
+    statfs_cloned_abi = false;
+    statfs_dentry_wrapper = false;
+    statfs_needs_clone_success = false;
+    if (!strcmp(statfs_symbol, "statfs_by_dentry") &&
+        !strcmp(statfs_abi, "dentry_wrapper_int")) {
+        statfs_dentry_wrapper = true;
+        statfs_needs_clone_success = true;
+    } else if (strcmp(statfs_symbol, "vfs_statfs") == 0 ||
+               strncmp(statfs_symbol, "vfs_statfs.", 11) == 0) {
+        if (!strcmp(statfs_abi, "path_void")) {
+            statfs_cloned_abi = false;
+            statfs_needs_clone_success = false;
+        } else if (!strcmp(statfs_abi, "path_int")) {
+            statfs_cloned_abi = false;
+            statfs_needs_clone_success = true;
+        } else if (!strcmp(statfs_abi, "vfsmount_void")) {
+            statfs_cloned_abi = true;
+            statfs_needs_clone_success = false;
+        } else if (!strcmp(statfs_abi, "vfsmount_int")) {
+            statfs_cloned_abi = true;
+            statfs_needs_clone_success = true;
+        } else {
+            pr_err("xenoid_kmod: unverified vfs_statfs ABI: %s\n", statfs_abi);
+            ret = -EINVAL;
+            goto fail;
+        }
+    } else {
+        pr_err("xenoid_kmod: unsupported statfs symbol/ABI: %s (%s)\n",
+               statfs_symbol, statfs_abi);
+        ret = -EINVAL;
+        goto fail;
+    }
+
+    if (statfs_dentry_wrapper) {
+        ret = register_kretprobe(&user_statfs_kp);
+        if (ret) {
+            pr_err("xenoid_kmod: required probe user_statfs failed: %d\n", ret);
+            goto fail;
+        }
+        user_statfs_registered = true;
+        ret = register_kretprobe(&fd_statfs_kp);
+        if (ret) {
+            pr_err("xenoid_kmod: required probe fd_statfs failed: %d\n", ret);
+            goto fail;
+        }
+        fd_statfs_registered = true;
+    }
 
     for (i = 0; i < ARRAY_SIZE(rprobes); i++) {
         ret = register_kretprobe(rprobes[i]);

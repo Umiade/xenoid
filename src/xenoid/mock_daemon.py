@@ -55,11 +55,17 @@ def _strict_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _valid_control_request(path: str, method: str, body: Any, raw: str) -> bool:
     expected_method, fields = _CONTROL_REQUESTS[path]
-    if method != expected_method or not isinstance(body, dict) or set(body) != set(fields):
+    optional_fields: dict[str, str] = {}
+    if path == "/fingerprint/apply":
+        optional_fields = {"validateOnly": "boolean"}
+    if method != expected_method or not isinstance(body, dict):
         return False
-    if not fields:
+    allowed_keys = set(fields) | set(optional_fields)
+    if not set(fields).issubset(body) or not set(body).issubset(allowed_keys):
+        return False
+    if not fields and not body:
         return not raw
-    for name, kind in fields.items():
+    for name, kind in {**fields, **{k: v for k, v in optional_fields.items() if k in body}}.items():
         value = body[name]
         if kind == "integer" and (type(value) is not int or not -(1 << 31) <= value < (1 << 31)):
             return False
@@ -698,6 +704,59 @@ def _proxy_response(path: str, method: str, body: Any) -> dict[str, Any]:
 
 
 
+def _mock_valid_int(obj: Any, key: str, minimum: int, maximum: int) -> bool:
+    if not isinstance(obj, dict) or key not in obj or obj[key] is None:
+        return False
+    raw = obj[key]
+    if isinstance(raw, bool) or isinstance(raw, (dict, list)):
+        return False
+    text = str(raw)
+    if not re.fullmatch(r"-?(?:0|[1-9][0-9]*)", text):
+        return False
+    value = int(text)
+    return minimum <= value <= maximum
+
+
+def _validate_mock_fingerprint(profile: Any) -> str | None:
+    if not isinstance(profile, dict):
+        return "device_profile_schema_invalid"
+    if profile.get("schema") != "dev.xenoid.fingerprint/v1":
+        return "device_profile_schema_invalid"
+    hw = profile.get("hardware_profile")
+    if (
+        "network" in profile
+        or "locale" in profile
+        or "timezone" in profile
+        or (isinstance(hw, dict) and ("mac" in hw or "wifi_mac" in hw))
+    ):
+        return "location_identity_owned"
+    if not isinstance(profile.get("build"), dict):
+        return "build_profile_required"
+    if not isinstance(profile.get("battery"), dict):
+        return "battery_profile_required"
+    if "display" not in profile or profile["display"] is None:
+        return "display_profile_required"
+    display = profile["display"]
+    if not isinstance(display, dict):
+        return "display_profile_invalid"
+    if (
+        not _mock_valid_int(display, "width", 320, 2 * 1440)
+        or not _mock_valid_int(display, "height", 480, 2 * 3120)
+        or not _mock_valid_int(display, "densityDpi", 72, 2000)
+        or not _mock_valid_int(display, "physicalPpi", 1, 2000)
+        or not _mock_valid_int(display, "defaultRefreshRateHz", 60, 120)
+    ):
+        return "display_profile_invalid"
+    default_rr = int(str(display["defaultRefreshRateHz"]))
+    if default_rr not in (60, 120) or not _mock_valid_int(display, "peakRefreshRateHz", default_rr, 120):
+        return "display_profile_invalid"
+    if int(str(display["peakRefreshRateHz"])) not in (60, 120):
+        return "display_profile_invalid"
+    if not isinstance(profile.get("input"), dict):
+        return "input_profile_required"
+    return None
+
+
 def response(path: str, method: str, body: Any) -> dict[str, Any]:
     if path.startswith("/bootstrap/"):
         return _bootstrap_response(path, method, body)
@@ -824,6 +883,30 @@ def response(path: str, method: str, body: Any) -> dict[str, Any]:
         out["ok"] = True
         return out
     if path == "/fingerprint/apply":
+        profile = body.get("profile") if isinstance(body, dict) else None
+        if body.get("validateOnly"):
+            invalid = _validate_mock_fingerprint(profile)
+            if invalid is not None:
+                return {
+                    "ok": False,
+                    "accepted": False,
+                    "validated": False,
+                    "regenerateUnique": False,
+                    "error": "profile_field_apply_failed",
+                    "errorCode": invalid,
+                    "detail": invalid,
+                    "actions": [],
+                    "mock": True,
+                }
+            return {
+                "ok": True,
+                "validated": True,
+                "valid": True,
+                "validateOnly": True,
+                "regenerateUnique": False,
+                "actions": [],
+                "mock": True,
+            }
         STATE["fingerprint"] = body.get("profile", body) or STATE["fingerprint"]
         return {"ok": True, "accepted": True, "regenerateUnique": body.get("regenerateUnique", True), "mock": True}
     if path == "/fingerprint/set":

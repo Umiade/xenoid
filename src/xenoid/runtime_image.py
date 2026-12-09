@@ -826,7 +826,7 @@ class RuntimeImageBuilder:
         self.project_root = root
         self.docker_argv = argv
         self.docker_env = {str(key): str(value) for key, value in docker_env.items()}
-        self.artifact_builder = artifact_builder or ArtifactBuilder(root)
+        self.artifact_builder = artifact_builder or ArtifactBuilder(root, environment=self.docker_env)
         self._runner = runner
         self._engine_lock = engine_lock
         self._cache_root = root / ".xenoid" / "cache" / "runtime-images"

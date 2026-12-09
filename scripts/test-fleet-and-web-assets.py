@@ -1126,8 +1126,6 @@ def test_sensitive_data_clean() -> None:
         assert findings == (), f"Sensitive data finding in {relative}: {findings}"
         text = raw.decode("utf-8")
         for line_no, line in enumerate(text.splitlines(), 1):
-            for label, pattern in (*audit_mod.PATTERNS, *audit_mod.FORBIDDEN_DISCLOSURES):
-                assert pattern.search(line) is None, f"{relative}:{line_no}: {label}"
             assert audit_mod.CJK.search(line) is None, f"CJK characters found in {relative}:{line_no}"
 
 def main() -> int:

@@ -37,7 +37,7 @@ public class DaemonHttpServerTest {
 
         @Override public int bodyLimit(String method, String path) { return 4096; }
 
-        @Override public DaemonHttpServer.Response dispatch(String method, String path, String body) {
+        @Override public DaemonHttpServer.Response dispatch(String method, String path, String body, int rootBudgetMs) {
             calls.incrementAndGet();
             Map<String, Object> result = new LinkedHashMap<>();
             if ("/input/tap".equals(path)) {
@@ -75,9 +75,13 @@ public class DaemonHttpServerTest {
         }
 
         Reply request(String method, String path, String body) throws Exception {
+            return request(method, path, body, "");
+        }
+
+        Reply request(String method, String path, String body, String headers) throws Exception {
             byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
             return raw(method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n"
-                    + "X-Xenoid-Token: " + TOKEN + "\r\nContent-Length: " + bytes.length
+                    + "X-Xenoid-Token: " + TOKEN + "\r\n" + headers + "Content-Length: " + bytes.length
                     + "\r\n\r\n", bytes);
         }
 
@@ -149,11 +153,35 @@ public class DaemonHttpServerTest {
         Router router = new Router();
         try (Fixture fixture = new Fixture(router); Socket socket = fixture.connect()) {
             socket.getOutputStream().write(("POST /root/exec HTTP/1.1\r\nHost: localhost\r\n"
-                    + "Content-Length: 4096\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                    + "X-Xenoid-Timeout-Ms: 1000\r\nContent-Length: 4096\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
             Reply response = new Reply(socket.getInputStream());
             assertEquals(401, response.status);
             assertEquals("unauthorized", response.body.getString("errorCode"));
             assertEquals(0, router.calls.get());
+        }
+    }
+
+    @Test public void authenticatedRootBudgetAppliesToBothRoutesAndIsOptional() throws Exception {
+        AtomicInteger budget = new AtomicInteger();
+        Router router = new Router() {
+            @Override public DaemonHttpServer.Response dispatch(String method, String path, String body, int rootBudgetMs) {
+                budget.set(rootBudgetMs);
+                return super.dispatch(method, path, body, rootBudgetMs);
+            }
+        };
+        try (Fixture fixture = new Fixture(router)) {
+            for (String path : new String[]{"/root/exec", "/app/install"}) {
+                assertEquals(200, fixture.request("POST", path, "{}").status);
+                assertEquals(RootHelper.DEFAULT_EXEC_TIMEOUT_MS, budget.get());
+                assertEquals(200, fixture.request("POST", path, "{}", "X-Xenoid-Timeout-Ms: 1600\r\n").status);
+                assertTrue("Android expanded the root budget", budget.get() >= 100 && budget.get() <= 1600);
+                for (String headers : new String[]{"X-Xenoid-Timeout-Ms: 99\r\n",
+                        "X-Xenoid-Timeout-Ms: 230001\r\n", "X-Xenoid-Timeout-Ms: NaN\r\n",
+                        "X-Xenoid-Timeout-Ms: 1600\r\nx-xenoid-timeout-ms: 1700\r\n"}) {
+                    assertEquals(400, fixture.request("POST", path, "{}", headers).status);
+                }
+            }
+            assertEquals(4, router.calls.get());
         }
     }
 
@@ -199,23 +227,24 @@ public class DaemonHttpServerTest {
         CountDownLatch entered = new CountDownLatch(4);
         CountDownLatch release = new CountDownLatch(1);
         Router router = new Router() {
-            @Override public DaemonHttpServer.Response dispatch(String method, String path, String body) {
-                if (!"/health".equals(path)) {
+            @Override public DaemonHttpServer.Response dispatch(String method, String path, String body, int rootBudgetMs) {
+                if (!"/health".equals(path) && !("GET".equals(method) && "/keybox/status".equals(path))) {
                     entered.countDown();
                     try { release.await(); } catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                     }
                 }
-                return super.dispatch(method, path, body);
+                return super.dispatch(method, path, body, rootBudgetMs);
             }
         };
         ExecutorService workers = Executors.newFixedThreadPool(13);
         try (Fixture fixture = new Fixture(router)) {
             CompletionService<Reply> replies = new ExecutorCompletionService<>(workers);
-            String[] paths = {"/camera/source", "/camera/self-test/start", "/keybox/source", "/automation/run"};
+            String[] paths = {"/camera/source", "/camera/self-test/start", "/keybox/source",
+                    "/automation/run", "/keybox/status"};
             for (int index = 0; index < 13; index++) {
                 final String path = paths[index % paths.length];
-                replies.submit(() -> fixture.request("POST", path, "{}"));
+                replies.submit(() -> fixture.request("POST", path, "/keybox/status".equals(path) ? "" : "{}"));
             }
             try {
                 assertTrue("long workers did not start", entered.await(2, TimeUnit.SECONDS));
@@ -227,6 +256,7 @@ public class DaemonHttpServerTest {
                 assertEquals("daemon_busy", busy.body.getString("error"));
                 assertFalse(busy.body.getBoolean("ok"));
                 assertEquals(200, fixture.request("GET", "/health", "").status);
+                assertEquals(200, fixture.request("GET", "/keybox/status", "").status);
             } finally {
                 release.countDown();
             }
@@ -236,6 +266,46 @@ public class DaemonHttpServerTest {
                 assertEquals(200, completed.get().status);
             }
             assertEquals(200, fixture.request("POST", "/automation/run", "{}").status);
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test public void expiredQueuedRootCommandNeverDispatches() throws Exception {
+        CountDownLatch entered = new CountDownLatch(4);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch admitted = new CountDownLatch(1);
+        Router router = new Router() {
+            @Override public int bodyLimit(String method, String path) {
+                if ("/root/exec".equals(path)) admitted.countDown();
+                return super.bodyLimit(method, path);
+            }
+
+            @Override public DaemonHttpServer.Response dispatch(String method, String path, String body, int rootBudgetMs) {
+                if ("/camera/source".equals(path)) {
+                    entered.countDown();
+                    try { release.await(); } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return super.dispatch(method, path, body, rootBudgetMs);
+            }
+        };
+        ExecutorService workers = Executors.newFixedThreadPool(5);
+        try (Fixture fixture = new Fixture(router)) {
+            for (int index = 0; index < 4; index++) {
+                workers.submit(() -> fixture.request("POST", "/camera/source", "{}"));
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            Future<Reply> expired = workers.submit(() -> fixture.request(
+                    "POST", "/root/exec", "{}", "X-Xenoid-Timeout-Ms: 1000\r\n"));
+            assertTrue(admitted.await(2, TimeUnit.SECONDS));
+            Thread.sleep(1000);
+            release.countDown();
+            Reply reply = expired.get(2, TimeUnit.SECONDS);
+            assertEquals(504, reply.status);
+            assertEquals("rootd_command_timeout", reply.body.getString("errorCode"));
         } finally {
             release.countDown();
             workers.shutdownNow();

@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Iterator, Mapping, Optional, Sequence
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +43,8 @@ from xenoid.backend import RuntimeManager  # noqa: E402
 from xenoid.config import initialize_instance  # noqa: E402
 from xenoid.daemon_client import INSPECTION_STATUS_SCHEMA  # noqa: E402
 from xenoid.research import (  # noqa: E402
+    APP_INSTALL_CLEANUP_TIMEOUT,
+    APP_INSTALL_JOURNAL_FILENAME,
     APP_SCHEMA,
     CAPABILITY_SCHEMA,
     CAPTURE_SCHEMA,
@@ -53,6 +56,7 @@ from xenoid.research import (  # noqa: E402
     PORT_FORWARD_SCHEMA,
     PROTECTED_CONTROL_PACKAGE,
     SYSTEM_CA_SCHEMA,
+    InspectedApk,
     LogcatRingBuffer,
     ResearchController,
     ResearchError,
@@ -205,6 +209,7 @@ def _make_valid_pcap_bytes() -> bytes:
 class _FakeDaemon:
     def __init__(self) -> None:
         self.calls: list[tuple[str, Any]] = []
+        self.root_timeouts: list[tuple[str, Optional[float]]] = []
         self.root_exec_handler: Optional[Any] = None
         self.frida_running = False
         self.frida_port: Optional[int] = None
@@ -226,15 +231,16 @@ class _FakeDaemon:
         self.fail_frida_stop = False
         self.keep_dirty_after_stop = False
 
-    def root_exec(self, command: str) -> dict[str, Any]:
+    def root_exec(self, command: str, timeout: Optional[float] = None) -> dict[str, Any]:
         self.calls.append(("root_exec", command))
+        self.root_timeouts.append((command, timeout))
         if self.root_exec_handler is not None:
             out = self.root_exec_handler(command)
             if out is not None:
                 return out
         return {"ok": True, "exit": 0, "stdout": "ok\n"}
 
-    def app_install(self, path: str) -> dict[str, Any]:
+    def app_install(self, path: str, timeout: Optional[float] = None) -> dict[str, Any]:
         self.calls.append(("app_install", path))
         return {"ok": self.install_ok, "stdout": self.install_stdout}
 
@@ -523,35 +529,720 @@ def test_app_lifecycle_info_and_permissions() -> None:
     with tempfile.TemporaryDirectory(prefix="xenoid-research-app-") as tmp:
         root = Path(tmp)
         rt = _make_env(root)
-        ctrl = ResearchController(rt, host_platform="Linux")
-
         cert_der, _ = _make_synthetic_x509_der("App Signer Test", serial=77)
         cert_sha256 = hashlib.sha256(cert_der).hexdigest()
+        other_cert_sha256 = "b" * 64
+
+        meta_by_sha256: dict[str, InspectedApk] = {}
+
+        def _fake_inspector(staged_path: Path, _deadline: float) -> InspectedApk:
+            # Inspector MUST receive fixed host-staged bytes, never the caller's path.
+            require(
+                "xenoid-apk-stage-" in str(staged_path),
+                f"inspector did not receive staged path: {staged_path}",
+            )
+            digest = hashlib.sha256(staged_path.read_bytes()).hexdigest()
+            if digest not in meta_by_sha256:
+                raise AssertionError(f"unexpected staged APK sha256: {digest}")
+            return meta_by_sha256[digest]
+
+        def _make_apk(
+            path: Path,
+            info: InspectedApk,
+            *,
+            extra_files: Mapping[str, bytes] = (),
+            manifest_bytes: bytes = b"manifest",
+        ) -> tuple[Path, int, str]:
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("AndroidManifest.xml", manifest_bytes)
+                for name, payload in dict(extra_files).items():
+                    zf.writestr(name, payload)
+            raw = path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            meta_by_sha256[digest] = info
+            return path, len(raw), digest
+
+        ctrl = ResearchController(rt, host_platform="Linux", apk_inspector=_fake_inspector)
+
         apk_file = root / "sample.apk"
         _make_synthetic_apk_v2(apk_file, cert_der)
+        single_digest = hashlib.sha256(apk_file.read_bytes()).hexdigest()
+        meta_by_sha256[single_digest] = InspectedApk(
+            package_name="com.example.alpha",
+            version_code=42,
+            split_name="",
+            min_sdk=26,
+            signers_sha256=(cert_sha256,),
+        )
         rt.pull_source_apk = apk_file
 
-        # 1. Valid APK install: no host/staging paths leaked, staging cleaned in finally
+        # 1. Valid single APK install: single-APK sha256 preserved, no host/staging path leaked
         res = ctrl.app_install(apk_file)
         require(res["ok"] is True and res["schema"] == APP_SCHEMA, f"app_install failed: {res}")
-        require(res["sha256"] == hashlib.sha256(apk_file.read_bytes()).hexdigest(), "apk sha256 mismatch")
+        require(res["sha256"] == single_digest, "apk sha256 mismatch")
         serialized = json.dumps(res)
         require(str(apk_file) not in serialized and "/data/local/tmp/.apk-upload-" not in serialized, "raw path leaked in app_install")
-        require(any(call[0] == "shell" and call[1] == "rm" for call in rt.adb_calls), "staging cleanup missing")
+        require(any(kind == "root_exec" and cmd.startswith("rm -f -- ") for kind, cmd in rt.daemon.calls), "staging cleanup missing")
 
-        # 2. Reject non-ZIP APK, symlink APK, and Android exit-0 Failure stdout
+        # Single APK with replace=False must pass explicit -R and --user 0
+        single_cmds: list[str] = []
+        def _single_root_handler(cmd: str) -> Optional[dict[str, Any]]:
+            single_cmds.append(cmd)
+            if cmd.startswith("pm install "):
+                return {"ok": True, "stdout": "Success\n"}
+            return None
+        rt.daemon.root_exec_handler = _single_root_handler
+        no_rep = ctrl.app_install(apk_file, replace=False)
+        require(no_rep["ok"] is True, f"single replace=False failed: {no_rep}")
+        require(any(c.startswith("pm install --user 0 -R ") for c in single_cmds), f"single replace=False missing -R: {single_cmds}")
+        rt.daemon.root_exec_handler = None
+
+        # 2. Reject non-ZIP, symlink, directory, bundle archive, ZipSlip, missing manifest, protected daemon
         bad_apk = root / "not-apk.bin"
         bad_apk.write_bytes(b"NOT_A_ZIP_FILE")
-        require(ctrl.app_install(bad_apk)["errorCode"] == "apk_source_invalid", "non-ZIP APK must fail")
+        require(ctrl.app_install(bad_apk)["errorCode"] == "apk_set_invalid", "non-ZIP APK must fail")
         sym_apk = root / "link.apk"
         sym_apk.symlink_to(apk_file)
-        require(ctrl.app_install(sym_apk)["errorCode"] == "apk_source_invalid", "symlink APK must fail")
+        require(ctrl.app_install(sym_apk)["errorCode"] == "apk_set_invalid", "symlink APK must fail")
+        some_dir = root / "some-dir"
+        some_dir.mkdir()
+        require(ctrl.app_install(some_dir)["errorCode"] == "apk_set_invalid", "directory APK source must fail")
+
+        evil_zip = root / "evil.apk"
+        with zipfile.ZipFile(evil_zip, "w") as zf:
+            zf.writestr("AndroidManifest.xml", b"m")
+            zf.writestr("../escape.dex", b"bad")
+        require(ctrl.app_install(evil_zip)["errorCode"] == "apk_set_invalid", "ZipSlip APK must fail")
+
+        no_manifest = root / "no_manifest.apk"
+        with zipfile.ZipFile(no_manifest, "w") as zf:
+            zf.writestr("classes.dex", b"dex")
+        require(ctrl.app_install(no_manifest)["errorCode"] == "apk_set_invalid", "APK without manifest must fail")
+
+        daemon_apk, _, _ = _make_apk(
+            root / "daemon.apk",
+            InspectedApk(
+                package_name=PROTECTED_CONTROL_PACKAGE,
+                version_code=1,
+                split_name="",
+                min_sdk=28,
+                signers_sha256=(cert_sha256,),
+            ),
+            manifest_bytes=b"daemon-manifest",
+        )
+        require(ctrl.app_install(daemon_apk)["errorCode"] == "protected_package", "protected daemon package must be rejected")
 
         rt.daemon.install_stdout = "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]\n"
         fail_res = ctrl.app_install(apk_file)
         require(fail_res["ok"] is False and fail_res["errorCode"] == "apk_install_failed", "Failure stdout must fail")
         rt.daemon.install_stdout = "Success\n"
 
+        # 2b. Atomic split APK set install: base + feature + arm64 ABI split
+        split_dir = root / "split-set"
+        split_dir.mkdir()
+        camera = "android.permission.CAMERA"
+        sdk23_permission = "android.permission.RECORD_AUDIO"
+        expired = "android.permission.READ_CONTACTS"
+        runtime_only = "android.permission.ANSWER_PHONE_CALLS"
+        install_time = "android.permission.INSTALL_PACKAGES"
+        conditional = "org.example.installsetprobe.permission.PROBE"
+        android_ns = "http://schemas.android.com/apk/res/android:"
+        base_manifest = ResearchController._parse_aapt2_manifest_xmltree(
+            'E: manifest (line=1)\n'
+            '  A: package="org.example.installsetprobe"\n'
+            f'  A: {android_ns}versionCode=7\n'
+            f'  A: {android_ns}requiredSplitTypes="feature"\n'
+            '    E: uses-sdk (line=2)\n'
+            f'      A: {android_ns}minSdkVersion=30\n'
+            '    E: uses-permission-sdk-23 (line=3)\n'
+            f'      A: {android_ns}maxSdkVersion(0x01010271)=(type 0x10)0x21\n'
+            f'      A: {android_ns}name(0x01010003)="{sdk23_permission}"\n'
+            '    E: uses-permission (line=4)\n'
+            f'      A: {android_ns}name="{camera}"\n'
+            '    E: uses-permission-sdk-m (line=5)\n'
+            f'      A: {android_ns}name="{install_time}"\n'
+            f'      A: {android_ns}maxSdkVersion=0\n'
+            '    E: uses-permission-sdk-23 (line=6)\n'
+            f'      A: {android_ns}name="{expired}"\n'
+            f'      A: {android_ns}maxSdkVersion=32\n'
+            '    E: uses-permission-sdk-23 (line=7)\n'
+            f'      A: {android_ns}name="{sdk23_permission}"\n'
+            f'      A: {android_ns}maxSdkVersion=32\n'
+            '    E: uses-permission (line=8)\n'
+            f'      A: {android_ns}name="{conditional}"\n'
+            '        E: required-feature (line=9)\n'
+            f'          A: {android_ns}name="android.hardware.camera"\n'
+            '    E: uses-permission (line=10)\n'
+            f'      A: {android_ns}name="{runtime_only}"\n'
+        )
+        require(base_manifest["requested_permissions"] == tuple(sorted((camera, sdk23_permission, install_time, runtime_only))),
+                f"incorrect API 33 manifest requests: {base_manifest}")
+        base_apk, base_sz, base_sha = _make_apk(
+            split_dir / "base.apk",
+            InspectedApk(**base_manifest, signers_sha256=(cert_sha256,)),
+            manifest_bytes=b"base-manifest-v7",
+        )
+        feat_apk, feat_sz, feat_sha = _make_apk(
+            split_dir / "feature.apk",
+            InspectedApk(
+                package_name="org.example.installsetprobe",
+                version_code=7,
+                split_name="feature",
+                min_sdk=30,
+                signers_sha256=(cert_sha256,),
+                split_types=("feature",),
+            ),
+            extra_files={"classes.dex": b"feature-dex"},
+            manifest_bytes=b"feature-manifest-v7",
+        )
+        abi_apk, abi_sz, abi_sha = _make_apk(
+            split_dir / "config.arm64_v8a.apk",
+            InspectedApk(
+                package_name="org.example.installsetprobe",
+                version_code=7,
+                split_name="config.arm64_v8a",
+                min_sdk=30,
+                signers_sha256=(cert_sha256,),
+                config_for_split="feature",
+            ),
+            extra_files={"lib/arm64-v8a/libprobe.so": b"\x7fELFarm64"},
+            manifest_bytes=b"abi-manifest-v7",
+        )
+
+        # Negative split validations (must fail BEFORE touching guest daemon/adb)
+        adb_count_before = len(rt.adb_calls)
+        daemon_count_before = len(rt.daemon.calls)
+
+        # Mixed signer -> apk_signer_mismatch
+        bad_signer_apk, _, _ = _make_apk(
+            split_dir / "bad_signer.apk",
+            InspectedApk(
+                package_name="org.example.installsetprobe",
+                version_code=7,
+                split_name="feature",
+                min_sdk=30,
+                signers_sha256=(other_cert_sha256,),
+                split_types=("feature",),
+            ),
+            manifest_bytes=b"bad-signer",
+        )
+        require(
+            ctrl.app_install(base_apk, split_paths=[bad_signer_apk, abi_apk])["errorCode"] == "apk_signer_mismatch",
+            "mixed signer must fail with apk_signer_mismatch",
+        )
+
+        # Missing requiredSplitTypes / configForSplit / uses-split -> apk_split_missing
+        require(
+            ctrl.app_install(base_apk, split_paths=[abi_apk])["errorCode"] == "apk_split_missing",
+            "missing configForSplit/requiredSplitTypes must fail with apk_split_missing",
+        )
+        uses_missing_apk, _, _ = _make_apk(
+            split_dir / "uses_missing.apk",
+            InspectedApk(
+                package_name="org.example.installsetprobe",
+                version_code=7,
+                split_name="feature",
+                min_sdk=30,
+                signers_sha256=(cert_sha256,),
+                uses_splits=("nonexistent",),
+                split_types=("feature",),
+            ),
+            manifest_bytes=b"uses-missing",
+        )
+        require(
+            ctrl.app_install(base_apk, split_paths=[uses_missing_apk])["errorCode"] == "apk_split_missing",
+            "missing uses-split must fail with apk_split_missing",
+        )
+
+        # Cyclic dependency -> apk_set_invalid
+        cyc_a, _, _ = _make_apk(
+            split_dir / "cyc_a.apk",
+            InspectedApk(
+                package_name="org.example.installsetprobe",
+                version_code=7,
+                split_name="feature",
+                min_sdk=30,
+                signers_sha256=(cert_sha256,),
+                uses_splits=("extra",),
+                split_types=("feature",),
+            ),
+            manifest_bytes=b"cyc-a",
+        )
+        cyc_b, _, _ = _make_apk(
+            split_dir / "cyc_b.apk",
+            InspectedApk(
+                package_name="org.example.installsetprobe",
+                version_code=7,
+                split_name="extra",
+                min_sdk=30,
+                signers_sha256=(cert_sha256,),
+                uses_splits=("feature",),
+            ),
+            manifest_bytes=b"cyc-b",
+        )
+        require(
+            ctrl.app_install(base_apk, split_paths=[cyc_a, cyc_b])["errorCode"] == "apk_set_invalid",
+            "cyclic split dependency must fail with apk_set_invalid",
+        )
+
+        # Duplicate splitName -> apk_set_invalid
+        dup_feat, _, _ = _make_apk(
+            split_dir / "dup_feat.apk",
+            InspectedApk(
+                package_name="org.example.installsetprobe",
+                version_code=7,
+                split_name="feature",
+                min_sdk=30,
+                signers_sha256=(cert_sha256,),
+                split_types=("feature",),
+            ),
+            manifest_bytes=b"dup-feat",
+        )
+        require(
+            ctrl.app_install(base_apk, split_paths=[feat_apk, dup_feat])["errorCode"] == "apk_set_invalid",
+            "duplicate splitName must fail with apk_set_invalid",
+        )
+
+        # 32-bit-only ABI -> apk_abi_unsupported
+        abi32_apk, _, _ = _make_apk(
+            split_dir / "abi32.apk",
+            InspectedApk(
+                package_name="org.example.installsetprobe",
+                version_code=7,
+                split_name="config.armeabi_v7a",
+                min_sdk=30,
+                signers_sha256=(cert_sha256,),
+            ),
+            extra_files={"lib/armeabi-v7a/libold.so": b"\x7fELF32"},
+            manifest_bytes=b"abi32",
+        )
+        require(
+            ctrl.app_install(base_apk, split_paths=[feat_apk, abi32_apk])["errorCode"] == "apk_abi_unsupported",
+            "32-bit-only APK must fail with apk_abi_unsupported",
+        )
+
+        # minSdk > 33 -> apk_sdk_unsupported
+        sdk34_apk, _, _ = _make_apk(
+            split_dir / "sdk34.apk",
+            InspectedApk(
+                package_name="org.example.installsetprobe",
+                version_code=7,
+                split_name="feature",
+                min_sdk=34,
+                signers_sha256=(cert_sha256,),
+                split_types=("feature",),
+            ),
+            manifest_bytes=b"sdk34",
+        )
+        require(
+            ctrl.app_install(base_apk, split_paths=[sdk34_apk])["errorCode"] == "apk_sdk_unsupported",
+            "minSdk>33 must fail with apk_sdk_unsupported",
+        )
+
+        # Symlink in split_paths -> apk_set_invalid
+        sym_split = split_dir / "sym_feat.apk"
+        sym_split.symlink_to(feat_apk)
+        require(
+            ctrl.app_install(base_apk, split_paths=[sym_split])["errorCode"] == "apk_set_invalid",
+            "symlink in split_paths must fail with apk_set_invalid",
+        )
+
+        # Too many members (>64) -> apk_set_invalid
+        require(
+            ctrl.app_install(base_apk, split_paths=[feat_apk] * 64)["errorCode"] == "apk_set_invalid",
+            ">64 members must fail with apk_set_invalid",
+        )
+
+        require(
+            len(rt.adb_calls) == adb_count_before and len(rt.daemon.calls) == daemon_count_before,
+            "pre-upload validation failures must not touch guest adb or daemon",
+        )
+
+        # Positive atomic split install + journal phase tracking + canonical setSha256
+        split_cmds: list[str] = []
+        journal_snapshots: list[dict[str, Any]] = []
+        orig_write_journal = ctrl._write_install_journal
+        def _capturing_write_journal(record: Mapping[str, Any]) -> None:
+            journal_snapshots.append(json.loads(json.dumps(dict(record))))
+            orig_write_journal(record)
+        ctrl._write_install_journal = _capturing_write_journal  # type: ignore[method-assign]
+
+        write_should_fail = False
+        commit_mode = "ok"
+        recovered_session_user = 0
+        session_still_active = False
+        pre_installed_same = False
+        user0_installed = True
+        target_sdk = 33
+        granted_flags = "USER_SET"
+        before_permissions: Optional[dict[str, bool]] = None
+        user0_permissions: dict[str, Optional[bool]] = dict.fromkeys((camera, sdk23_permission, conditional, runtime_only), True)
+        effective_requests = (camera, sdk23_permission, install_time, conditional, runtime_only)
+        has_permission_registry = True
+        install_time_granted_after = False
+        dispatched = False
+        total_split_bytes = base_sz + feat_sz + abi_sz
+        install_flags = "0x22"
+        budget_clock: Optional[list[float]] = None
+        commit_cost = 3.0
+        readback_cost = 0.0
+
+        def _split_root_handler(cmd: str) -> Optional[dict[str, Any]]:
+            nonlocal dispatched, install_flags
+            split_cmds.append(cmd)
+            if "pm path --user 0" in cmd:
+                if not (pre_installed_same or dispatched):
+                    return {"ok": True, "stdout": "---NOT_INSTALLED---\n"}
+                if dispatched and budget_clock is not None:
+                    budget_clock[0] += readback_cost
+                installed = str(user0_installed).lower()
+                grants = user0_permissions if dispatched or before_permissions is None else before_permissions
+                requested_rows = "".join(f"      {permission}\n" for permission in effective_requests)
+                runtime_rows = "".join(
+                    f"        {permission}: granted={str(grant).lower()}, flags=[ {granted_flags}]\n"
+                    for permission, grant in grants.items() if grant is not None
+                )
+                install_time_granted = str(install_time_granted_after and dispatched).lower()
+                definitions = ""
+                if has_permission_registry and "dumpsys package permissions" in cmd:
+                    definitions = (
+                        "---DANGEROUS---\n"
+                        f"{camera} dangerous\n"
+                        f"{sdk23_permission} dangerous|appop\n"
+                        f"{expired} dangerous\n"
+                        f"{runtime_only} dangerous|runtime\n"
+                        f"{conditional} dangerous\n"
+                    )
+                return {
+                    "ok": True,
+                    "stdout": (
+                        "---MEMBERS---\n"
+                        f"base.apk|{base_sz}|{base_sha}\n"
+                        f"split_config.arm64_v8a.apk|{abi_sz}|{abi_sha}\n"
+                        f"split_feature.apk|{feat_sz}|{feat_sha}\n"
+                        "---PERMS---\n"
+                        "Packages:\n"
+                        "  Package [org.example.installsetprobe] (123):\n"
+                        f"    versionCode=7 minSdk=30 targetSdk={target_sdk}\n"
+                        "    requested permissions:\n"
+                        f"{requested_rows}"
+                        "    install permissions:\n"
+                        "      android.permission.INTERNET: granted=true\n"
+                        f"      {install_time}: granted={install_time_granted}\n"
+                        f"    User 0: ceDataInode=0 installed={installed} hidden=false\n"
+                        "      runtime permissions:\n"
+                        f"{runtime_rows}"
+                        "    User 10: ceDataInode=0 installed=true hidden=false\n"
+                        "      runtime permissions:\n"
+                        f"        {camera}: granted=true\n"
+                        f"        {sdk23_permission}: granted=true\n"
+                        f"{definitions}"
+                        "---END---\n"
+                    ),
+                }
+            if "dumpsys package installs | awk " in cmd:
+                if dispatched and not session_still_active:
+                    return {"ok": True, "stdout": "---ACTIVE-END---\n"}
+                sid = re.search(r"awk -v id=([0-9]+)", cmd)[1]
+                user = recovered_session_user if sid == "99" else 0
+                return {
+                    "ok": True,
+                    "stdout": (
+                        f"  Active Session {sid}:\n"
+                        f"    userId={user} mOriginalInstallerUid=0 mInstallerUid=0 createdMillis=1700000000000\n"
+                        f"    mode=1 installFlags={install_flags} sizeBytes={total_split_bytes} appPackageName=org.example.installsetprobe\n"
+                        "    isMultiPackage=false isStaged=false mSealed=false mCommitted=false mDestroyed=false\n"
+                        "---ACTIVE-END---\n"
+                    ),
+                }
+            if cmd.startswith("pm install-create "):
+                bits = 0x20 | (0x2 if " -r " in cmd else 0) | (0x100 if " -g " in cmd else 0)
+                install_flags = hex(bits)
+                if budget_clock is not None:
+                    budget_clock[0] += 4
+                return {"ok": True, "stdout": "Success: created install session [42]\n"}
+            if cmd.startswith("pm install-write "):
+                if budget_clock is not None:
+                    budget_clock[0] += 2
+                if write_should_fail:
+                    return {"ok": False, "stdout": "Failure [INSTALL_FAILED_INVALID_APK]\n"}
+                return {"ok": True, "stdout": f"Success: streamed {cmd.split()[3]} bytes\n"}
+            if cmd.startswith("pm install-commit "):
+                if budget_clock is not None:
+                    budget_clock[0] += commit_cost
+                if commit_mode == "failure":
+                    return {"ok": False, "errorCode": "rootd_command_failed", "exit": 1,
+                            "stdout": "Failure [INSTALL_FAILED_MISSING_SPLIT]\n"}
+                if commit_mode == "lost":
+                    dispatched = True
+                    return {"ok": False, "error": "daemon_unreachable"}
+                return {"ok": True, "stdout": "Success\n"}
+            if cmd.startswith("pm install-abandon "):
+                return {"ok": True, "stdout": "Success\n"}
+            return None
+
+        def install_set(**kwargs: Any) -> dict[str, Any]:
+            return ctrl.app_install(base_apk, split_paths=[feat_apk, abi_apk], **kwargs)
+
+        rt.daemon.root_exec_handler = _split_root_handler
+        split_res = install_set()
+        expected_entries = [
+            {"name": "", "size": base_sz, "sha256": base_sha},
+            {"name": "config.arm64_v8a", "size": abi_sz, "sha256": abi_sha},
+            {"name": "feature", "size": feat_sz, "sha256": feat_sha},
+        ]
+        expected_set_sha256 = hashlib.sha256(
+            json.dumps(expected_entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        require(split_res["ok"] is True and split_res["schema"] == APP_SCHEMA, f"split install failed: {split_res}")
+        require(split_res["packageName"] == "org.example.installsetprobe" and split_res["versionCode"] == 7, f"split pkg/ver mismatch: {split_res}")
+        require(split_res["splitCount"] == 2 and split_res["apkCount"] == 3, f"split count mismatch: {split_res}")
+        require(split_res["setSha256"] == expected_set_sha256, f"setSha256 mismatch: {split_res}")
+        split_ser = json.dumps(split_res)
+        require(str(root) not in split_ser and "/data/local/tmp/.apk-set-" not in split_ser, "raw split path leaked")
+        require(not (rt.context.state_root / APP_INSTALL_JOURNAL_FILENAME).exists(), "app-install.json not cleaned on success")
+        require([snap["phase"] for snap in journal_snapshots] == ["creating", "created", "written", "committing"], f"bad journal phases: {[s['phase'] for s in journal_snapshots]}")
+        require(journal_snapshots[-1]["userId"] == 0 and journal_snapshots[-1]["containerId"] == rt.container_id, f"bad journal provenance: {journal_snapshots[-1]}")
+        require(f"pm install-create --user 0 -r -S {total_split_bytes} --pkg org.example.installsetprobe" in split_cmds,
+                "install session not bound to package and user 0")
+        require(sum(1 for c in split_cmds if c.startswith("pm install-write ")) == 3 and "pm install-commit 42" in split_cmds, f"bad split cmd order: {split_cmds}")
+
+        # replace=False must explicitly pass -R and grant_permissions=True passes -g
+        split_cmds.clear()
+        norep_grant = install_set(replace=False, grant_permissions=True)
+        require(norep_grant["ok"] is True, f"replace=False grant=True failed: {norep_grant}")
+        require(f"pm install-create --user 0 -R -g -S {total_split_bytes} --pkg org.example.installsetprobe" in split_cmds,
+                "--no-replace/grant options lost")
+
+        # Write failure before commit abandons ONLY provenance-matched session
+        split_cmds.clear()
+        write_should_fail = True
+        wfail_res = install_set()
+        require(wfail_res["errorCode"] == "apk_install_write_failed", f"expected write failure: {wfail_res}")
+        require("pm install-abandon 42" in split_cmds, "provenance-matched open session not abandoned")
+
+        # A persisted session with another user or container must never be abandoned.
+        stale_journal = rt.context.state_root / APP_INSTALL_JOURNAL_FILENAME
+        owned_record = journal_snapshots[-1]
+        require(owned_record["phase"] == "created", "failed write did not retain last known session provenance")
+        install_flags = "0x22"
+        write_should_fail = False
+        for overrides, recovered_session_user, same_owner in (
+            ({}, 0, True), ({"containerId": "f" * 64}, 0, False),
+            ({"sessionCreatedMillis": 12}, 0, False), ({}, 10, False),
+        ):
+            split_cmds.clear()
+            orig_write_journal({**owned_record, "sessionId": 99, "phase": "written", **overrides})
+            recovered = install_set()
+            require(recovered["ok"] is True, f"could not recover interrupted precommit session: {recovered}")
+            require(("pm install-abandon 99" in split_cmds) == same_owner, f"wrong abandon provenance: {overrides}")
+        split_cmds.clear()
+        orig_write_journal({**owned_record, "phase": "creating", "sessionId": None, "sessionCreatedMillis": None})
+        unconfirmed = install_set()
+        require(unconfirmed["ok"] is True and unconfirmed["recoveredJournal"]["unconfirmedSession"],
+                f"unconfirmed create not diagnosed: {unconfirmed}")
+        require(not any(c.startswith("pm install-abandon ") for c in split_cmds), "guessed unknown session ID")
+
+        # A definitive rejection is not silently converted to success or replayed.
+        split_cmds.clear()
+        commit_mode = "failure"
+        rejected = install_set()
+        require(rejected["errorCode"] == "apk_install_failed" and not stale_journal.exists(), f"definitive rejection: {rejected}")
+        require(split_cmds.count("pm install-commit 42") == 1, "commit rejection replayed")
+
+        commit_mode = "lost"
+        split_cmds.clear()
+        lost_ok = install_set()
+        require(lost_ok["ok"] is True and lost_ok.get("verifiedByReadback") is True, f"lost commit proof: {lost_ok}")
+        require(split_cmds.count("pm install-commit 42") == 1, "lost commit replayed")
+
+        # Identical pre-install bytes already existed: absence of the session proves nothing.
+        split_cmds.clear()
+        dispatched = False
+        pre_installed_same = True
+        lost_same = install_set()
+        require(lost_same["errorCode"] == "apk_install_state_unknown" and stale_journal.is_file(), f"ambiguous commit: {lost_same}")
+        split_cmds.clear()
+        pushes = sum(a[0] == "push" for a in rt.adb_calls)
+        pending_bytes = stale_journal.read_bytes()
+        still_same = install_set()
+        require(still_same["errorCode"] == "apk_install_state_unknown" and stale_journal.read_bytes() == pending_bytes,
+                f"unproven commit consumed its journal: {still_same}")
+        require(not any(c.startswith("pm install-") for c in split_cmds), "ambiguous install replayed")
+        require(sum(a[0] == "push" for a in rt.adb_calls) == pushes, "recovery uploaded new APKs before proving old commit")
+        stale_journal.unlink()
+
+        # Missing runtime grants do not become successful installs when bytes
+        # match, another user's permission is granted, or dumpsys omits a row.
+        dispatched = pre_installed_same = False
+        session_still_active = True
+        user0_installed = False
+        lost_grant = install_set(grant_permissions=True)
+        require(lost_grant["errorCode"] == "apk_install_state_unknown", f"active session accepted: {lost_grant}")
+        committing_record = json.loads(stale_journal.read_text(encoding="utf-8"))
+        all_granted = user0_permissions.copy()
+        for active, installed, grants, label in (
+            (True, True, all_granted, "active session"),
+            (False, False, all_granted, "user 0 not installed"),
+            (False, True, {**all_granted, camera: False}, "ordinary runtime grant denied"),
+            (False, True, {**all_granted, sdk23_permission: False}, "API-qualified grant denied"),
+            (False, True, {**all_granted, sdk23_permission: None}, "API-qualified grant omitted"),
+            (False, True, {**all_granted, conditional: False}, "device-conditioned request denied"),
+        ):
+            split_cmds.clear()
+            session_still_active, user0_installed, user0_permissions = active, installed, grants
+            pending = install_set(grant_permissions=True)
+            require(pending["errorCode"] == "apk_install_state_unknown" and stale_journal.is_file(),
+                    f"accepted incomplete evidence ({label}): {pending}")
+            require(not any(c.startswith("pm install-") for c in split_cmds), "pending recovery mutated a session")
+        user0_permissions = all_granted
+        has_permission_registry = False
+        pending = install_set(grant_permissions=True)
+        require(pending["errorCode"] == "apk_install_state_unknown", f"missing permission registry accepted: {pending}")
+        has_permission_registry = True
+        full_requests = effective_requests
+        effective_requests = tuple(p for p in effective_requests if p != sdk23_permission)
+        pending = install_set(grant_permissions=True)
+        require(pending["errorCode"] == "apk_install_state_unknown", f"incomplete request list accepted: {pending}")
+        effective_requests = full_requests
+        split_cmds.clear()
+        resumed = install_set(grant_permissions=True)
+        require(resumed["ok"] is True and resumed.get("resumedWithoutReplay") is True and not stale_journal.exists(),
+                f"fully verified user 0 commit not resumed: {resumed}")
+        require(not any(c.startswith("pm install-") for c in split_cmds), "verified recovery replayed a commit")
+
+        # A different request may proceed only after the old commit is proven.
+        orig_write_journal(committing_record)
+        split_cmds.clear()
+        other = ctrl.app_install(apk_file)
+        require(other["ok"] is True and other["sha256"] == single_digest
+                and other["recoveredJournal"]["outcome"] == "committed_verified",
+                f"verified recovery blocked a different APK: {other}")
+        require(not any(c.startswith("pm install-") for c in split_cmds), "a different request replayed the old session")
+        split_cmds.clear()
+        orig_write_journal({**committing_record, "preInstall": {"readable": True}})
+        corrupt = install_set(grant_permissions=True)
+        require(corrupt["errorCode"] == "apk_install_state_unknown" and stale_journal.is_file() and not split_cmds,
+                f"incomplete pre-install evidence was used: {corrupt}")
+        stale_journal.unlink()
+
+        # Older journals did not inventory SDK-qualified permissions or separate
+        # install-time grants. Read the complete guest request set even for these.
+        old_record = {key: value for key, value in committing_record.items() if key != "manifestPermissions"}
+        orig_write_journal({
+            **old_record, "requestedPermissions": [camera],
+            "preInstall": {"readable": True, "members": {}, "grantedPermissions": []},
+        })
+        user0_permissions = {**all_granted, sdk23_permission: False}
+        legacy_pending = install_set(grant_permissions=True)
+        require(legacy_pending["errorCode"] == "apk_install_state_unknown" and stale_journal.is_file(),
+                f"accepted a missing API-qualified grant with an older journal: {legacy_pending}")
+        user0_permissions = all_granted
+        legacy_verified = install_set(grant_permissions=True)
+        require(legacy_verified.get("resumedWithoutReplay") is True and not stale_journal.exists(),
+                f"older journal with independently proven changed bytes and grants was not recovered: {legacy_verified}")
+
+        # Same bytes can prove a commit only via new runtime grants, not an
+        # install-time permission change. The SDK-qualified grant can be the delta.
+        for previously_granted in (True, False):
+            pre_installed_same = True
+            dispatched = False
+            before_permissions = {**all_granted, sdk23_permission: previously_granted}
+            install_time_granted_after = True
+            split_cmds.clear()
+            same = install_set(grant_permissions=True)
+            require(split_cmds.count("pm install-commit 42") == 1, "same-byte install replayed commit")
+            if previously_granted:
+                require(same["errorCode"] == "apk_install_state_unknown" and stale_journal.is_file(),
+                        f"install-time change counted as runtime evidence: {same}")
+                stale_journal.unlink()
+            else:
+                require(same.get("verifiedByReadback") is True and not stale_journal.exists(),
+                        f"SDK-qualified runtime grant delta not proven: {same}")
+        pre_installed_same = install_time_granted_after = False
+        before_permissions = None
+
+        # API-23+ runtime-only permissions do not participate for legacy targets,
+        # but a grant bit still in compat-review mode is not proof of -g.
+        dispatched = False
+        target_sdk = 22
+        granted_flags = "REVIEW_REQUIRED|REVOKED_COMPAT"
+        user0_permissions = {**all_granted, runtime_only: None}
+        legacy_grant = install_set(grant_permissions=True)
+        require(legacy_grant["errorCode"] == "apk_install_state_unknown" and stale_journal.is_file(),
+                f"legacy permission review treated as a completed grant: {legacy_grant}")
+        granted_flags = "USER_SET"
+        legacy_resumed = install_set(grant_permissions=True)
+        require(legacy_resumed.get("resumedWithoutReplay") is True and not stale_journal.exists(),
+                f"legacy grant recovery required an inapplicable runtime-only permission: {legacy_resumed}")
+        target_sdk = 33
+        user0_permissions = all_granted
+
+        # The same absolute budget is spent by upload/write/commit/readback. Cleanup gets at most 15s.
+        def spend_push_time(args: list[str]) -> None:
+            if args[0] == "push":
+                budget_clock[0] += 1
+
+        rt.adb_handler = spend_push_time
+        for cost, readback_cost, reads_expected, proven in (
+            (3.0, 0.0, [19.0, 3.0], True),
+            (3.0, 3.0, [19.0, 3.0], False),
+            (6.0, 0.0, [19.0], False),
+        ):
+            dispatched = False
+            commit_cost = cost
+            budget_clock = [100.0]
+            rt.daemon.root_timeouts.clear()
+            split_cmds.clear()
+            with patch("xenoid.research.time.monotonic", side_effect=lambda: budget_clock[0]):
+                timed = install_set(timeout=19.0)
+            checked = rt.daemon.root_timeouts
+            writes = [t for command, t in checked if command.startswith("pm install-write ")]
+            commits = [t for command, t in checked if command.startswith("pm install-commit ")]
+            reads = [t for command, t in checked if "pm path --user 0" in command]
+            cleanup = [t for command, t in checked if command.startswith("rm -rf -- ")]
+            require(writes == [12.0, 10.0, 8.0] and commits == [6.0], f"write/commit budget grew: {checked}")
+            require(cleanup == [APP_INSTALL_CLEANUP_TIMEOUT], f"cleanup borrowed operation budget: {checked}")
+            require(reads == reads_expected, f"readback exceeded its share of the deadline: {reads}")
+            if proven:
+                require(timed.get("verifiedByReadback") is True, f"within-budget readback not accepted: {timed}")
+            else:
+                require(timed["errorCode"] == "apk_install_state_unknown" and stale_journal.is_file(),
+                        f"expired commit or late evidence consumed its journal: {timed}")
+                stale_journal.unlink()
+        rt.adb_handler = None
+        rt.daemon.root_exec_handler = None
+
+        # 2c. SDK manifest xmltree & apksigner API-33 parser contracts
+        parsed_manifest = ResearchController._parse_aapt2_manifest_xmltree(
+            'N: android=http://schemas.android.com/apk/res/android (line=2)\n'
+            '  E: manifest (line=2)\n'
+            '    A: http://schemas.android.com/apk/res/android:versionCode(0x0101021b)=(type 0x10)0x2\n'
+            '    A: http://schemas.android.com/apk/res/android:versionCodeMajor(0x01010576)=1\n'
+            '    A: http://schemas.android.com/apk/res/android:requiredSplitTypes(0x0101064e)="feat,abi" (Raw: "feat,abi")\n'
+            '    A: package="org.example.parsed" (Raw: "org.example.parsed")\n'
+            '    A: split="feature" (Raw: "feature")\n'
+            '    A: configForSplit="base_feat" (Raw: "base_feat")\n'
+            '      E: uses-sdk (line=5)\n'
+            '        A: http://schemas.android.com/apk/res/android:minSdkVersion(0x0101020c)=33\n'
+            '      E: uses-split (line=6)\n'
+            '        A: http://schemas.android.com/apk/res/android:name(0x01010003)="dep_a"\n'
+        )
+        require(parsed_manifest["package_name"] == "org.example.parsed", f"bad package: {parsed_manifest}")
+        require(parsed_manifest["version_code"] == ((1 << 32) | 2), f"bad longVersionCode: {parsed_manifest}")
+        require(parsed_manifest["split_name"] == "feature" and parsed_manifest["config_for_split"] == "base_feat", f"bad split attrs: {parsed_manifest}")
+        require(parsed_manifest["uses_splits"] == ("dep_a",) and parsed_manifest["required_split_types"] == ("feat", "abi"), f"bad split deps: {parsed_manifest}")
+        require(parsed_manifest["min_sdk"] == 33, f"bad minSdk: {parsed_manifest}")
+
+        parsed_signers = ResearchController._parse_apksigner_api33_signers(
+            "Verifies\n"
+            f"Signer (minSdkVersion=1, maxSdkVersion=32) certificate SHA-256 digest: {'1' * 64}\n"
+            f"Signer (minSdkVersion=33, maxSdkVersion=2147483647) certificate SHA-256 digest: {'2' * 64}\n"
+            f"Signer #1 in lineage certificate SHA-256 digest: {'1' * 64}\n"
+        )
+        require(parsed_signers == ("2" * 64,), f"bad api33 targeted signer parse: {parsed_signers}")
+
+        ctrl._write_install_journal = orig_write_journal  # type: ignore[method-assign]
         # 3. Protected control package rejected across mutators and info
         for fn in (
             lambda: ctrl.app_uninstall(PROTECTED_CONTROL_PACKAGE),

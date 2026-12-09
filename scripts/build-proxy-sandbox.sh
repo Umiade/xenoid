@@ -36,6 +36,19 @@ elif [[ "$(uname -s)" == Linux && "$(uname -m)" =~ ^(aarch64|arm64)$ ]]; then
   build_with "${CC:-cc}"
 elif command -v zig >/dev/null 2>&1; then
   build_with zig cc -target aarch64-linux-gnu
+elif [[ -n "${DOCKER_CONTEXT:-}" ]] && command -v docker >/dev/null 2>&1 && command -v ssh >/dev/null 2>&1 \
+    && _DOCKER_EP="$(docker context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)" \
+    && [[ "$_DOCKER_EP" == ssh://* ]]; then
+  _SSH_REST="${_DOCKER_EP#ssh://}"
+  _SSH_HOST="${_SSH_REST%%/*}"
+  _SSH_ARGS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+  if [[ "$_SSH_HOST" == *:* ]]; then
+    _SSH_ARGS+=(-p "${_SSH_HOST##*:}")
+    _SSH_HOST="${_SSH_HOST%:*}"
+  fi
+  ssh "${_SSH_ARGS[@]}" "$_SSH_HOST" \
+    "sh -ceu 'if ! command -v cc >/dev/null 2>&1; then { sudo -n apt-get update -qq && sudo -n apt-get install -y -qq build-essential; } >&2; fi; d=\$(mktemp -d); trap \"rm -rf \$d\" EXIT; cat > \"\$d/src.c\"; cc ${FLAGS[*]} \"\$d/src.c\" -o \"\$d/out\"; cat \"\$d/out\"'" \
+    < "$SRC" > "$TMP"
 elif command -v colima >/dev/null 2>&1 && colima status >/dev/null 2>&1; then
   # Colima exposes the repository at the same absolute path and is native ARM64.
   colima ssh -- cc "${FLAGS[@]}" "$SRC" -o "$TMP"

@@ -1,5 +1,5 @@
-/* xenoid_pivot: static helper — make-rprivate /, loop-mount rootfs image, pivot_root, move essential mounts, detach old root, exec real init.
- * Usage: xenoid_pivot <image> [init-path] [init args...]
+/* xenoid_pivot: static helper — make-rprivate /, loop-mount rootfs image, pivot_root, move essential mounts, detach old root, wait for runtime scope registration barrier, exec real init.
+ * Usage: xenoid_pivot <image> <data.img|-> [--test|init args...]
  * Test mode: if init-path == "--test", print mountinfo diagnostics instead of exec.
  */
 #define _GNU_SOURCE
@@ -10,7 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <linux/loop.h>
+#include <sys/random.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -26,6 +28,11 @@
 #define MNT_DETACH 2
 #endif
 
+#define PIVOT_STAGING_DIR "/mnt/vendor/persist_staging"
+#define PIVOT_WAIT_TMP PIVOT_STAGING_DIR "/.pivot_waiting.tmp"
+#define PIVOT_WAIT_MARKER PIVOT_STAGING_DIR "/.pivot_waiting"
+#define SCOPE_READY_MARKER PIVOT_STAGING_DIR "/.scope_registered"
+#define SCOPE_NONCE_HEX_LEN 32
 static void die(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -97,6 +104,180 @@ static int loop_attach(const char *img, char *loopdev, size_t n) {
     return loop_attach_rw(img, loopdev, n, 0);
 }
 
+static int valid_scope_nonce(const char *s) {
+    if (!s) return 0;
+    size_t len = strlen(s);
+    if (len != SCOPE_NONCE_HEX_LEN) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (!((s[i] >= '0' && s[i] <= '9') ||
+              (s[i] >= 'a' && s[i] <= 'f'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int parse_scope_nonce(int argc, char **argv, char out[SCOPE_NONCE_HEX_LEN + 1]) {
+    const char key[] = "xenoid.scope_nonce=";
+    const size_t key_len = sizeof(key) - 1;
+    const char *from_argv = NULL;
+    const char *from_env = getenv("XENOID_SCOPE_NONCE");
+
+    for (int i = 1; i < argc; i++) {
+        if (!argv[i]) continue;
+        if (strncmp(argv[i], key, key_len) == 0) {
+            if (from_argv) {
+                errno = EINVAL;
+                return -1;
+            }
+            from_argv = argv[i] + key_len;
+        }
+    }
+
+    const char *chosen = NULL;
+    if (from_argv) {
+        if (!valid_scope_nonce(from_argv)) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (from_env && *from_env && strcmp(from_argv, from_env) != 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        chosen = from_argv;
+    } else if (from_env && *from_env) {
+        if (!valid_scope_nonce(from_env)) {
+            errno = EINVAL;
+            return -1;
+        }
+        chosen = from_env;
+    } else {
+        errno = ENOENT;
+        return -1;
+    }
+
+    memcpy(out, chosen, SCOPE_NONCE_HEX_LEN);
+    out[SCOPE_NONCE_HEX_LEN] = '\0';
+    return 0;
+}
+
+static int write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int run_runtime_scope_barrier(const char *staging_dir, const char *nonce,
+                                     long timeout_ms, int require_root_owner) {
+    char tmp_path[512];
+    char wait_path[512];
+    char ready_path[512];
+    char waiting[SCOPE_NONCE_HEX_LEN + 2];
+    int tmp_len = snprintf(tmp_path, sizeof(tmp_path), "%s/.pivot_waiting.tmp", staging_dir);
+    int wait_len = snprintf(wait_path, sizeof(wait_path), "%s/.pivot_waiting", staging_dir);
+    int ready_len = snprintf(ready_path, sizeof(ready_path), "%s/.scope_registered", staging_dir);
+    if (tmp_len <= 0 || tmp_len >= (int)sizeof(tmp_path) ||
+        wait_len <= 0 || wait_len >= (int)sizeof(wait_path) ||
+        ready_len <= 0 || ready_len >= (int)sizeof(ready_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int waiting_len = snprintf(waiting, sizeof(waiting), "%s\n", nonce);
+    if (waiting_len != SCOPE_NONCE_HEX_LEN + 1) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    unlink(ready_path);
+    unlink(wait_path);
+    unlink(tmp_path);
+
+    int wfd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (wfd < 0) return -1;
+    if (write_all(wfd, waiting, (size_t)waiting_len) < 0) {
+        int saved = errno;
+        close(wfd);
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
+    if (close(wfd) < 0) {
+        int saved = errno;
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
+    if (rename(tmp_path, wait_path) < 0) {
+        int saved = errno;
+        unlink(tmp_path);
+        errno = saved;
+        return -1;
+    }
+
+    struct timespec start = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &start) < 0) {
+        int saved = errno;
+        unlink(wait_path);
+        errno = saved;
+        return -1;
+    }
+    const long long deadline_ns = (long long)start.tv_sec * 1000000000LL +
+                                  (long long)start.tv_nsec +
+                                  (long long)timeout_ms * 1000000LL;
+    struct timespec sleep_ts = {.tv_sec = 0, .tv_nsec = 20000000L}; /* 20ms */
+
+    for (;;) {
+        int fd = open(ready_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                (!require_root_owner || (st.st_uid == 0 && st.st_gid == 0)) &&
+                (st.st_mode & 0777) == 0600 &&
+                st.st_nlink == 1 && st.st_size == waiting_len) {
+                char proof[SCOPE_NONCE_HEX_LEN + 8];
+                ssize_t got = read(fd, proof, sizeof(proof));
+                if (got == waiting_len && memcmp(proof, waiting, (size_t)got) == 0) {
+                    close(fd);
+                    unlink(ready_path);
+                    unlink(wait_path);
+                    return 0;
+                }
+            }
+            close(fd);
+        }
+        struct timespec now = {0};
+        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+            long long now_ns = (long long)now.tv_sec * 1000000000LL +
+                               (long long)now.tv_nsec;
+            if (now_ns >= deadline_ns) break;
+        }
+        nanosleep(&sleep_ts, NULL);
+    }
+    unlink(wait_path);
+    unlink(tmp_path);
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+static void await_runtime_scope_barrier(int argc, char **argv) {
+    if (getpid() != 1) return;
+    char nonce[SCOPE_NONCE_HEX_LEN + 1];
+    if (parse_scope_nonce(argc, argv, nonce) < 0)
+        die("invalid or missing xenoid.scope_nonce");
+    if (run_runtime_scope_barrier(PIVOT_STAGING_DIR, nonce, 30000L, 1) < 0)
+        die("runtime scope registration barrier failed");
+}
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: %s <rootfs.img> <data.img|-> [--test|init args...]\n", argv[0]);
@@ -165,18 +346,20 @@ int main(int argc, char **argv) {
     /* 6. tmpfs staging for the proc overlay helper (keeps host paths out of mountinfo) */
     xmkdir_p("/mnt/vendor/persist_staging");
     if (mount("tmpfs", "/mnt/vendor/persist_staging", "tmpfs", 0, "mode=0700,uid=0,gid=0") < 0)
-        fprintf(stderr, "warn: tmpfs /mnt/vendor/persist_staging: %s\n", strerror(errno));
+        die("tmpfs /mnt/vendor/persist_staging");
 
     /* 7. detach the old overlay root entirely (volume mounts under it disappear) */
     umount2("/oldroot", MNT_DETACH);
 
-    if (argc >= next && !strcmp(argv[next], "--test")) {
+    if (argc > next && !strcmp(argv[next], "--test")) {
         /* diagnostics: dump mountinfo + statfs */
         char buf[4096];
         int fd = open("/proc/self/mountinfo", O_RDONLY);
         ssize_t r;
         if (fd >= 0) {
-            while ((r = read(fd, buf, sizeof(buf))) > 0) write(1, buf, r);
+            while ((r = read(fd, buf, sizeof(buf))) > 0) {
+                if (write(1, buf, (size_t)r) < 0) break;
+            }
             close(fd);
         }
         struct statfs sf;
@@ -189,9 +372,17 @@ int main(int argc, char **argv) {
         _exit(0);
     }
 
-    /* 8. exec the real init as PID 1 replacement */
-    const char *init = argc > next ? argv[next] : "/init";
-    execv(init, argv + next);
-    die("execv %s", init);
+    /* 8. fail-closed barrier: wait until host registers BPF LSM + kmod scope */
+    await_runtime_scope_barrier(argc, argv);
+
+    /* 9. exec the real init as PID 1 replacement */
+    if (argc > next) {
+        execv(argv[next], argv + next);
+        die("execv %s", argv[next]);
+    } else {
+        char *default_argv[] = {"/init", NULL};
+        execv("/init", default_argv);
+        die("execv /init");
+    }
     return 1;
 }

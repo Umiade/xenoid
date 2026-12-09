@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 import time
 from typing import (
     Any,
@@ -50,12 +51,14 @@ from urllib.parse import urlparse
 from .config import InstanceContext, InstanceError, InstanceLease, XenoidConfig
 from .daemon_client import DAEMON_TOKEN_PATH, INSPECTION_STATUS_SCHEMA
 from .operation_lock import instance_operation_lock
-from .process import Redactor
+from .process import Redactor, run_bounded
 from .sensitive import scan_sensitive_bytes
-from .util import bounded_timeout, host_info, run, which
+from .util import bounded_timeout, command_timeout, host_info, run, which
 
 
 APP_SCHEMA = "dev.xenoid.research-app/v1"
+APP_INSTALL_JOURNAL_SCHEMA = "dev.xenoid.app-install-journal/v2"
+APP_INSTALL_JOURNAL_FILENAME = "app-install.json"
 LOGCAT_SCHEMA = "dev.xenoid.research-logcat/v1"
 PORT_FORWARD_SCHEMA = "dev.xenoid.research-port-forward/v1"
 JDWP_SCHEMA = "dev.xenoid.research-jdwp/v1"
@@ -69,6 +72,13 @@ INSPECTION_CLEANUP_SCHEMA = "dev.xenoid.research-cleanup/v1"
 PROTECTED_CONTROL_PACKAGE = "dev.xenoid.daemon"
 
 MAX_APK_UPLOAD_BYTES = 1024 * 1024 * 1024
+MAX_APK_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
+MAX_APK_ZIP_ENTRIES = 100_000
+MAX_APK_SET_COUNT = 64
+APP_INSTALL_DEFAULT_TIMEOUT = 180.0
+APP_INSTALL_CLEANUP_TIMEOUT = 15.0
+ANDROID_TARGET_API_LEVEL = 33
+_ANDROID_RUNTIME_PERMISSION_API_LEVEL = 23
 MAX_CA_CERT_BYTES = 64 * 1024
 MAX_LOGCAT_LINES = 5000
 DEFAULT_LOGCAT_RING_LINES = 500
@@ -164,6 +174,17 @@ _CAPTURE_ID_RE = re.compile(r"^[0-9a-f]{16,32}$")
 _SAFE_IFACE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,15}$")
 _SAFE_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.js$")
 _TOKEN_LEAK_RE = re.compile(r"(X-Xenoid-Token:\s*)[0-9a-f]{32}", re.IGNORECASE)
+_SPLIT_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.]*$")
+_SPLIT_TYPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
+_SAFE_APK_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_INSTALL_SESSION_RE = re.compile(r"Success: created install session \[([1-9][0-9]{0,9})\]")
+_ANDROID_CODENAME_SDK: Mapping[str, int] = {
+    "Q": 29,
+    "R": 30,
+    "S": 31,
+    "Sv2": 32,
+    "Tiramisu": 33,
+}
 
 _PCAP_MAGICS = (
     b"\xd4\xc3\xb2\xa1",
@@ -273,6 +294,36 @@ EngineRunner = Callable[
     subprocess.CompletedProcess,
 ]
 
+
+
+@dataclass(frozen=True)
+class InspectedApk:
+    """Structured manifest & API-33 signer metadata extracted from one staged APK."""
+
+    package_name: str
+    version_code: int
+    split_name: str = ""
+    min_sdk: int = 1
+    signers_sha256: tuple[str, ...] = ()
+    uses_splits: tuple[str, ...] = ()
+    config_for_split: str = ""
+    required_split_types: tuple[str, ...] = ()
+    split_types: tuple[str, ...] = ()
+    native_abis: tuple[str, ...] = ()
+    # Base manifest requests whose applicability can be established offline.
+    requested_permissions: tuple[str, ...] = ()
+
+
+ApkInspector = Callable[[Path, float], InspectedApk]
+
+
+@dataclass(frozen=True)
+class _StagedApkMember:
+    staged_path: Path
+    size: int
+    sha256: str
+    zip_native_abis: tuple[str, ...]
+    inspected: InspectedApk
 
 @dataclass(frozen=True)
 class ParsedCaCertificate:
@@ -946,6 +997,7 @@ class ResearchController:
         restart_callback: Optional[Callable[[ResearchRuntimeAdapter], dict[str, Any]]] = None,
         logcat_ring_lines: int = DEFAULT_LOGCAT_RING_LINES,
         logcat_ring_bytes: int = DEFAULT_LOGCAT_RING_BYTES,
+        apk_inspector: Optional[ApkInspector] = None,
     ) -> None:
         self.runtime = runtime
         self._daemon_factory = daemon_factory
@@ -961,7 +1013,7 @@ class ResearchController:
             max_lines=logcat_ring_lines,
             max_bytes=logcat_ring_bytes,
         )
-
+        self._apk_inspector = apk_inspector
     @property
     def context(self) -> InstanceContext:
         return self.runtime.context
@@ -1005,6 +1057,8 @@ class ResearchController:
         lease = self.lease
         return {lease.android_adb_port, lease.android_daemon_port, lease.rootd_port}
 
+
+
     def _root_exec_checked(
         self,
         command: str,
@@ -1012,9 +1066,11 @@ class ResearchController:
         schema: str,
         error_code: str = "root_exec_failed",
         timeout: float = 30.0,
+        client: Any = None,
     ) -> dict[str, Any]:
-        client = self._daemon(timeout=timeout)
-        response = client.root_exec(command)
+        response = (self._daemon(timeout=timeout) if client is None else client).root_exec(
+            command, timeout=timeout
+        )
         if not isinstance(response, Mapping) or response.get("ok") is not True:
             raw_err = (
                 str(response.get("errorCode") or response.get("error") or error_code)
@@ -1455,105 +1511,1216 @@ class ResearchController:
     # Domain 1: App lifecycle, bounded logcat ring, port forward, JDWP
     # ------------------------------------------------------------------
 
+    def _install_journal_path(self) -> Path:
+        return self.context.state_root / APP_INSTALL_JOURNAL_FILENAME
+
+    def _write_install_journal(self, record: Mapping[str, Any]) -> None:
+        _atomic_write_private_json(self._install_journal_path(), record, schema=APP_SCHEMA)
+
+    def _clear_install_journal(self) -> None:
+        try:
+            self._install_journal_path().unlink()
+        except FileNotFoundError:
+            pass
+
+    @staticmethod
+    def _remaining_deadline(deadline: float) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ResearchError("apk_install_timeout", "APK install deadline exceeded", schema=APP_SCHEMA)
+        return remaining
+
+    def _install_container(self, deadline: float) -> str:
+        with command_timeout(self._remaining_deadline(deadline)):
+            runtime = self.runtime.observe_runtime_envelope()
+        self._remaining_deadline(deadline)
+        container_id = runtime.get("containerId")
+        if (
+            runtime.get("state") != "running" or runtime.get("ownershipValid") is not True
+            or not isinstance(container_id, str) or not _HEX64_RE.fullmatch(container_id)
+        ):
+            raise ResearchError("resource_conflict", "owned install container unavailable", schema=APP_SCHEMA)
+        return container_id
+
+    def _install_adb(self, args: list[str], deadline: float) -> dict[str, Any]:
+        remaining = self._remaining_deadline(deadline)
+        with command_timeout(remaining):
+            return self.runtime.adb(args, timeout=remaining)
+
+    def _inspect_install_session(
+        self, client: Any, record: Mapping[str, Any], deadline: float
+    ) -> tuple[str, Optional[int]]:
+        session_id = record["sessionId"]
+        # API 33 wraps key=value pairs, with blank lines within each active record.
+        cmd = (
+            "set -o pipefail; dumpsys package installs | "
+            f"awk -v id={session_id} '"
+            "/^Active install sessions:$/ {active=1; next} "
+            "/^(Orphaned|Finalized|Historical) install sessions:$/ {if(active) done=1; active=0} "
+            "active && /^[[:space:]]+Active (Child )?Session [0-9]+:/ {found=($NF==id \":\")} "
+            "active && found {print} END {if(done) print \"---ACTIVE-END---\"; else exit 1}'"
+        )
+        try:
+            reply = client.root_exec(cmd, timeout=self._remaining_deadline(deadline))
+        except (OSError, ResearchError):
+            return "unreadable", None
+        if time.monotonic() >= deadline or not isinstance(reply, Mapping) or reply.get("ok") is not True:
+            return "unreadable", None
+        text, marker, tail = str(reply.get("stdout", "")).partition("---ACTIVE-END---")
+        if not marker or tail.strip():
+            return "unreadable", None
+        if not text.strip():
+            return "missing", None
+        if not text.lstrip().startswith(f"Active Session {session_id}:\n"):
+            return "unreadable", None
+        fields = dict(re.findall(r"(?:^|\s)([\w.]+)=([^\s]+)", text.partition("mFinalStatus=")[0]))
+        flags = record["flags"]
+        stamp = fields.get("createdMillis", "")
+        install_flags = fields.get("installFlags", "")
+        if (
+            fields.get("userId") != "0"
+            or fields.get("mOriginalInstallerUid") != "0" or fields.get("mInstallerUid") != "0"
+            or fields.get("appPackageName") != record["packageName"]
+            or fields.get("sizeBytes") != str(flags["totalBytes"])
+            or fields.get("mode") != "1"
+            or fields.get("isMultiPackage") != "false" or fields.get("isStaged") != "false"
+            or not re.fullmatch(r"[1-9][0-9]{0,18}", stamp)
+            or not re.fullmatch(r"0x[0-9a-fA-F]{1,8}", install_flags)
+        ):
+            return "foreign", None
+        expected_flags = (0x2 if flags["replace"] else 0) | (0x100 if flags["grantPermissions"] else 0)
+        created = int(stamp)
+        if (
+            int(install_flags, 16) & 0x102 != expected_flags
+            or (record["sessionCreatedMillis"] is not None and created != record["sessionCreatedMillis"])
+        ):
+            return "foreign", None
+        if any(fields.get(key) != "false" for key in ("mSealed", "mCommitted", "mDestroyed")):
+            return "not_open", None
+        return "open", created
+
+    def _abandon_install_session(self, client: Any, session_id: int, deadline: float) -> bool:
+        try:
+            reply = client.root_exec(f"pm install-abandon {session_id}", timeout=self._remaining_deadline(deadline))
+        except (OSError, ResearchError):
+            return False
+        return self._install_terminal_line(reply) == (True, "Success")
+
+    def _cleanup_guest_staging(
+        self, client: Any, staging_path: str, *, is_dir: bool, deadline: float
+    ) -> None:
+        flag = "-rf" if is_dir else "-f"
+        try:
+            reply = client.root_exec(
+                f"rm {flag} -- {shlex.quote(staging_path)}", timeout=self._remaining_deadline(deadline)
+            )
+            if isinstance(reply, Mapping) and reply.get("ok") is True:
+                return
+            self._install_adb(["shell", "rm", flag, "--", staging_path], deadline)
+        except (OSError, ResearchError):
+            pass
+
+    @staticmethod
+    def _install_terminal_line(reply: Any) -> tuple[bool, str]:
+        if not isinstance(reply, Mapping):
+            return False, ""
+        stdout = reply.get("stdout")
+        last = stdout.strip().rpartition("\n")[2] if isinstance(stdout, str) else ""
+        return reply.get("ok") is True, last
+
+    @staticmethod
+    def _install_unknown() -> ResearchError:
+        return ResearchError(
+            "apk_install_state_unknown", "pending APK install could not be proven; journal retained",
+            schema=APP_SCHEMA, detail={"journalPreserved": True},
+        )
+
+
+    @staticmethod
+    def _verify_commit_postcondition(record: Mapping[str, Any], post: Mapping[str, Any]) -> bool:
+        pre = record["preInstall"]
+        expected = {
+            (f"split_{entry['name']}.apk" if entry["name"] else "base.apk"): [entry["size"], entry["sha256"]]
+            for entry in record["expectedMembers"]
+        }
+        if pre.get("readable") is not True or post.get("readable") is not True or post.get("members") != expected:
+            return False
+        members_changed = pre["members"] != expected
+        if not record["flags"]["grantPermissions"]:
+            return members_changed
+        # The package manager resolves feature/resource conditions and adds implicit
+        # requests. Do not infer the required grants from rows that happen to exist
+        # in the user permission state (an ungranted permission may have no row).
+        if not post["requestedPermissions"].issuperset(record.get("manifestPermissions", ())):
+            return False
+        required = post["requiredRuntimePermissions"]
+        if not required.issubset(post["grantedRuntimePermissions"]):
+            return False
+        before = pre.get("grantedRuntimePermissions")
+        return members_changed or (before is not None and bool(required.difference(before)))
+
+    def _recover_interrupted_install_journal(
+        self, client: Any, container_id: str, incoming: Mapping[str, Any], deadline: float
+    ) -> tuple[Optional[dict[str, Any]], bool]:
+        try:
+            record = _read_private_json(self._install_journal_path(), schema=APP_SCHEMA)
+        except ResearchError as exc:
+            raise self._install_unknown() from exc
+        if record is None:
+            return None, False
+        phase = record.get("phase")
+        op_id = record.get("opId")
+        staging = f"/data/local/tmp/.apk-set-{op_id}"
+        flags = record.get("flags")
+        session_id = record.get("sessionId")
+        stamp = record.get("sessionCreatedMillis")
+        if (
+            record.get("schema") != APP_INSTALL_JOURNAL_SCHEMA
+            or phase not in ("creating", "created", "written", "committing")
+            or not isinstance(op_id, str) or _HEX32_RE.fullmatch(op_id) is None
+            or record.get("stagingDir") != staging
+            or type(record.get("userId")) is not int or record["userId"] != 0
+            or not isinstance(record.get("containerId"), str) or not _HEX64_RE.fullmatch(record["containerId"])
+            or not isinstance(flags, dict)
+            or type(flags.get("userId")) is not int or flags["userId"] != 0
+            or type(flags.get("replace")) is not bool or type(flags.get("grantPermissions")) is not bool
+            or type(flags.get("totalBytes")) is not int or not 0 < flags["totalBytes"] <= MAX_APK_UPLOAD_BYTES
+            or (phase == "creating" and (session_id is not None or stamp is not None))
+            or (phase != "creating" and (type(session_id) is not int or not 0 < session_id < 2**31
+                                         or type(stamp) is not int or stamp <= 0))
+        ):
+            raise self._install_unknown()
+        try:
+            validate_package_name(record.get("packageName"), schema=APP_SCHEMA)
+        except ResearchError as exc:
+            raise self._install_unknown() from exc
+
+        same_container = record["containerId"] == container_id
+        result: dict[str, Any] = {"recovered": True, "opId": op_id, "phase": phase, "abandonedSessionId": None}
+        resumed = False
+        if phase == "committing":
+            if not same_container or not self._valid_commit_evidence(record):
+                raise self._install_unknown()
+            if not self._observe_install_commit(client, record, deadline):
+                raise self._install_unknown()
+            result["outcome"] = "committed_verified"
+            resumed = all(incoming.get(key) == record.get(key) for key in (
+                "packageName", "versionCode", "flags", "expectedMembers",
+            ))
+        cleanup_deadline = min(deadline, time.monotonic() + APP_INSTALL_CLEANUP_TIMEOUT)
+        if phase != "committing" and same_container and session_id is not None:
+            state, _ = self._inspect_install_session(client, record, cleanup_deadline)
+            if state == "open" and self._abandon_install_session(client, session_id, cleanup_deadline):
+                result["abandonedSessionId"] = session_id
+            elif state not in {"missing", "foreign"}:
+                raise self._install_unknown()
+        if result["abandonedSessionId"] is None and phase != "committing":
+            result["unconfirmedSession"] = True
+        if same_container:
+            self._cleanup_guest_staging(client, staging, is_dir=True, deadline=cleanup_deadline)
+        self._clear_install_journal()
+        return result, resumed
+
+    @staticmethod
+    def _valid_commit_evidence(record: Mapping[str, Any]) -> bool:
+        members = record.get("expectedMembers")
+        permissions = record.get("manifestPermissions", [])
+        version = record.get("versionCode")
+        pre = record.get("preInstall")
+        if (
+            type(version) is not int or version < 0 or not isinstance(pre, dict)
+            or type(pre.get("readable")) is not bool
+            or (pre["readable"] and not isinstance(pre.get("members"), dict))
+            or not isinstance(members, list) or not 2 <= len(members) <= MAX_APK_SET_COUNT
+            or not isinstance(permissions, list)
+            or any(not isinstance(perm, str) or not _PERMISSION_RE.fullmatch(perm) for perm in permissions)
+        ):
+            return False
+        names: set[str] = set()
+        total = 0
+        for item in members:
+            if not isinstance(item, dict):
+                return False
+            name, size, digest = item.get("name"), item.get("size"), item.get("sha256")
+            if (
+                not isinstance(name, str) or len(name) > 128 or (name and not _SPLIT_NAME_RE.fullmatch(name))
+                or name in names or type(size) is not int or size <= 0
+                or not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest)
+            ):
+                return False
+            names.add(name)
+            total += size
+        grants = pre.get("grantedRuntimePermissions")
+        return (
+            "" in names and total == record["flags"]["totalBytes"]
+            and (grants is None or (isinstance(grants, list) and all(isinstance(p, str) for p in grants)))
+        )
+
+    def _observe_install_commit(self, client: Any, record: Mapping[str, Any], deadline: float) -> bool:
+        # Even an unsealed session might have a commit queued in system_server.
+        # Never abandon or replay after dispatch became possible.
+        state, _ = self._inspect_install_session(client, record, deadline)
+        if state != "missing":
+            return False
+        post = self._query_installed_package_state(
+            client, record["packageName"], deadline,
+            observe_runtime_requirements=record["flags"]["grantPermissions"],
+        )
+        return self._verify_commit_postcondition(record, post)
+
+    @staticmethod
+    def _safe_apk_label(name: str, index: int) -> str:
+        stem = Path(name).name
+        cleaned = _SAFE_APK_NAME_RE.sub("_", stem).strip("._")
+        if not cleaned.lower().endswith(".apk"):
+            cleaned = f"{cleaned or 'part'}.apk"
+        if len(cleaned) > 96:
+            cleaned = cleaned[:92] + ".apk"
+        return f"{index:02d}-{cleaned}"
+
+    @staticmethod
+    def _parse_xmltree_string(raw_val: str) -> Optional[str]:
+        m = re.match(r'^"((?:[^"\\]|\\.)*)"', raw_val.strip())
+        if m:
+            return m.group(1).replace('\\"', '"').replace("\\\\", "\\")
+        m_raw = re.search(r'\(Raw:\s*"((?:[^"\\]|\\.)*)"\)', raw_val)
+        if m_raw:
+            return m_raw.group(1).replace('\\"', '"').replace("\\\\", "\\")
+        return None
+
+    @staticmethod
+    def _parse_xmltree_int(raw_val: str) -> Optional[int]:
+        cleaned = re.sub(r"^\(type\s+0x[0-9a-fA-F]+\)\s*", "", raw_val.strip())
+        tok = cleaned.split()[0] if cleaned else ""
+        if not tok:
+            return None
+        try:
+            return int(tok, 0)
+        except ValueError:
+            return None
+
+    @classmethod
+    def _parse_aapt2_manifest_xmltree(cls, xmltree: str) -> dict[str, Any]:
+        package_name: Optional[str] = None
+        split_name: str = ""
+        config_for_split: str = ""
+        version_code: Optional[int] = None
+        version_code_major: int = 0
+        min_sdk: int = 1
+        uses_splits: list[str] = []
+        required_split_types: list[str] = []
+        split_types: list[str] = []
+        requested_permissions: set[str] = set()
+        permission: Optional[dict[str, str]] = None
+        feature_condition = False
+
+        def collect_permission(attrs: Mapping[str, str]) -> None:
+            # Leave resource-dependent caps and device feature predicates to PM.
+            if feature_condition or "requiredFeature" in attrs or "requiredNotFeature" in attrs:
+                return
+            max_sdk = cls._parse_xmltree_int(attrs["maxSdkVersion"]) if "maxSdkVersion" in attrs else 0
+            if max_sdk is None:
+                return
+            # Hex xmltree values can represent signed Android integer attributes.
+            if 2**31 <= max_sdk < 2**32:
+                max_sdk -= 2**32
+            if max_sdk != 0 and max_sdk < ANDROID_TARGET_API_LEVEL:
+                return
+            name = cls._parse_xmltree_string(attrs.get("name", ""))
+            if name and _PERMISSION_RE.fullmatch(name):
+                requested_permissions.add(name)
+
+        stack: list[tuple[int, str]] = []
+        for line in xmltree.splitlines():
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if stripped.startswith("E: "):
+                elem = stripped[3:].split("(", 1)[0].strip()
+                while stack and stack[-1][0] >= indent:
+                    if permission is not None and len(stack) == 2:
+                        collect_permission(permission)
+                        permission = None
+                    stack.pop()
+                if len(stack) == 1 and stack[0][1] == "manifest" and elem in (
+                    "uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m",
+                ):
+                    permission = {}
+                    feature_condition = False
+                elif permission is not None and len(stack) == 2 and elem in (
+                    "required-feature", "required-not-feature",
+                ):
+                    feature_condition = True
+                stack.append((indent, elem))
+                continue
+            if not stripped.startswith("A: ") or not stack:
+                continue
+            rest = stripped[3:]
+            if "=" not in rest:
+                continue
+            raw_key, raw_val = rest.split("=", 1)
+            key_no_id = raw_key.split("(", 1)[0]
+            attr = key_no_id.rsplit(":", 1)[-1].strip()
+            current_elem = stack[-1][1]
+            parent_elem = stack[-2][1] if len(stack) >= 2 else ""
+
+            if current_elem == "manifest" and len(stack) == 1:
+                if attr == "package":
+                    val = cls._parse_xmltree_string(raw_val)
+                    if val is not None:
+                        package_name = val
+                elif attr == "split":
+                    val = cls._parse_xmltree_string(raw_val)
+                    if val is not None:
+                        split_name = val
+                elif attr == "configForSplit":
+                    val = cls._parse_xmltree_string(raw_val)
+                    if val is not None:
+                        config_for_split = val
+                elif attr == "versionCode":
+                    parsed = cls._parse_xmltree_int(raw_val)
+                    if parsed is not None:
+                        version_code = parsed
+                elif attr == "versionCodeMajor":
+                    parsed = cls._parse_xmltree_int(raw_val)
+                    if parsed is not None:
+                        version_code_major = parsed
+                elif attr == "requiredSplitTypes":
+                    val = cls._parse_xmltree_string(raw_val)
+                    if val:
+                        required_split_types.extend(
+                            item.strip() for item in val.split(",") if item.strip()
+                        )
+                elif attr == "splitTypes":
+                    val = cls._parse_xmltree_string(raw_val)
+                    if val:
+                        split_types.extend(
+                            item.strip() for item in val.split(",") if item.strip()
+                        )
+            elif current_elem == "uses-sdk" and parent_elem == "manifest":
+                if attr == "minSdkVersion":
+                    parsed = cls._parse_xmltree_int(raw_val)
+                    if parsed is not None:
+                        min_sdk = parsed
+                    else:
+                        codename = cls._parse_xmltree_string(raw_val)
+                        if codename is not None:
+                            min_sdk = _ANDROID_CODENAME_SDK.get(codename, 9999)
+            elif current_elem == "uses-split" and parent_elem == "manifest":
+                if attr == "name":
+                    val = cls._parse_xmltree_string(raw_val)
+                    if val:
+                        uses_splits.append(val)
+            elif permission is not None and len(stack) == 2 and key_no_id.startswith((
+                "http://schemas.android.com/apk/res/android:", "android:",
+            )):
+                permission[attr] = raw_val
+
+        if permission is not None:
+            collect_permission(permission)
+        if not package_name or version_code is None:
+            raise ResearchError(
+                "apk_set_invalid",
+                "APK manifest missing required package or versionCode",
+                schema=APP_SCHEMA,
+            )
+        long_version_code = ((version_code_major & 0xFFFFFFFF) << 32) | (version_code & 0xFFFFFFFF)
+        return {
+            "package_name": package_name,
+            "version_code": long_version_code,
+            "split_name": split_name,
+            "config_for_split": config_for_split,
+            "min_sdk": min_sdk,
+            "uses_splits": tuple(uses_splits),
+            "required_split_types": tuple(required_split_types),
+            "split_types": tuple(split_types),
+            # Android 13 parses uses-permission only from the base APK's manifest.
+            "requested_permissions": tuple(sorted(requested_permissions)) if not split_name else (),
+        }
+
+    @staticmethod
+    def _parse_apksigner_api33_signers(stdout: str) -> tuple[str, ...]:
+        verified_line = False
+        plain_signers: list[str] = []
+        targeted_signers: list[tuple[int, int, str]] = []
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if line == "Verifies":
+                verified_line = True
+                continue
+            plain = re.fullmatch(
+                r"Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]{64})",
+                line,
+            )
+            if plain:
+                plain_signers.append(plain.group(1).lower())
+                continue
+            targeted = re.fullmatch(
+                r"Signer \(minSdkVersion=(\d+),\s*maxSdkVersion=(\d+)\) certificate SHA-256 digest:\s*([0-9a-fA-F]{64})",
+                line,
+            )
+            if targeted:
+                targeted_signers.append(
+                    (int(targeted.group(1)), int(targeted.group(2)), targeted.group(3).lower())
+                )
+        if not verified_line:
+            return ()
+        if targeted_signers:
+            if plain_signers:
+                return ()
+            covering = sorted(
+                {
+                    digest
+                    for low, high, digest in targeted_signers
+                    if low <= ANDROID_TARGET_API_LEVEL <= high
+                }
+            )
+            return tuple(covering)
+        return tuple(sorted(set(plain_signers)))
+
+    def _inspect_staged_apk_sdk(self, staged_path: Path, deadline: float) -> InspectedApk:
+        self._remaining_deadline(deadline)
+        aapt2 = which("aapt2")
+        apksigner = which("apksigner")
+        if aapt2 is None or apksigner is None:
+            raise ResearchError(
+                "apk_set_invalid",
+                "Android SDK aapt2/apksigner tools are unavailable",
+                schema=APP_SCHEMA,
+            )
+
+        xml_buf = bytearray()
+        max_xml_bytes = 8 * 1024 * 1024
+
+        def _collect_xml(chunk: bytes) -> None:
+            if len(xml_buf) + len(chunk) > max_xml_bytes:
+                raise ResearchError(
+                    "apk_set_invalid",
+                    "APK manifest xmltree exceeded size bound",
+                    schema=APP_SCHEMA,
+                )
+            xml_buf.extend(chunk)
+
+        xml_res = run_bounded(
+            [aapt2, "dump", "xmltree", "--file", "AndroidManifest.xml", str(staged_path)],
+            cwd=self.context.project_root,
+            deadline=deadline,
+            project_root=self.context.project_root,
+            stdout_consumer=_collect_xml,
+        )
+        if xml_res.state == "timed_out":
+            raise ResearchError("apk_install_timeout", "APK manifest inspection timed out", schema=APP_SCHEMA)
+        if not xml_res.ok:
+            raise ResearchError("apk_set_invalid", "APK manifest parsing failed", schema=APP_SCHEMA)
+        manifest = self._parse_aapt2_manifest_xmltree(xml_buf.decode("utf-8", errors="replace"))
+
+        self._remaining_deadline(deadline)
+        sig_buf = bytearray()
+        max_sig_bytes = 1024 * 1024
+
+        def _collect_sig(chunk: bytes) -> None:
+            if len(sig_buf) + len(chunk) > max_sig_bytes:
+                raise ResearchError(
+                    "apk_set_invalid",
+                    "APK signature verification output exceeded size bound",
+                    schema=APP_SCHEMA,
+                )
+            sig_buf.extend(chunk)
+
+        sig_res = run_bounded(
+            [
+                apksigner,
+                "verify",
+                "--verbose",
+                "--print-certs",
+                "--min-sdk-version",
+                str(ANDROID_TARGET_API_LEVEL),
+                "--max-sdk-version",
+                str(ANDROID_TARGET_API_LEVEL),
+                str(staged_path),
+            ],
+            cwd=self.context.project_root,
+            deadline=deadline,
+            project_root=self.context.project_root,
+            stdout_consumer=_collect_sig,
+        )
+        if sig_res.state == "timed_out":
+            raise ResearchError("apk_install_timeout", "APK signature verification timed out", schema=APP_SCHEMA)
+        if not sig_res.ok:
+            raise ResearchError(
+                "apk_signer_mismatch",
+                "APK signature failed API 33 verification",
+                schema=APP_SCHEMA,
+            )
+        signers = self._parse_apksigner_api33_signers(sig_buf.decode("utf-8", errors="replace"))
+        if not signers:
+            raise ResearchError(
+                "apk_signer_mismatch",
+                "APK signature did not verify any active API 33 signer",
+                schema=APP_SCHEMA,
+            )
+        return InspectedApk(
+            package_name=manifest["package_name"],
+            version_code=manifest["version_code"],
+            split_name=manifest["split_name"],
+            min_sdk=manifest["min_sdk"],
+            signers_sha256=signers,
+            uses_splits=manifest["uses_splits"],
+            config_for_split=manifest["config_for_split"],
+            required_split_types=manifest["required_split_types"],
+            split_types=manifest["split_types"],
+            requested_permissions=manifest["requested_permissions"],
+        )
+
+    def _stage_and_inspect_apk_set(
+        self,
+        apk_path: Union[str, Path],
+        split_paths: Sequence[Union[str, Path]],
+        stage_root: Path,
+        deadline: float,
+    ) -> list[_StagedApkMember]:
+        if not isinstance(apk_path, (str, Path)):
+            raise ResearchError("apk_set_invalid", "apk_path must be a file path", schema=APP_SCHEMA)
+        if isinstance(split_paths, (str, bytes)) or not isinstance(split_paths, Sequence):
+            raise ResearchError("apk_set_invalid", "split_paths must be a sequence of file paths", schema=APP_SCHEMA)
+        raw_inputs: list[Path] = [Path(apk_path).expanduser()]
+        for item in split_paths:
+            if not isinstance(item, (str, Path)):
+                raise ResearchError("apk_set_invalid", "split path must be a file path", schema=APP_SCHEMA)
+            raw_inputs.append(Path(item).expanduser())
+        if not 1 <= len(raw_inputs) <= MAX_APK_SET_COUNT:
+            raise ResearchError(
+                "apk_set_invalid",
+                f"APK install set must contain between 1 and {MAX_APK_SET_COUNT} members",
+                schema=APP_SCHEMA,
+            )
+
+        # 1. Stream-copy every source APK into private 0700 host staging first using O_NOFOLLOW.
+        staged_raw: list[tuple[Path, int, str]] = []
+        total_compressed = 0
+        open_flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        for idx, source_path in enumerate(raw_inputs):
+            self._remaining_deadline(deadline)
+            try:
+                src_fd = os.open(source_path, open_flags)
+            except OSError as exc:
+                raise ResearchError(
+                    "apk_set_invalid",
+                    "APK input is inaccessible or a symlink",
+                    schema=APP_SCHEMA,
+                ) from exc
+            staged_dest = stage_root / f"member-{idx:02d}.apk"
+            digest = hashlib.sha256()
+            copied = 0
+            header = b""
+            try:
+                st = os.fstat(src_fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                    raise ResearchError(
+                        "apk_set_invalid",
+                        "APK input must be a non-empty regular file",
+                        schema=APP_SCHEMA,
+                    )
+                if total_compressed + st.st_size > MAX_APK_UPLOAD_BYTES:
+                    raise ResearchError(
+                        "apk_set_invalid",
+                        "APK install set exceeds 1 GiB compressed size limit",
+                        schema=APP_SCHEMA,
+                    )
+                dst_fd = os.open(
+                    staged_dest,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                )
+                try:
+                    with os.fdopen(dst_fd, "wb") as dst_file:
+                        while True:
+                            self._remaining_deadline(deadline)
+                            chunk = os.read(src_fd, 256 * 1024)
+                            if not chunk:
+                                break
+                            if len(header) < 4:
+                                header += chunk[: 4 - len(header)]
+                            copied += len(chunk)
+                            if total_compressed + copied > MAX_APK_UPLOAD_BYTES:
+                                raise ResearchError(
+                                    "apk_set_invalid",
+                                    "APK install set exceeds 1 GiB compressed size limit",
+                                    schema=APP_SCHEMA,
+                                )
+                            digest.update(chunk)
+                            dst_file.write(chunk)
+                        dst_file.flush()
+                except Exception:
+                    try:
+                        staged_dest.unlink()
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                os.close(src_fd)
+
+            if copied <= 0 or header != b"PK\x03\x04":
+                raise ResearchError(
+                    "apk_set_invalid",
+                    "staged APK input is not a valid ZIP archive",
+                    schema=APP_SCHEMA,
+                )
+            total_compressed += copied
+            staged_raw.append((staged_dest, copied, digest.hexdigest()))
+
+        # 2. Bounded ZIP inspection and SDK manifest+signer verification ONLY on fixed staged bytes.
+        inspector = self._apk_inspector or self._inspect_staged_apk_sdk
+        total_entries = 0
+        total_uncompressed = 0
+        members: list[_StagedApkMember] = []
+        for staged_dest, size, digest_hex in staged_raw:
+            self._remaining_deadline(deadline)
+            native_abis: set[str] = set()
+            has_manifest = False
+            try:
+                with zipfile.ZipFile(staged_dest, "r") as zf:
+                    infos = zf.infolist()
+                    total_entries += len(infos)
+                    if total_entries > MAX_APK_ZIP_ENTRIES:
+                        raise ResearchError(
+                            "apk_set_invalid",
+                            "APK install set exceeds maximum ZIP entry count",
+                            schema=APP_SCHEMA,
+                        )
+                    for info in infos:
+                        if info.flag_bits & 0x1:
+                            raise ResearchError(
+                                "apk_set_invalid",
+                                "encrypted entry inside APK rejected",
+                                schema=APP_SCHEMA,
+                            )
+                        mode = (info.external_attr >> 16) & 0o170000
+                        if mode == stat.S_IFLNK:
+                            raise ResearchError(
+                                "apk_set_invalid",
+                                "symlink entry inside APK rejected",
+                                schema=APP_SCHEMA,
+                            )
+                        normalized = info.filename.replace("\\", "/")
+                        parts = [p for p in normalized.split("/") if p]
+                        if normalized.startswith("/") or not parts or any(p in {".", ".."} for p in parts):
+                            raise ResearchError(
+                                "apk_set_invalid",
+                                "unsafe path entry inside APK rejected",
+                                schema=APP_SCHEMA,
+                            )
+                        if info.file_size < 0 or info.file_size > MAX_APK_UNCOMPRESSED_BYTES:
+                            raise ResearchError(
+                                "apk_set_invalid",
+                                "APK entry exceeds uncompressed size limit",
+                                schema=APP_SCHEMA,
+                            )
+                        total_uncompressed += info.file_size
+                        if total_uncompressed > MAX_APK_UNCOMPRESSED_BYTES:
+                            raise ResearchError(
+                                "apk_set_invalid",
+                                "APK install set exceeds 4 GiB uncompressed size limit",
+                                schema=APP_SCHEMA,
+                            )
+                        if normalized == "AndroidManifest.xml":
+                            has_manifest = True
+                        elif (
+                            not info.is_dir()
+                            and len(parts) >= 3
+                            and parts[0] == "lib"
+                            and parts[-1].endswith(".so")
+                        ):
+                            native_abis.add(parts[1])
+            except zipfile.BadZipFile as exc:
+                raise ResearchError(
+                    "apk_set_invalid",
+                    "corrupt APK ZIP archive",
+                    schema=APP_SCHEMA,
+                ) from exc
+            if not has_manifest:
+                raise ResearchError(
+                    "apk_set_invalid",
+                    "APK archive missing AndroidManifest.xml",
+                    schema=APP_SCHEMA,
+                )
+            inspected = inspector(staged_dest, deadline)
+            if not isinstance(inspected, InspectedApk):
+                raise ResearchError(
+                    "apk_set_invalid",
+                    "APK inspector returned invalid metadata",
+                    schema=APP_SCHEMA,
+                )
+            members.append(
+                _StagedApkMember(
+                    staged_path=staged_dest,
+                    size=size,
+                    sha256=digest_hex,
+                    zip_native_abis=tuple(sorted(native_abis)),
+                    inspected=inspected,
+                )
+            )
+
+        # 3. Validate cross-member invariants before touching guest.
+        bases = [m for m in members if not m.inspected.split_name]
+        if len(bases) != 1:
+            raise ResearchError(
+                "apk_set_invalid",
+                "APK install set must contain exactly one base APK",
+                schema=APP_SCHEMA,
+            )
+        base = bases[0]
+        try:
+            package_name = validate_package_name(
+                base.inspected.package_name,
+                allow_control_package=False,
+                schema=APP_SCHEMA,
+            )
+        except ResearchError as exc:
+            if exc.code == "protected_package":
+                raise
+            raise ResearchError("apk_set_invalid", "invalid package name in APK manifest", schema=APP_SCHEMA) from exc
+
+        version_code = base.inspected.version_code
+        if isinstance(version_code, bool) or not isinstance(version_code, int) or version_code < 0:
+            raise ResearchError("apk_set_invalid", "invalid versionCode in APK manifest", schema=APP_SCHEMA)
+
+        base_signers = frozenset(d.lower() for d in base.inspected.signers_sha256 if isinstance(d, str))
+        if not base_signers or any(_HEX64_RE.fullmatch(d) is None for d in base_signers):
+            raise ResearchError("apk_signer_mismatch", "base APK missing verified API 33 signers", schema=APP_SCHEMA)
+
+        seen_splits: set[str] = set()
+        splits: list[_StagedApkMember] = []
+        for member in members:
+            ins = member.inspected
+            if ins.package_name != package_name:
+                raise ResearchError(
+                    "apk_set_invalid",
+                    "APK set members do not share identical packageName",
+                    schema=APP_SCHEMA,
+                )
+            if isinstance(ins.version_code, bool) or ins.version_code != version_code:
+                raise ResearchError(
+                    "apk_set_invalid",
+                    "APK set members do not share identical longVersionCode",
+                    schema=APP_SCHEMA,
+                )
+            member_signers = frozenset(d.lower() for d in ins.signers_sha256 if isinstance(d, str))
+            if not member_signers or any(_HEX64_RE.fullmatch(d) is None for d in member_signers) or member_signers != base_signers:
+                raise ResearchError(
+                    "apk_signer_mismatch",
+                    "APK set members do not share identical API 33 signers",
+                    schema=APP_SCHEMA,
+                )
+            if isinstance(ins.min_sdk, bool) or not isinstance(ins.min_sdk, int) or ins.min_sdk < 1:
+                raise ResearchError("apk_set_invalid", "invalid minSdkVersion in APK manifest", schema=APP_SCHEMA)
+            if ins.min_sdk > ANDROID_TARGET_API_LEVEL:
+                raise ResearchError(
+                    "apk_sdk_unsupported",
+                    "APK minSdkVersion exceeds Android 13 (API 33)",
+                    schema=APP_SCHEMA,
+                )
+            member_abis = set(member.zip_native_abis) | set(ins.native_abis)
+            if member_abis and "arm64-v8a" not in member_abis:
+                raise ResearchError(
+                    "apk_abi_unsupported",
+                    "APK member contains native libraries without arm64-v8a support",
+                    schema=APP_SCHEMA,
+                )
+            if ins.split_name:
+                if len(ins.split_name) > 128 or _SPLIT_NAME_RE.fullmatch(ins.split_name) is None:
+                    raise ResearchError("apk_set_invalid", "invalid splitName in APK manifest", schema=APP_SCHEMA)
+                if ins.split_name in seen_splits:
+                    raise ResearchError("apk_set_invalid", "duplicate splitName in APK set", schema=APP_SCHEMA)
+                seen_splits.add(ins.split_name)
+                splits.append(member)
+            else:
+                if ins.uses_splits or ins.config_for_split:
+                    raise ResearchError(
+                        "apk_set_invalid",
+                        "base APK must not declare uses-split or configForSplit",
+                        schema=APP_SCHEMA,
+                    )
+
+        # Dependency graph: uses-split + configForSplit targets exist and are acyclic.
+        deps_graph: dict[str, set[str]] = {name: set() for name in seen_splits}
+        for member in splits:
+            sname = member.inspected.split_name
+            if member.inspected.config_for_split:
+                target = member.inspected.config_for_split
+                if target == sname:
+                    raise ResearchError("apk_set_invalid", "split configForSplit references itself", schema=APP_SCHEMA)
+                if target not in seen_splits:
+                    raise ResearchError("apk_split_missing", "configForSplit target split missing from set", schema=APP_SCHEMA)
+                deps_graph[sname].add(target)
+            for dep in member.inspected.uses_splits:
+                if dep == sname:
+                    raise ResearchError("apk_set_invalid", "split uses-split references itself", schema=APP_SCHEMA)
+                if dep not in seen_splits:
+                    raise ResearchError("apk_split_missing", "uses-split target missing from set", schema=APP_SCHEMA)
+                deps_graph[sname].add(dep)
+
+        visit_state: dict[str, int] = {}
+
+        def _check_acyclic(node: str) -> None:
+            state = visit_state.get(node, 0)
+            if state == 1:
+                raise ResearchError("apk_set_invalid", "cyclic split dependency detected", schema=APP_SCHEMA)
+            if state == 2:
+                return
+            visit_state[node] = 1
+            for nxt in sorted(deps_graph.get(node, ())):
+                _check_acyclic(nxt)
+            visit_state[node] = 2
+
+        for split_node in sorted(deps_graph):
+            _check_acyclic(split_node)
+
+        # API 33 requiredSplitTypes satisfied by union of splitTypes across set.
+        required_types: set[str] = set()
+        provided_types: set[str] = set()
+        for member in members:
+            for item in member.inspected.required_split_types:
+                if _SPLIT_TYPE_RE.fullmatch(item) is None:
+                    raise ResearchError("apk_set_invalid", "invalid requiredSplitTypes entry", schema=APP_SCHEMA)
+                required_types.add(item)
+            for item in member.inspected.split_types:
+                if _SPLIT_TYPE_RE.fullmatch(item) is None:
+                    raise ResearchError("apk_set_invalid", "invalid splitTypes entry", schema=APP_SCHEMA)
+                provided_types.add(item)
+        if not required_types.issubset(provided_types):
+            raise ResearchError(
+                "apk_split_missing",
+                "requiredSplitTypes not satisfied by provided splitTypes",
+                schema=APP_SCHEMA,
+            )
+
+        # Canonical deterministic order: base ("") first, then splits sorted by splitName.
+        return [base, *sorted(splits, key=lambda item: item.inspected.split_name)]
+
+    @staticmethod
+    def _parse_install_permission_state(
+        dump: str, package_name: str,
+    ) -> Optional[tuple[Optional[int], set[str], list[str]]]:
+        in_packages = in_target = installed = user0 = requested_section = runtime_section = False
+        target_sdk: Optional[int] = None
+        requested: set[str] = set()
+        grants: list[str] = []
+        for line in dump.splitlines():
+            text = line.strip()
+            if not text:
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 0:
+                if in_target:
+                    break
+                in_packages = text == "Packages:"
+            elif indent == 2 and in_packages:
+                if in_target:
+                    break
+                in_target = text.startswith(f"Package [{package_name}] (")
+            elif in_target and indent == 4:
+                runtime_section = user0 = False
+                requested_section = text == "requested permissions:"
+                if match := re.fullmatch(r"User 0: .*\binstalled=(true|false)(?: .*)?", text):
+                    user0 = True
+                    installed = match[1] == "true"
+                elif text.startswith("versionCode=") and (match := re.search(r"\btargetSdk=([0-9]{1,10})$", text)):
+                    target_sdk = int(match[1])
+            elif in_target and indent == 6:
+                runtime_section = user0 and text == "runtime permissions:"
+                if requested_section:
+                    if _PERMISSION_RE.fullmatch(text) is None:
+                        return None
+                    requested.add(text)
+            elif runtime_section and indent == 8:
+                match = re.fullmatch(r"([^:]+): granted=(true|false)(?:, flags=\[ (.+)\])?", text)
+                if match is None or _PERMISSION_RE.fullmatch(match[1]) is None:
+                    return None
+                if match[2] == "true":
+                    # For pre-M targets, -g clears review/revocation-compat flags
+                    # instead of changing an already-granted runtime bit.
+                    if (target_sdk is not None and target_sdk < _ANDROID_RUNTIME_PERMISSION_API_LEVEL
+                            and match[3] and any(flag in ("REVIEW_REQUIRED", "REVOKED_COMPAT")
+                                                 for flag in match[3].split("|"))):
+                        continue
+                    grants.append(match[1])
+        return (target_sdk, requested, sorted(grants)) if installed else None
+
+    def _query_installed_package_state(
+        self, client: Any, package_name: str, deadline: float, *, observe_runtime_requirements: bool = False,
+    ) -> dict[str, Any]:
+        # API 33 `pm path` returns 1 with no output for an absent package. Do
+        # not turn service failures or skipped/hash-failed members into absence.
+        cmd = (
+            f"set -eu; set -o pipefail; pkg={shlex.quote(package_name)}; "
+            "paths=$(pm path --user 0 \"$pkg\" 2>&1) || { "
+            "[ $? -eq 1 ] && [ -z \"$paths\" ] || exit 1; echo '---NOT_INSTALLED---'; exit 0; }; "
+            "echo '---MEMBERS---'; "
+            "printf '%s\\n' \"$paths\" | while IFS= read -r line; do "
+            "case \"$line\" in package:/*) p=${line#package:};; *) exit 1;; esac; "
+            "[ -f \"$p\" ]; [ ! -L \"$p\" ]; sz=$(stat -c %s \"$p\"); "
+            "h=$(sha256sum \"$p\"); printf '%s|%s|%s\\n' \"${p##*/}\" \"$sz\" \"${h%% *}\"; done; "
+            "echo '---PERMS---'; dumpsys package \"$pkg\"; "
+        )
+        if observe_runtime_requirements:
+            # Read protection levels from the live registry, including custom
+            # permissions. Filter in the guest to stay within rootd's output bound.
+            cmd += (
+                "echo '---DANGEROUS---'; dumpsys package permissions | awk '"
+                "/^Permissions:$/ {seen=registry=1; next} "
+                "/DUMP TIMEOUT/ {exit 1} /^[^[:space:]]/ {registry=0} "
+                "registry && /^  Permission \\[/ {"
+                "if (pending) exit 1; name=substr($2,2,length($2)-2); pending=1} "
+                "registry && /^    uid=.* prot=/ {if (!pending) exit 1; "
+                "if ($NF ~ /^prot=dangerous(\\||$)/) print name, substr($NF,6); pending=0} "
+                "END {if (!seen || pending) exit 1}'; "
+            )
+        cmd += (
+            "again=$(pm path --user 0 \"$pkg\"); [ \"$paths\" = \"$again\" ]; echo '---END---'"
+        )
+        unknown = {"readable": False}
+        try:
+            reply = client.root_exec(cmd, timeout=self._remaining_deadline(deadline))
+        except (OSError, ResearchError):
+            return unknown
+        if time.monotonic() >= deadline or not isinstance(reply, Mapping) or reply.get("ok") is not True:
+            return unknown
+        stdout = str(reply.get("stdout", "")).strip()
+        if stdout == "---NOT_INSTALLED---":
+            return {"readable": True, "members": {}, "grantedRuntimePermissions": []}
+        member_rows, sep, dump = stdout.removeprefix("---MEMBERS---\n").partition("\n---PERMS---\n")
+        if not stdout.startswith("---MEMBERS---\n") or not sep or not dump.endswith("\n---END---"):
+            return unknown
+        permission_state = dump.removesuffix("\n---END---")
+        dump, marker, definitions = permission_state.partition("\n---DANGEROUS---\n")
+        observed = self._parse_install_permission_state(dump, package_name)
+        if observed is None or "DUMP TIMEOUT" in permission_state:
+            return unknown
+        target_sdk, requested, grants = observed
+        members: dict[str, list[Any]] = {}
+        for row in member_rows.splitlines():
+            match = re.fullmatch(r"([A-Za-z0-9_.-]+\.apk)\|([1-9][0-9]{0,18})\|([0-9a-f]{64})", row)
+            if match is None or match[1] in members:
+                return unknown
+            members[match[1]] = [int(match[2]), match[3]]
+        if "base.apk" not in members:
+            return unknown
+        result = {"readable": True, "members": members, "grantedRuntimePermissions": grants if target_sdk is not None else None}
+        if observe_runtime_requirements:
+            if target_sdk is None or not marker or not definitions:
+                return unknown
+            required: set[str] = set()
+            for line in definitions.splitlines():
+                name, _, protection = line.partition(" ")
+                base, _, flags = protection.partition("|")
+                if _PERMISSION_RE.fullmatch(name) is None or base != "dangerous":
+                    return unknown
+                if name in requested and (
+                    target_sdk >= _ANDROID_RUNTIME_PERMISSION_API_LEVEL or "runtime" not in flags.split("|")
+                ):
+                    required.add(name)
+            result.update(requestedPermissions=requested, requiredRuntimePermissions=required)
+        return result
+
     def app_install(
         self,
         apk_path: Union[str, Path],
         *,
+        split_paths: Sequence[Union[str, Path]] = (),
         replace: bool = True,
         grant_permissions: bool = False,
-        timeout: float = 180.0,
+        timeout: float = APP_INSTALL_DEFAULT_TIMEOUT,
     ) -> dict[str, Any]:
-        """Atomically stage and install an APK with bounded verification and cleanup."""
+        """Atomically stage, verify, and install a single APK or base+split APK set."""
         try:
-            with self._locked():
-                resolved, size, digest, prefix_bytes = _read_regular_file_bounded(
-                    apk_path,
-                    max_bytes=MAX_APK_UPLOAD_BYTES,
-                    error_code="apk_source_invalid",
-                    schema=APP_SCHEMA,
-                )
-                header = prefix_bytes[:4] if prefix_bytes is not None else b""
-                if not header:
-                    with resolved.open("rb") as fh:
-                        header = fh.read(4)
-                if header != b"PK\x03\x04":
-                    raise ResearchError("apk_source_invalid", "file is not a valid APK/ZIP archive", schema=APP_SCHEMA)
-
-                staging_path = f"/data/local/tmp/.apk-upload-{secrets.token_hex(16)}.apk"
-                try:
-                    push = self.runtime.adb(
-                        ["push", str(resolved), staging_path],
-                        timeout=max(60.0, min(timeout, 600.0)),
-                    )
-                    if not isinstance(push, Mapping) or push.get("ok") is not True:
-                        raise ResearchError("apk_upload_failed", "failed to push APK to guest staging", schema=APP_SCHEMA)
-
-                    verify_cmd = (
-                        f"set -eu; p={shlex.quote(staging_path)}; "
-                        f"[ -f \"$p\" ]; [ ! -L \"$p\" ]; "
-                        f"chmod 0644 \"$p\"; "
-                        f"[ \"$(stat -c %s \"$p\")\" = {size} ]; "
-                        f"h=$(sha256sum \"$p\"); h=${{h%% *}}; [ \"$h\" = {shlex.quote(digest)} ]"
-                    )
-                    self._root_exec_checked(
-                        verify_cmd,
-                        schema=APP_SCHEMA,
-                        error_code="apk_staging_verification_failed",
-                        timeout=60.0,
-                    )
-
-                    client = self._daemon(timeout=timeout)
-                    if replace and not grant_permissions:
-                        install_res = client.app_install(staging_path)
-                    else:
-                        flags = []
-                        if replace:
-                            flags.append("-r")
-                        if grant_permissions:
-                            flags.append("-g")
-                        cmd = "pm install " + " ".join(flags) + " " + shlex.quote(staging_path)
-                        install_res = client.root_exec(cmd)
-
-                    stdout_text = (
-                        str(install_res.get("stdout", "")).strip()
-                        if isinstance(install_res, Mapping)
-                        else ""
-                    )
-                    if (
-                        not isinstance(install_res, Mapping)
-                        or install_res.get("ok") is not True
-                        or "failure [" in stdout_text.lower()
-                        or stdout_text.lower().startswith("failure")
-                    ):
-                        err_detail = _redact_text(
-                            str(stdout_text or (install_res.get("error") if isinstance(install_res, Mapping) else "") or "apk_install_failed"),
-                            max_chars=300,
-                            project_root=self.context.project_root,
-                        )
-                        raise ResearchError("apk_install_failed", err_detail, schema=APP_SCHEMA)
-
-                    return {
-                        "ok": True,
-                        "schema": APP_SCHEMA,
-                        "action": "install",
-                        "sizeBytes": size,
-                        "sha256": digest,
-                        "replace": bool(replace),
-                        "grantPermissions": bool(grant_permissions),
-                        "output": _redact_text(
-                            stdout_text,
-                            max_chars=500,
-                            project_root=self.context.project_root,
-                        ),
-                    }
-                finally:
-                    try:
-                        self._daemon(timeout=15.0).root_exec(f"rm -f -- {shlex.quote(staging_path)}")
-                    except Exception:
-                        pass
-                    self.runtime.adb(["shell", "rm", "-f", "--", staging_path], timeout=15.0)
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+                raise ResearchError("apk_set_invalid", "timeout must be positive and finite", schema=APP_SCHEMA)
+            budget = min(timeout, APP_INSTALL_DEFAULT_TIMEOUT)
+            deadline = time.monotonic() + bounded_timeout(budget)
+            with self._locked(timeout_seconds=self._remaining_deadline(deadline)), tempfile.TemporaryDirectory(
+                prefix="xenoid-apk-stage-"
+            ) as stage_dir:
+                members = self._stage_and_inspect_apk_set(apk_path, split_paths, Path(stage_dir), deadline)
+                base = members[0]
+                package = base.inspected.package_name
+                version = base.inspected.version_code
+                is_split = len(members) > 1
+                total = sum(member.size for member in members)
+                flags = {"userId": 0, "replace": bool(replace), "grantPermissions": bool(grant_permissions), "totalBytes": total}
+                request: dict[str, Any] = {"packageName": package, "versionCode": version, "flags": flags}
+                if is_split:
+                    request["expectedMembers"] = [
+                        {"name": member.inspected.split_name, "size": member.size, "sha256": member.sha256}
+                        for member in members
+                    ]
+                container_id = self._install_container(deadline)
+                with command_timeout(self._remaining_deadline(deadline)):
+                    client = self._daemon(timeout=self._remaining_deadline(deadline))
+                self._remaining_deadline(deadline)
+                recovered, resumed = self._recover_interrupted_install_journal(client, container_id, request, deadline)
+                pm_flags = ["--user", "0", "-r" if replace else "-R"]
+                if grant_permissions:
+                    pm_flags.append("-g")
+                summary = {
+                    "ok": True, "schema": APP_SCHEMA, "action": "install", "packageName": package,
+                    "versionCode": version, "apkCount": len(members), "sizeBytes": total,
+                    "replace": bool(replace), "grantPermissions": bool(grant_permissions),
+                    **({"recoveredJournal": recovered} if recovered else {}),
+                }
+                if not is_split:
+                    output = self._install_single_apk(client, base, pm_flags, deadline)
+                    return {**summary, "mode": "single", "sha256": base.sha256, "output": output}
+                digest = hashlib.sha256(json.dumps(
+                    request["expectedMembers"], sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")).hexdigest()
+                verified = resumed or self._install_split_session(client, container_id, members, request, pm_flags, deadline)
+                return {
+                    **summary, "mode": "split_session", "splitCount": len(members) - 1,
+                    "setSha256": digest, "output": "" if verified else "Success",
+                    **({"verifiedByReadback": True} if verified else {}),
+                    **({"resumedWithoutReplay": True} if resumed else {}),
+                }
         except ResearchError as exc:
             return exc.as_dict()
+
+    def _push_install_member(self, member: _StagedApkMember, destination: str, deadline: float) -> None:
+        reply = self._install_adb(["push", str(member.staged_path), destination], deadline)
+        if not isinstance(reply, Mapping) or reply.get("ok") is not True:
+            self._remaining_deadline(deadline)
+            raise ResearchError("apk_upload_failed", "failed to push APK to guest staging", schema=APP_SCHEMA)
+
+    def _verify_install_member(self, client: Any, member: _StagedApkMember, path: str, deadline: float) -> None:
+        cmd = (
+            f"set -eu; p={shlex.quote(path)}; [ -f \"$p\" ]; [ ! -L \"$p\" ]; "
+            "chown 0:0 \"$p\"; chmod 0644 \"$p\"; "
+            f"[ \"$(stat -c %s \"$p\")\" = {member.size} ]; "
+            f"h=$(sha256sum \"$p\"); [ \"${{h%% *}}\" = {member.sha256} ]"
+        )
+        self._root_exec_checked(cmd, schema=APP_SCHEMA, error_code="apk_staging_verification_failed",
+                                timeout=min(60.0, self._remaining_deadline(deadline)), client=client)
+
+    def _install_single_apk(
+        self, client: Any, member: _StagedApkMember, flags: list[str], deadline: float
+    ) -> str:
+        staging = f"/data/local/tmp/.apk-upload-{secrets.token_hex(16)}.apk"
+        try:
+            self._push_install_member(member, staging, deadline)
+            self._verify_install_member(client, member, staging, deadline)
+            if flags == ["--user", "0", "-r"]:
+                reply = client.app_install(staging, timeout=self._remaining_deadline(deadline))
+            else:
+                reply = client.root_exec(f"pm install {' '.join(flags)} {shlex.quote(staging)}",
+                                         timeout=self._remaining_deadline(deadline))
+            ok, terminal = self._install_terminal_line(reply)
+            if not ok or terminal != "Success":
+                self._remaining_deadline(deadline)
+                raise ResearchError("apk_install_failed", "PackageManager did not confirm installation", schema=APP_SCHEMA)
+            return terminal
+        finally:
+            self._cleanup_guest_staging(client, staging, is_dir=False,
+                                        deadline=time.monotonic() + APP_INSTALL_CLEANUP_TIMEOUT)
+
+    def _install_split_session(
+        self, client: Any, container_id: str, members: Sequence[_StagedApkMember],
+        request: Mapping[str, Any], flags: list[str], deadline: float,
+    ) -> bool:
+        op_id = secrets.token_hex(16)
+        staging = f"/data/local/tmp/.apk-set-{op_id}"
+        package = request["packageName"]
+        pre = self._query_installed_package_state(client, package, deadline)
+        self._remaining_deadline(deadline)
+        record: dict[str, Any] = {
+            **request, "schema": APP_INSTALL_JOURNAL_SCHEMA, "phase": "creating",
+            "opId": op_id, "containerId": container_id, "userId": 0, "stagingDir": staging,
+            "sessionId": None, "sessionCreatedMillis": None, "preInstall": pre,
+            "manifestPermissions": list(members[0].inspected.requested_permissions),
+        }
+        # The creating record owns the staging path even if create never returns an ID.
+        self._write_install_journal(record)
+        create_sent = commit_sent = definitive = False
+        try:
+            self._root_exec_checked(
+                f"set -eu; d={shlex.quote(staging)}; mkdir -m 0700 -- \"$d\"; chown 2000:2000 \"$d\"",
+                schema=APP_SCHEMA, error_code="apk_upload_failed",
+                timeout=self._remaining_deadline(deadline), client=client,
+            )
+            staged = []
+            for index, member in enumerate(members):
+                name = self._safe_apk_label(f"{member.inspected.split_name or 'base'}.apk", index)
+                path = f"{staging}/{name}"
+                self._push_install_member(member, path, deadline)
+                staged.append((member, name, path))
+            self._root_exec_checked(
+                f"d={shlex.quote(staging)}; [ -d \"$d\" ] && [ ! -L \"$d\" ] && chown 0:0 \"$d\"",
+                schema=APP_SCHEMA, error_code="apk_staging_verification_failed",
+                timeout=self._remaining_deadline(deadline), client=client,
+            )
+            for member, _, path in staged:
+                self._verify_install_member(client, member, path, deadline)
+
+            total = request["flags"]["totalBytes"]
+            remaining = self._remaining_deadline(deadline)
+            create_sent = True
+            created = client.root_exec(f"pm install-create {' '.join(flags)} -S {total} --pkg {shlex.quote(package)}",
+                                       timeout=remaining)
+            ok, terminal = self._install_terminal_line(created)
+            match = _INSTALL_SESSION_RE.fullmatch(terminal)
+            if not ok or match is None or not 0 < int(match[1]) < 2**31:
+                raise ResearchError("apk_install_session_create_failed", "PackageInstaller session is unconfirmed",
+                                    schema=APP_SCHEMA, detail={"unconfirmedSession": True})
+            session_id = int(match[1])
+            record["sessionId"] = session_id
+            state, stamp = self._inspect_install_session(client, record, deadline)
+            if state != "open":
+                raise ResearchError("apk_install_session_create_failed", "PackageInstaller session provenance is unconfirmed",
+                                    schema=APP_SCHEMA, detail={"unconfirmedSession": True})
+            record.update(phase="created", sessionCreatedMillis=stamp)
+            self._write_install_journal(record)
+
+            for member, name, path in staged:
+                reply = client.root_exec(f"pm install-write -S {member.size} {session_id} {name} {shlex.quote(path)}",
+                                         timeout=self._remaining_deadline(deadline))
+                ok, terminal = self._install_terminal_line(reply)
+                if not ok or terminal != f"Success: streamed {member.size} bytes":
+                    self._remaining_deadline(deadline)
+                    raise ResearchError("apk_install_write_failed", "PackageInstaller did not accept a member", schema=APP_SCHEMA)
+            record["phase"] = "written"
+            self._write_install_journal(record)
+            self._remaining_deadline(deadline)
+            record["phase"] = "committing"
+            self._write_install_journal(record)
+            remaining = self._remaining_deadline(deadline)
+            commit_sent = True
+            try:
+                reply = client.root_exec(f"pm install-commit {session_id}", timeout=remaining)
+            except OSError:
+                reply = None
+            ok, terminal = self._install_terminal_line(reply)
+            if ok and terminal == "Success":
+                definitive = True
+                return False
+            if (isinstance(reply, Mapping) and reply.get("errorCode") == "rootd_command_failed"
+                    and reply.get("exit") == 1 and terminal.startswith("Failure [")):
+                definitive = True
+                raise ResearchError("apk_install_failed", "PackageInstaller rejected the install", schema=APP_SCHEMA)
+            if not self._observe_install_commit(client, record, deadline):
+                raise self._install_unknown()
+            definitive = True
+            return True
+        finally:
+            cleanup_deadline = time.monotonic() + APP_INSTALL_CLEANUP_TIMEOUT
+            try:
+                if self._install_container(cleanup_deadline) == container_id:
+                    if not commit_sent and record["sessionCreatedMillis"] is not None:
+                        state, _ = self._inspect_install_session(client, record, cleanup_deadline)
+                        definitive = state == "missing" or (
+                            state == "open" and self._abandon_install_session(client, record["sessionId"], cleanup_deadline)
+                        )
+                    self._cleanup_guest_staging(client, staging, is_dir=True, deadline=cleanup_deadline)
+            except ResearchError:
+                pass
+            if definitive or not create_sent:
+                self._clear_install_journal()
 
     def app_uninstall(
         self,
@@ -4236,7 +5403,7 @@ class ResearchController:
 
                 selected_port = self._select_frida_port(port, random_port=random_port)
                 session_id = secrets.token_hex(16)
-                pre_inspection = self._daemon(timeout=10.0).inspection_status(timeout=10.0)
+                pre_inspection = self._daemon(timeout=10.0).inspection_status(timeout=120.0)
 
                 record: dict[str, Any] = {
                     "schema": FRIDA_SESSION_SCHEMA,
@@ -4491,7 +5658,7 @@ class ResearchController:
             record = self._load_frida_session()
             client = self._daemon(timeout=10.0)
             live_frida = client.frida_status()
-            inspection = client.inspection_status(timeout=10.0)
+            inspection = client.inspection_status(timeout=120.0)
             return {
                 "ok": True,
                 "schema": FRIDA_SESSION_SCHEMA,
@@ -4529,7 +5696,7 @@ class ResearchController:
                     if raw_path.startswith(("/data/local/tmp/", "/data/system/.core/")) and ".." not in raw_path:
                         self._daemon(timeout=15.0).root_exec(f"rm -rf -- {shlex.quote(raw_path)}")
 
-                client = self._daemon(timeout=30.0)
+                client = self._daemon(timeout=120.0)
                 stopped = client.frida_stop()
                 if not isinstance(stopped, Mapping) or stopped.get("ok") is not True:
                     raise ResearchError(
@@ -4544,7 +5711,7 @@ class ResearchController:
                 )
 
                 # 4. Verify guest processes and files are gone before complete restart.
-                pre_restart = client.inspection_status(timeout=10.0)
+                pre_restart = client.inspection_status(timeout=120.0)
                 if (
                     not isinstance(pre_restart, Mapping)
                     or pre_restart.get("ok") is not True

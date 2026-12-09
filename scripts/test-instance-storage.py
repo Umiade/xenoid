@@ -515,6 +515,54 @@ def legacy_unknown_attachment_is_rejected() -> None:
         require(lease.volume_name not in runtime.volumes)
 
 
+@contract_case("containerScopeBootCommandMatchesLease")
+def container_scope_boot_command_matches_lease() -> None:
+    with roots() as (project, state), fixed_uuids(ID_A, TX_A):
+        context, cfg, lease = initialize(project, state, "phone-a")
+        runtime = FakeRuntime(context, cfg, lease)
+        scope_nonce = "0123456789abcdef0123456789abcdef"
+        runtime._runtime_scope_nonce = lambda: scope_nonce  # type: ignore[method-assign]
+        runtime._container_has_lease_owner = lambda _container: True  # type: ignore[method-assign]
+        runtime._managed_container_labels_match = lambda _labels: True  # type: ignore[method-assign]
+        container = {
+            "Config": {
+                "Cmd": runtime._android_boot_command(scope_nonce=scope_nonce),
+                "Labels": {"dev.xenoid.resource_spec_sha256": runtime._container_resource_identity()},
+            },
+            "HostConfig": {
+                "AutoRemove": False,
+                "Privileged": True,
+                "CgroupnsMode": "private",
+                "RestartPolicy": {"Name": "no"},
+                "NetworkMode": lease.network_name,
+                "Dns": cfg.network_dns_servers,
+                "PortBindings": {
+                    f"{lease.android_adb_port}/tcp": [
+                        {"HostIp": "127.0.0.1", "HostPort": str(lease.host_adb_port)}
+                    ]
+                },
+            },
+            "NetworkSettings": {
+                "Networks": {
+                    lease.network_name: {
+                        "IPAddress": lease.ipv4_address,
+                        "GlobalIPv6Address": lease.ipv6_address,
+                        "MacAddress": lease.mac_address,
+                    }
+                }
+            },
+            "Mounts": [{"Type": "volume", "Name": lease.volume_name, "Destination": "/data"}],
+            "State": {"Running": True},
+        }
+        require(runtime._container_matches_lease(container, image_identity={"ok": True}))
+        for command in (
+            runtime._android_boot_command(),
+            runtime._android_boot_command(scope_nonce="f" * 32),
+        ):
+            candidate = {**container, "Config": {**container["Config"], "Cmd": command}}
+            require(not runtime._container_matches_lease(candidate, image_identity={"ok": True}))
+
+
 @contract_case("publicStopPreservesOwnedContainer")
 def public_stop_preserves_owned_container() -> None:
     with roots() as (project, state), fixed_uuids(ID_A, TX_A):
@@ -522,6 +570,7 @@ def public_stop_preserves_owned_container() -> None:
         runtime = FakeRuntime(context, cfg, lease)
         runtime.docker_base_cmd = lambda: ["docker"]  # type: ignore[method-assign]
         runtime.docker_env = lambda: {}  # type: ignore[method-assign]
+        runtime.close_adb_tunnel = lambda: {"ok": True, "present": False}  # type: ignore[method-assign]
         runtime._owned_container_record = lambda: (  # type: ignore[method-assign]
             {"Id": "c" * 64, "State": {"Running": True}},
             "",
@@ -529,6 +578,9 @@ def public_stop_preserves_owned_container() -> None:
         runtime._container_has_lease_owner = lambda _container: True  # type: ignore[method-assign]
         runtime.quarantine_proxy_for_lifecycle = (  # type: ignore[method-assign]
             lambda: {"ok": True, "proof": "quarantined"}
+        )
+        runtime.shared_protection_manager = lambda: SimpleNamespace(  # type: ignore[method-assign]
+            unregister_runtime_scope=lambda _container_id: {"ok": True}
         )
         calls: list[str] = []
 
@@ -553,7 +605,12 @@ def safe_removal_orders_sync_stop_remove() -> None:
         runtime.docker_base_cmd = lambda: ["docker"]  # type: ignore[method-assign]
         runtime.quarantine_proxy_for_lifecycle = lambda: {"ok": True}  # type: ignore[method-assign]
         runtime.proxy_cleanup = lambda: {"ok": True}  # type: ignore[method-assign]
+        runtime.docker_env = lambda: {}  # type: ignore[method-assign]
+        runtime.close_adb_tunnel = lambda: {"ok": True, "present": False}  # type: ignore[method-assign]
         runtime._container_has_lease_owner = lambda _container: True  # type: ignore[method-assign]
+        runtime.shared_protection_manager = lambda: SimpleNamespace(  # type: ignore[method-assign]
+            unregister_runtime_scope=lambda _container_id: {"ok": True}
+        )
         calls: list[str] = []
 
         def fake_run(command, **kwargs):
@@ -648,9 +705,12 @@ class FingerprintClientStub:
         self.succeed = succeed
         self.profiles: list[dict[str, Any]] = []
 
+    def validate_fingerprint(self, profile: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": self.succeed, "validated": self.succeed}
+
     def apply_fingerprint(self, profile: dict[str, Any], regenerate_unique: bool = True):
         self.profiles.append(profile)
-        return {"ok": self.succeed, "regenerateUnique": regenerate_unique}
+        return {"ok": self.succeed, "accepted": self.succeed, "regenerateUnique": regenerate_unique}
 
 
 @contract_case("freshInstanceIdentitiesAreDistinct")
@@ -750,11 +810,12 @@ def explicit_rotation_updates_stable_owner() -> None:
         first_client = FingerprintClientStub()
         require(device_identity.converge_instance_identity(context, runtime, first_client, {})["ok"] is True)
         second_client = FingerprintClientStub()
+        profile = json.loads((ROOT / "examples/fingerprints/pixel-raven-android13.json").read_text(encoding="utf-8"))
         require(device_identity.converge_instance_identity(
             context,
             runtime,
             second_client,
-            {},
+            profile,
             rotate_stable=True,
         )["ok"] is True)
         for key in ("android_id", "serial", "imei", "imeisv"):

@@ -59,6 +59,13 @@ All notable changes to Xenoid are documented here. The format follows
 
 ### Fixed
 
+- Multiple local Colima engines no longer cross-route runtime, snapshot,
+  protection, proxy, storage, or preflight host operations through the currently
+  selected profile. The configured Docker context now pins the matching Colima
+  profile, and initialized `build all` uses the same engine context as `up`.
+- The zygote seccomp boundary closes the `setpriority(PRIO_USER, …)` active-UID
+  oracle alongside `getpriority`, returning `ESRCH` in ordinary and isolated
+  apps while preserving process and process-group priority operations.
 - Automation waits for task completion and propagates action/script failures.
   The daemon no longer replays failed scripts through a regex fallback, bounds
   execution to 30 seconds, and releases its WebView. Host execution authenticates

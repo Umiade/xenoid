@@ -74,9 +74,8 @@ xenoid_drm_delegate_\slot:
     ldp     x29, x30, [sp], #128
     ret
 .Lunsupported_\@:
-    mov     w0, #-22
     ldp     x29, x30, [sp], #128
-    ret
+    b       xenoid_drm_cannot_handle
     .size   xenoid_drm_delegate_\slot, .-xenoid_drm_delegate_\slot
     .endm
 
@@ -127,9 +126,8 @@ xenoid_drm_delegate_8:
     add     sp, sp, #144
     ret
 .Lslot8_unsupported:
-    mov     w0, #-22
     ldp     x29, x30, [sp, #128]
     add     sp, sp, #144
-    ret
+    b       xenoid_drm_cannot_handle
     .size   xenoid_drm_delegate_8, .-xenoid_drm_delegate_8
     .section .note.GNU-stack,"",%progbits

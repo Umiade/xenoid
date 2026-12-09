@@ -2,6 +2,7 @@ package dev.xenoid.daemon;
 
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.net.Credentials;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.IBinder;
@@ -14,8 +15,6 @@ import org.json.JSONTokener;
 
 import java.io.File;
 import java.io.FileDescriptor;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
@@ -24,12 +23,15 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
-/** Root-only, one-shot bridge between the daemon's transient config and @teesim. */
+/** Root-only, one-shot bridge between the daemon's transient config and /dev/socket/keymint-control. */
 public final class TeesimControlClient {
     private static final int MAX_FRAME = 8 * 1024 * 1024;
+    private static final long FRAME_TIMEOUT_NANOS = 15_000_000_000L;
     private static final int AID_KEYSTORE = 1017;
+    private static final int MSG_NOSIGNAL = 0x4000; // Linux UAPI; not in the Android SDK stubs.
     private static final String CONFIG_PATH =
             "/data/user/0/dev.xenoid.daemon/no_backup/keybox/control.json";
     private static final String STAGE_REQUEST_PATH =
@@ -62,15 +64,14 @@ public final class TeesimControlClient {
                 config = readPrivateConfig();
                 Os.remove(CONFIG_PATH);
                 JSONObject object = parseConfig(config);
-                if ("apply".equals(operation)) {
-                    if (!applyConfig(config, object, 1)) {
-                        result = "native_rejected";
-                    } else {
-                        result = migrateAttestationKeys(object)
-                                ? "ok" : "key_migration_unavailable";
-                    }
+                if (!applyConfig(config, object, 1)) {
+                    result = "native_rejected";
+                } else if ("apply".equals(operation)
+                        && Boolean.TRUE.equals(object.opt("migrateAttestationKeys"))
+                        && !migrateAttestationKeys(object)) {
+                    result = "key_migration_unavailable";
                 } else {
-                    result = applyConfig(config, object, 1) ? "ok" : "native_rejected";
+                    result = "ok";
                 }
             } else {
                 throw new Failure();
@@ -374,17 +375,14 @@ public final class TeesimControlClient {
             if (profiles.length() != expectedProfiles) return false;
             long epoch = strictLong(object, "epoch");
             socket = new LocalSocket();
-            // This runtime creates the socket fd lazily inside connect();
-            // calling setSoTimeout before connect fails with "socket not created".
-            socket.connect(new LocalSocketAddress("teesim", LocalSocketAddress.Namespace.ABSTRACT));
-            socket.setSoTimeout(15000);
-            if (socket.getPeerCredentials() == null
-                    || socket.getPeerCredentials().getUid() != AID_KEYSTORE) {
+            // Connect to the init-owned filesystem socket (0600 keystore:keystore).
+            socket.connect(new LocalSocketAddress("/dev/socket/keymint-control",
+                    LocalSocketAddress.Namespace.FILESYSTEM));
+            Credentials peer = socket.getPeerCredentials();
+            if (peer == null || peer.getUid() != AID_KEYSTORE) {
                 return false;
             }
-            InputStream input = socket.getInputStream();
-            OutputStream output = socket.getOutputStream();
-            helloFrame = readFrame(input);
+            helloFrame = readFrame(socket);
             JSONObject hello = parseFrame(helloFrame);
             if (!"hello".equals(hello.optString("type", ""))
                     || !"lib".equals(hello.optString("role", ""))
@@ -393,16 +391,11 @@ public final class TeesimControlClient {
                     || strictInt(hello, "keystorePid") <= 0) {
                 return false;
             }
-            writeFrame(output, "{\"type\":\"hello\",\"role\":\"daemon\",\"protocol\":1}"
+            writeFrame(socket, "{\"type\":\"hello\",\"role\":\"daemon\",\"protocol\":1}"
                     .getBytes(StandardCharsets.UTF_8));
-            writeFrame(output, config);
-            ackFrame = readFrame(input);
-            JSONObject ack = parseFrame(ackFrame);
-            return "ack".equals(ack.optString("type", ""))
-                    && Boolean.TRUE.equals(ack.opt("ok"))
-                    && strictLong(ack, "epoch") == epoch
-                    && strictInt(ack, "profilesApplied") == expectedProfiles
-                    && strictInt(ack, "profilesFailed") == 0;
+            writeFrame(socket, config);
+            ackFrame = readFrame(socket);
+            return isConfigAck(ackFrame, epoch, expectedProfiles);
         } catch (Throwable ignored) {
             return false;
         } finally {
@@ -412,26 +405,41 @@ public final class TeesimControlClient {
         }
     }
 
-    private static void writeFrame(OutputStream output, byte[] value) throws Exception {
-        if (value.length <= 0 || value.length > MAX_FRAME) throw new Failure();
-        output.write(new byte[] {
-                (byte) (value.length >>> 24), (byte) (value.length >>> 16),
-                (byte) (value.length >>> 8), (byte) value.length
-        });
-        output.write(value);
-        output.flush();
+    static boolean isConfigAck(byte[] frame, long epoch, int expectedProfiles) {
+        try {
+            Map<String, Object> ack = JsonRequest.parseObject(decodeUtf8(frame), false);
+            return ack.size() == 5 && "ack".equals(ack.get("type"))
+                    && Boolean.TRUE.equals(ack.get("ok"))
+                    && Long.valueOf(epoch).equals(ack.get("epoch"))
+                    && Long.valueOf(expectedProfiles).equals(ack.get("profilesApplied"))
+                    && Long.valueOf(0).equals(ack.get("profilesFailed"));
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
-    private static byte[] readFrame(InputStream input) throws Exception {
+    private static void writeFrame(LocalSocket socket, byte[] value) throws Exception {
+        if (value.length <= 0 || value.length > MAX_FRAME) throw new Failure();
+        long deadline = System.nanoTime() + FRAME_TIMEOUT_NANOS;
+        byte[] header = {
+                (byte) (value.length >>> 24), (byte) (value.length >>> 16),
+                (byte) (value.length >>> 8), (byte) value.length
+        };
+        writeFully(socket, header, deadline);
+        writeFully(socket, value, deadline);
+    }
+
+    private static byte[] readFrame(LocalSocket socket) throws Exception {
+        long deadline = System.nanoTime() + FRAME_TIMEOUT_NANOS;
         byte[] header = new byte[4];
-        readFully(input, header);
+        readFully(socket, header, deadline);
         int length = ((header[0] & 0xff) << 24) | ((header[1] & 0xff) << 16)
                 | ((header[2] & 0xff) << 8) | (header[3] & 0xff);
         Arrays.fill(header, (byte) 0);
         if (length <= 0 || length > MAX_FRAME) throw new Failure();
         byte[] body = new byte[length];
         try {
-            readFully(input, body);
+            readFully(socket, body, deadline);
             return body;
         } catch (Throwable failure) {
             Arrays.fill(body, (byte) 0);
@@ -439,24 +447,52 @@ public final class TeesimControlClient {
         }
     }
 
-    private static void readFully(InputStream input, byte[] value) throws Exception {
+    private static void readFully(LocalSocket socket, byte[] value, long deadline) throws Exception {
+        FileDescriptor descriptor = socket.getFileDescriptor();
         int offset = 0;
         while (offset < value.length) {
-            int count = input.read(value, offset, value.length - offset);
+            socket.setSoTimeout(remainingMillis(deadline));
+            int count = Os.read(descriptor, value, offset, value.length - offset);
             if (count <= 0) throw new Failure();
             offset += count;
         }
+        remainingMillis(deadline);
+    }
+
+    private static void writeFully(LocalSocket socket, byte[] value, long deadline) throws Exception {
+        FileDescriptor descriptor = socket.getFileDescriptor();
+        int offset = 0;
+        while (offset < value.length) {
+            // Android LocalSocket sets both receive and send timeouts. Use a
+            // single send call, not OutputStream.write's internal retry loop.
+            socket.setSoTimeout(remainingMillis(deadline));
+            int count = Os.sendto(descriptor, value, offset, value.length - offset,
+                    MSG_NOSIGNAL, null, 0);
+            if (count <= 0) throw new Failure();
+            offset += count;
+        }
+        remainingMillis(deadline);
+    }
+
+    private static int remainingMillis(long deadline) throws Failure {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) throw new Failure();
+        // Round up because a zero socket timeout turns off the bound.
+        return (int) ((remaining + 999_999L) / 1_000_000L);
     }
 
     private static JSONObject parseFrame(byte[] value) throws Exception {
-        String text = StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(value)).toString();
-        JSONTokener tokener = new JSONTokener(text);
+        JSONTokener tokener = new JSONTokener(decodeUtf8(value));
         Object parsed = tokener.nextValue();
         if (!(parsed instanceof JSONObject) || tokener.nextClean() != 0) throw new Failure();
         return (JSONObject) parsed;
+    }
+
+    private static String decodeUtf8(byte[] value) throws Exception {
+        return StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(value)).toString();
     }
 
     private static int strictInt(JSONObject object, String key) throws Exception {

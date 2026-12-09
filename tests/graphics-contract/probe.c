@@ -179,9 +179,39 @@ static void check_query(PFN_vkGetPhysicalDeviceProperties2 query, int app, uint3
     check_properties(&out.props.properties, app, dimension);
 }
 
+static VkInstance create_instance(PFN_vkCreateInstance create, uint32_t version, int enable_khr) {
+    const char *extension = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = version};
+    VkInstanceCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+        .enabledExtensionCount = enable_khr ? 1u : 0u,
+        .ppEnabledExtensionNames = enable_khr ? &extension : NULL,
+    };
+    VkInstance instance = VK_NULL_HANDLE;
+    assert(create(&info, NULL, &instance) == VK_SUCCESS && instance);
+    return instance;
+}
+
+static PFN_vkGetPhysicalDeviceProperties2KHR check_khr(
+    PFN_vkGetInstanceProcAddr get, PFN_vkGetInstanceProcAddr raw, VkInstance instance,
+    uint32_t expected_dimension) {
+    const char *name = "vkGetPhysicalDeviceProperties2KHR";
+    PFN_vkVoidFunction actual = get(instance, name);
+    PFN_vkGetPhysicalDeviceProperties2KHR query = (PFN_vkGetPhysicalDeviceProperties2KHR)actual;
+    if (expected_dimension) {
+        assert(actual && raw(instance, name));
+        check_query(query, 1, expected_dimension);
+    } else {
+        assert(!actual && !raw(instance, name));
+    }
+    return query;
+}
+
 static void check_vk(void *library) {
     VkPhysicalDevice device = (VkPhysicalDevice)(uintptr_t)42;
-    VkInstance first = (VkInstance)(uintptr_t)1, second = (VkInstance)(uintptr_t)2;
+    VkInstance first = create_instance(vkCreateInstance, VK_API_VERSION_1_0, 1);
+    VkInstance second = create_instance(vkCreateInstance, VK_API_VERSION_1_1, 1);
     VkPhysicalDeviceProperties props;
     PFN_vkGetInstanceProcAddr raw = (PFN_vkGetInstanceProcAddr)dlsym(library, "vkGetInstanceProcAddr");
     assert(raw);
@@ -210,14 +240,50 @@ static void check_vk(void *library) {
     assert(one);
     one(device, &props);
     check_properties(&props, 1, 12288);
-    check_query((PFN_vkGetPhysicalDeviceProperties2)get(first, "vkGetPhysicalDeviceProperties2"), 1, 12288);
-    PFN_vkGetPhysicalDeviceProperties2KHR a = (PFN_vkGetPhysicalDeviceProperties2KHR)get(first, "vkGetPhysicalDeviceProperties2KHR");
-    PFN_vkGetPhysicalDeviceProperties2KHR b = (PFN_vkGetPhysicalDeviceProperties2KHR)get(second, "vkGetPhysicalDeviceProperties2KHR");
-    assert(a && b && a != b);
-    check_query(b, 1, 1026);
-    check_query(a, 1, 513);
+    assert(get(first, "vkGetPhysicalDeviceProperties2") == NULL);
+    PFN_vkVoidFunction core = get(second, "vkGetPhysicalDeviceProperties2");
+    assert(core);
+    check_query((PFN_vkGetPhysicalDeviceProperties2)core, 1, 12288);
+    PFN_vkGetPhysicalDeviceProperties2KHR a = check_khr(get, raw, first, 256);
+    PFN_vkGetPhysicalDeviceProperties2KHR b = check_khr(get, raw, second, 257);
+    assert(a != b);
+
+    PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(VK_NULL_HANDLE, "vkCreateInstance");
+    assert(create && (PFN_vkVoidFunction)create == raw(VK_NULL_HANDLE, "vkCreateInstance"));
+    enum { INSTANCE_COUNT = 72 };
+    VkInstance live[INSTANCE_COUNT];
+    uint32_t dimensions[INSTANCE_COUNT];
+    for (unsigned i = 0; i < INSTANCE_COUNT; i++) {
+        live[i] = create_instance(create, VK_API_VERSION_1_0, 1);
+        dimensions[i] = 258 + i;
+    }
+    for (unsigned i = 0; i < INSTANCE_COUNT; i++) check_khr(get, raw, live[i], dimensions[i]);
+
+    const unsigned replace[] = {67, 10, 4, 25, 1};
+    for (size_t i = 0; i < sizeof(replace) / sizeof(replace[0]); i++) {
+        VkInstance instance = live[replace[i]];
+        PFN_vkVoidFunction destroy = get(instance, "vkDestroyInstance");
+        assert(destroy);
+        ((PFN_vkDestroyInstance)destroy)(instance, NULL);
+    }
+    for (size_t i = 0; i < sizeof(replace) / sizeof(replace[0]); i++) {
+        unsigned index = replace[i];
+        int enable_khr = i != 0;
+        live[index] = create_instance(create, VK_API_VERSION_1_0, enable_khr);
+        dimensions[index] = !enable_khr ? 0 : 329 + (uint32_t)i;
+    }
+    for (unsigned i = 0; i < INSTANCE_COUNT; i++) {
+        assert(get(live[i], "vkGetPhysicalDeviceProperties2") == NULL);
+        check_khr(get, raw, live[i], dimensions[i]);
+        vkDestroyInstance(live[i], NULL);
+    }
+    check_query(b, 1, 257);
+    check_query(a, 1, 256);
     fake_graphics_set_uid(9999);
-    check_query(a, 0, 513);
+    check_query(a, 0, 256);
+    fake_graphics_set_uid(10000);
+    vkDestroyInstance(second, NULL);
+    vkDestroyInstance(first, NULL);
 }
 
 int main(int argc, char **argv) {

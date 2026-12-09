@@ -36,6 +36,17 @@ final class JsonRequest {
         }
         return this;
     }
+    JsonRequest requireKeysWithOptional(String[] required, String... optional) {
+        int expected = required.length;
+        for (String name : required) {
+            if (!object.has(name)) throw new InvalidRequest();
+        }
+        for (String name : optional) {
+            if (object.has(name)) expected++;
+        }
+        if (object.length() != expected) throw new InvalidRequest();
+        return this;
+    }
 
     int requireInt(String name) {
         Object value = object.opt(name);
@@ -49,6 +60,10 @@ final class JsonRequest {
         Object value = object.opt(name);
         if (!(value instanceof Boolean)) throw new InvalidRequest();
         return (Boolean) value;
+    }
+    boolean optionalBoolean(String name, boolean defaultValue) {
+        if (!object.has(name)) return defaultValue;
+        return requireBoolean(name);
     }
 
     String requireNonEmptyString(String name) {

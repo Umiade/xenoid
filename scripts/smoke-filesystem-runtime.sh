@@ -9,18 +9,14 @@ from xenoid.util import which
 print(which('adb') or 'adb')
 PY
 )"
-ADB_TARGET="$(python3 - <<'PY'
-import os
-import pathlib
-import sys
-sys.path.insert(0, 'src')
-from xenoid.backend import RuntimeManager
-from xenoid.config import resolve_instance
-name = os.environ.get('XENOID_INSTANCE') or 'default'
-context, config, lease = resolve_instance(name, project_root=pathlib.Path.cwd(), env={})
-print(RuntimeManager(context, config, lease).adb_target)
-PY
-)"
+INSTANCE_ARG=""
+if [[ "${1:-}" == "--instance" ]]; then
+  [[ $# -ge 2 ]] || { echo "--instance requires a name" >&2; exit 2; }
+  INSTANCE_ARG="$2"
+  export XENOID_INSTANCE="$2"
+  shift 2
+fi
+ADB_TARGET="$(python3 "$ROOT/scripts/verify-adb-instance.py" ${INSTANCE_ARG:+--instance "$INSTANCE_ARG"})"
 PACKAGE="org.example.filesystemruntimeprobe"
 LOG="/tmp/xenoid-filesystem-probe.log"
 RESULT="/tmp/xenoid-filesystem-probe.json"
@@ -69,13 +65,16 @@ PY
 fi
 
 "$ADB_BIN" -s "$ADB_TARGET" shell '
+  uid=$(id -u) && test $((uid % 100000)) -lt 10000 &&
   test -L /dev/block/platform/14700000.ufs/by-name/userdata &&
   test "$(readlink /dev/block/platform/14700000.ufs/by-name/userdata)" = ../../../sda &&
   test -b /dev/block/platform/14700000.ufs/by-name/userdata &&
   grep -q "f2fs" /proc/filesystems &&
-  grep -qE " - f2fs /dev/block/platform/14700000[.]ufs/by-name/userdata " /proc/1/mountinfo &&
-  grep -qE "^/dev/block/platform/14700000[.]ufs/by-name/userdata /data f2fs " /proc/1/mounts &&
-  grep -q "mounted on /data with fstype f2fs" /proc/1/mountstats
+  test "$(stat -fc %t /data)" = ef53 &&
+  awk '\''$5=="/data" {for(i=7;i<NF;i++) if($i=="-" && $(i+1)=="ext4") ok=1} END {exit !ok}'\'' /proc/self/mountinfo &&
+  awk '\''$2=="/data" && $3=="ext4" {ok=1} END {exit !ok}'\'' /proc/self/mounts &&
+  grep -q "mounted on /data with fstype ext4" /proc/self/mountstats &&
+  echo maintenance_ext4=ok
 ' >/tmp/xenoid-filesystem-mount-evidence.out
 
 python3 - "$RESULT" <<'PY'
@@ -126,7 +125,10 @@ def require_data_fields(surface, label, channels):
         require(op.get('bsize') == 4096, f'{label} {channel} bsize mismatch: {op}')
         require(op.get('blocks') == 31250000, f'{label} {channel} blocks mismatch: {op}')
         require(op.get('namelen') == 255, f'{label} {channel} namelen mismatch: {op}')
-        require(op.get('flags') == 0x426, f'{label} {channel} flags mismatch: {op}')
+        # bionic statfs(3) always strips the kernel-private ST_VALID (0x20)
+        # bit from f_flags; raw statfs/fstatfs syscalls retain it (0x426).
+        require(op.get('flags') == (0x406 if channel == 'libc' else 0x426),
+                f'{label} {channel} flags mismatch: {op}')
         require(op.get('blocks', 0) >= op.get('bfree', -1) >= 0,
                 f'{label} {channel} free-space inversion: {op}')
         require(op.get('bfree', -1) >= op.get('bavail', -2) >= 0,
@@ -169,6 +171,10 @@ require(isolated_native.get('cryptoState') == 'encrypted',
 require(isolated_native.get('cryptoType') == 'file',
         f"isolated ro.crypto.type mismatch: {isolated_native.get('cryptoType')!r}")
 require_path(isolated_native['data'], F2FS, 'isolated /data', False)
+require(' - f2fs /dev/block/platform/14700000.ufs/by-name/userdata ' in isolated_native.get('mountinfoData', ''),
+        'isolated raw mountinfo /data contract mismatch')
+require(isolated_native.get('mountsData', '').startswith('/dev/block/platform/14700000.ufs/by-name/userdata /data f2fs '),
+        'isolated raw mounts /data contract mismatch')
 require(ordinary['uid'] != isolated_native['uid'], 'isolated UID was not distinct')
 for context, native in (('ordinary', ordinary), ('isolated', isolated_native)):
     for surface, result in native['directories'].items():
@@ -186,6 +192,7 @@ print(json.dumps({
     'dataMagic': ordinary['data']['raw']['type'],
     'appDataFdMagic': ordinary['appData']['rawFd']['type'],
     'systemMagic': ordinary['system']['raw']['type'],
+    'maintenanceMagic': EXT4,
     'dataFsid': data_fsid,
     'cryptoState': ordinary['cryptoState'],
     'cryptoType': ordinary['cryptoType'],

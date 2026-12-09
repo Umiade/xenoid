@@ -206,7 +206,7 @@ public final class Camera2ProbeActivity extends Activity {
                 "camera capabilities differ");
         require(hardwareLevel != null
                         && hardwareLevel
-                        == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL,
+                        == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED,
                 "hardware level differs");
         require(characteristics.getPhysicalCameraIds().isEmpty(),
                 "unexpected physical camera ids");
@@ -473,6 +473,7 @@ public final class Camera2ProbeActivity extends Activity {
                         && flashFrame.bytes > 0
                         && captureResultMatches(flashResult, contract, true);
             }
+            verifyInvalidRequestRecovery(device, session, yuv);
             yuv.clear();
             opaque.clear();
             CountDownLatch repeating = new CountDownLatch(4);
@@ -637,6 +638,7 @@ public final class Camera2ProbeActivity extends Activity {
             result.put("torch", torchContract);
             result.put("resultMetadata", resultMetadata);
             result.put("flashCapture", flashCapture);
+            result.put("invalidRequestRecovery", true);
             result.put("maximumJpeg", maximumJpeg);
             result.put("autofocusLocks", autofocusLocks);
             result.put("repeating", repeatingCompleted && monotonic.get()
@@ -673,6 +675,44 @@ public final class Camera2ProbeActivity extends Activity {
             if (session != null) session.close();
             if (device != null) device.close();
         }
+    }
+
+    private void verifyInvalidRequestRecovery(CameraDevice device, CameraCaptureSession session,
+            CameraSupport.FrameReader reader) throws Exception {
+        CaptureRequest.Builder request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+        request.addTarget(reader.surface());
+        request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+        CountDownLatch terminal = new CountDownLatch(1);
+        AtomicBoolean requestError = new AtomicBoolean();
+        AtomicBoolean shutter = new AtomicBoolean();
+        session.capture(request.build(), new CameraCaptureSession.CaptureCallback() {
+            @Override public void onCaptureStarted(CameraCaptureSession value,
+                    CaptureRequest submitted, long timestamp, long frameNumber) {
+                shutter.set(true);
+            }
+
+            @Override public void onCaptureCompleted(CameraCaptureSession value,
+                    CaptureRequest submitted, TotalCaptureResult capture) {
+                terminal.countDown();
+            }
+
+            @Override public void onCaptureFailed(CameraCaptureSession value,
+                    CaptureRequest submitted, CaptureFailure failure) {
+                // Android 13 maps HAL ERROR_REQUEST (not ERROR_RESULT) to a
+                // failed capture with no available image buffers.
+                requestError.set(failure.getReason() == CaptureFailure.REASON_ERROR
+                        && !failure.wasImageCaptured());
+                terminal.countDown();
+            }
+        }, handler);
+        require(terminal.await(CameraSupport.TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                && requestError.get() && !shutter.get(), "invalid request did not fail with ERROR_REQUEST");
+
+        request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+        long recovered = CameraSupport.capture(session, request.build(), handler);
+        CameraSupport.Frame image = reader.take();
+        require(image.bytes > 0 && image.timestamp == recovered,
+                "valid request after rejected settings did not produce a matching frame");
     }
 
     private boolean probeAutofocusLocks(CameraDevice device, CameraContract contract) throws Exception {

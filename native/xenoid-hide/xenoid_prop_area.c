@@ -38,6 +38,9 @@ static char g_incremental[PROP_VALUE_MAX] = "9012097";
 static char g_release[PROP_VALUE_MAX] = "13";
 static char g_sdk[PROP_VALUE_MAX] = "33";
 static char g_description[PROP_VALUE_MAX] = "raven-user 13 TP1A.221005.002 9012097 release-keys";
+static char g_tags[PROP_VALUE_MAX] = "release-keys";
+static char g_type[PROP_VALUE_MAX] = "user";
+static char g_flavor[PROP_VALUE_MAX] = "raven-user";
 static char g_abi[PROP_VALUE_MAX] = "arm64-v8a";
 static char g_abilist[PROP_VALUE_MAX] = "arm64-v8a";
 static char g_abilist32[PROP_VALUE_MAX] = "";
@@ -46,7 +49,6 @@ static char g_bionic_arch[PROP_VALUE_MAX] = "arm64";
 static char g_dalvik_isa_arm64[PROP_VALUE_MAX] = "arm64";
 static char g_dalvik_isa_arm[PROP_VALUE_MAX] = "";
 static char g_serial[PROP_VALUE_MAX] = "";
-
 static char *read_text_file(const char *path){
   int fd=open(path,O_RDONLY|O_CLOEXEC); if(fd<0) return NULL;
   struct stat st; size_t cap=65536; if(!fstat(fd,&st) && st.st_size>0 && st.st_size<1024*1024) cap=(size_t)st.st_size;
@@ -144,6 +146,9 @@ static void load_profile_values(void){
   json_copy_string(build,"release",g_release,sizeof(g_release));
   json_copy_string(build,"sdk",g_sdk,sizeof(g_sdk));
   json_copy_string(build,"description",g_description,sizeof(g_description));
+  json_copy_string(build,"tags",g_tags,sizeof(g_tags));
+  json_copy_string(build,"type",g_type,sizeof(g_type));
+  snprintf(g_flavor,sizeof(g_flavor),"%s-%s",g_device,g_type);
   json_copy_string(build,"abi",g_abi,sizeof(g_abi));
   json_copy_string(build,"abilist",g_abilist,sizeof(g_abilist));
   json_copy_string(build,"abilist32",g_abilist32,sizeof(g_abilist32));
@@ -275,8 +280,7 @@ static const char *desired_value(const char *full){
   if(!strcmp(full,"ro.warranty_bit")) return "0";
   if(!strcmp(full,"ro.bootmode")) return "normal";
   if(!strcmp(full,"ro.boot.mode")) return "normal";
-  if(!strcmp(full,"ro.boot.serialno")) return g_serial;
-  if(!strcmp(full,"ro.serialno")) return g_serial;
+  if((!strcmp(full,"ro.boot.serialno") || !strcmp(full,"ro.serialno")) && g_serial[0] && strcmp(g_serial,"REGENERATE")) return g_serial;
   if(!strcmp(full,"ro.boot.hardware.sku") || !strcmp(full,"ro.hardware.sku")) return g_sku;
   if(strstr(full,"cpu.abilist64")) return g_abilist64;
   if(strstr(full,"cpu.abilist32")) return g_abilist32;
@@ -300,8 +304,8 @@ static const char *desired_value(const char *full){
   if(!strcmp(full,"ro.boot.vbmeta.device_state")) return "locked";
   if(!strcmp(full,"ro.boot.veritymode")) return "enforcing";
   if(!strcmp(full,"ro.boottime.apexd")) return "";
-  if(!strcmp(full,"ro.build.tags") || ends_with(full,".build.tags")) return "release-keys";
-  if(!strcmp(full,"ro.build.type") || ends_with(full,".build.type")) return "user";
+  if(!strcmp(full,"ro.build.tags") || ends_with(full,".build.tags")) return g_tags;
+  if(!strcmp(full,"ro.build.type") || ends_with(full,".build.type")) return g_type;
   if(!strcmp(full,"ro.hardware")) return g_hardware;
   if(!g_patch_identity) return NULL;
   if(!strcmp(full,"ro.build.fingerprint") || ends_with(full,".build.fingerprint")) return g_fingerprint;
@@ -312,6 +316,8 @@ static const char *desired_value(const char *full){
   if(!strcmp(full,"ro.build.version.release") || ends_with(full,".build.version.release")) return g_release;
   if(!strcmp(full,"ro.build.version.sdk") || ends_with(full,".build.version.sdk")) return g_sdk;
   if(!strcmp(full,"ro.build.description")) return g_description;
+  if(!strcmp(full,"ro.build.product")) return g_product;
+  if(!strcmp(full,"ro.build.flavor")) return g_flavor;
   if(strstr(full,".brand") && !strncmp(full,"ro.product",10)) return g_brand;
   if(strstr(full,".manufacturer") && !strncmp(full,"ro.product",10)) return g_manufacturer;
   if(strstr(full,".model") && !strncmp(full,"ro.product",10)) return g_model;
@@ -380,7 +386,6 @@ int main(int argc, char **argv){
     "/dev/__properties__/u:object_r:boottime_public_prop:s0",
     "/dev/__properties__/u:object_r:system_prop:s0",
     "/dev/__properties__/u:object_r:build_system_prop:s0",
-    "/dev/__properties__/u:object_r:system_prop:s0",
     "/dev/__properties__/u:object_r:dalvik_config_prop:s0",
     "/dev/__properties__/u:object_r:dalvik_prop:s0",
     "/dev/__properties__/u:object_r:exported_dalvik_prop:s0",

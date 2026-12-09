@@ -9,6 +9,8 @@ import sys
 import stat
 import tempfile
 import time
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -20,7 +22,9 @@ from xenoid.gates import (
     GOOGLE_REPRODUCIBILITY_SCHEMA,
     GOOGLE_SMOKE_GATE_SCHEMA,
     GATE_DEPENDENCY_SNAPSHOT_SCHEMA,
+    PERSISTENCE_PROOF_SCHEMA,
     PROFILE_TARGETS,
+    _FULL_EVIDENCE_GATES,
     GateRunner,
     GateSpec,
     catalog,
@@ -127,6 +131,23 @@ def catalog_contract() -> None:
             if spec.sensitive or spec.category == "release"
         ),
         "sensitive or release gate became cacheable",
+    )
+    require(
+        "split-install-runtime" in specs
+        and "sensitive-audit-contract" in specs
+        and set(_FULL_EVIDENCE_GATES) <= set(specs)
+        and "stealth-runtime" in _FULL_EVIDENCE_GATES
+        and "split-install-runtime" in _FULL_EVIDENCE_GATES
+        and "drm-runtime" in _FULL_EVIDENCE_GATES,
+        "unified _FULL_EVIDENCE_GATES or new behavioral gates missing from catalog",
+    )
+    require(
+        specs["stealth-runtime"].dependencies == ("runtime-convergence",),
+        f"stealth-runtime must depend on runtime-convergence (not google-runtime): {specs['stealth-runtime'].dependencies}",
+    )
+    require(
+        "native/xenoid-ebpf/*.h" not in specs["protection-runtime"].inputs,
+        "protection gate requires locally generated eBPF headers on a clean checkout",
     )
 
 
@@ -362,12 +383,274 @@ def stdout_document_and_attestation_contract(root: Path) -> None:
     )
 
 
+def persistence_behavioral_proof_and_full_evidence_contract(root: Path) -> None:
+    initial_container_id = "1" * 64
+    final_container_id = "2" * 64
+    data_uuid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+    def digest(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    def valid_proof(
+        container_id: str = final_container_id, filesystem_uuid: str = data_uuid
+    ) -> dict[str, object]:
+        before_container = digest(initial_container_id)
+        after_container = digest(container_id)
+        data = digest(filesystem_uuid)
+        return {
+            "schema": PERSISTENCE_PROOF_SCHEMA,
+            "ok": True,
+            "initial": {
+                "state": "verified",
+                "containerIdSha256": before_container,
+                "dataUuidSha256": data,
+                "probeMatch": True,
+            },
+            "recreate": {
+                "state": "verified",
+                "beforeContainerIdSha256": before_container,
+                "afterContainerIdSha256": after_container,
+                "containerIdChanged": True,
+                "beforeDataUuidSha256": data,
+                "afterDataUuidSha256": data,
+                "dataUuidPreserved": True,
+                "probeMatch": True,
+            },
+            "restart": {
+                "state": "verified",
+                "stopObserved": True,
+                "startObserved": True,
+                "afterContainerIdSha256": after_container,
+                "afterDataUuidSha256": data,
+                "dataUuidPreserved": True,
+                "probeMatch": True,
+            },
+        }
+
+    def run_persistence_with_stdout(stdout_text: str, suffix: str) -> dict[str, object]:
+        runner = GateRunner(
+            root,
+            specs={
+                "persistence-runtime": GateSpec(
+                    name="persistence-runtime",
+                    command=(sys.executable, "-c", f"import sys;sys.stdout.write({stdout_text!r})"),
+                    inputs=("input.txt",),
+                    cacheable=False,
+                )
+            },
+            cache_root=root / f".p-cache-{suffix}",
+            lock_root=root / f".p-locks-{suffix}",
+        )
+        return runner.run(["persistence-runtime"], deadline=time.monotonic() + 30)
+
+    # 1. Valid sanitized behavioral proof succeeds
+    ok_rep = run_persistence_with_stdout(canonical_document(valid_proof()), "ok")
+    require(ok_rep["ok"] is True and ok_rep["gates"]["persistence-runtime"]["proof"] == valid_proof(), f"valid persistence proof rejected: {ok_rep}")
+
+    # 2. Missing proof (plain ok output) fails document validation
+    missing_doc = run_persistence_with_stdout("ok\n", "missing-doc")
+    require(missing_doc["ok"] is False and missing_doc["gates"]["persistence-runtime"].get("errorCode") == "gate_result_document_invalid", f"missing proof accepted: {missing_doc}")
+
+    # 3. Invalid behavioral proofs (unchanged containerId, changed dataUuid, skipped recreate, missing stop/start)
+    bad_cases: list[tuple[str, dict[str, object]]] = []
+
+    unchanged_cid = valid_proof()
+    unchanged_cid["recreate"] = {**unchanged_cid["recreate"], "afterContainerIdSha256": digest(initial_container_id)}  # type: ignore[dict-item]
+    bad_cases.append(("unchanged-cid", unchanged_cid))
+
+    changed_uuid = valid_proof()
+    changed_uuid["recreate"] = {**changed_uuid["recreate"], "afterDataUuidSha256": "b" * 64}  # type: ignore[dict-item]
+    bad_cases.append(("changed-uuid", changed_uuid))
+
+    skipped_recreate = valid_proof()
+    skipped_recreate["recreate"] = {**skipped_recreate["recreate"], "state": "skipped"}  # type: ignore[dict-item]
+    bad_cases.append(("skipped-recreate", skipped_recreate))
+
+    no_stop = valid_proof()
+    no_stop["restart"] = {**no_stop["restart"], "stopObserved": False}  # type: ignore[dict-item]
+    bad_cases.append(("no-stop", no_stop))
+
+    no_start = valid_proof()
+    no_start["restart"] = {**no_start["restart"], "startObserved": False}  # type: ignore[dict-item]
+    bad_cases.append(("no-start", no_start))
+
+    recreated_again = valid_proof()
+    recreated_again["restart"] = {**recreated_again["restart"], "afterContainerIdSha256": digest("3" * 64)}  # type: ignore[dict-item]
+    bad_cases.append(("restart-replaced-container", recreated_again))
+
+    fake_passed = {"schema": PERSISTENCE_PROOF_SCHEMA, "ok": True}
+    bad_cases.append(("fake-passed", fake_passed))
+
+    for label, payload in bad_cases:
+        rep = run_persistence_with_stdout(canonical_document(payload), label)
+        require(
+            rep["ok"] is False
+            and rep["gates"]["persistence-runtime"].get("errorCode") == "gate_behavioral_proof_invalid",
+            f"invalid persistence proof {label} was not rejected: {rep}",
+        )
+
+    # 4. observe_full_evidence and publish_full_evidence contracts:
+    #    missing gate, fake-passed persistence, stale timestamp, wrong digest, wrong identity
+    full_specs = {
+        name: GateSpec(
+            name=name,
+            command=(sys.executable, "-c", "raise SystemExit(0)"),
+            inputs=("input.txt",),
+            cacheable=False,
+        )
+        for name in _FULL_EVIDENCE_GATES
+    }
+    ev_cache = root / ".full-ev-cache"
+    ev_cache.mkdir(mode=0o700)
+    ev_locks = root / ".full-ev-locks"
+    ev_locks.mkdir(mode=0o700)
+    ev_runner = GateRunner(root, specs=full_specs, cache_root=ev_cache, lock_root=ev_locks)
+
+    instance_name = "compat-test"
+    instance_id = "11111111-2222-4333-8444-555555555555"
+    current_identity = {
+        "containerId": final_container_id,
+        "imageId": "sha256:" + "d" * 64,
+        "dataUuid": data_uuid,
+        "rootfsUuid": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        "runtimeEpoch": "9" * 64,
+        "protectionDigest": "8" * 64,
+        "runtimeInventoryDigest": "7" * 64,
+        "runtimeInventoryCount": 2,
+    }
+    expected_input_sha = {
+        name: ev_runner._input_identity(full_specs[name], time.monotonic() + 30)[0]
+        for name in _FULL_EVIDENCE_GATES
+    }
+    valid_gates_map = {
+        name: (
+            {"state": "passed", "inputSha256": expected_input_sha[name], "proof": valid_proof()}
+            if name == "persistence-runtime"
+            else {"state": "passed", "inputSha256": expected_input_sha[name]}
+        )
+        for name in _FULL_EVIDENCE_GATES
+    }
+
+    # publish_full_evidence rejects missing proof on persistence-runtime (before touching runtime)
+    fake_report_no_proof = {
+        "ok": True,
+        "gates": {
+            **valid_gates_map,
+            "persistence-runtime": {"state": "passed", "inputSha256": expected_input_sha["persistence-runtime"]},
+        },
+    }
+    require(
+        ev_runner.publish_full_evidence(fake_report_no_proof, deadline=time.monotonic() + 10, cancelled=None) is False,
+        "publish_full_evidence accepted persistence-runtime without behavioral proof",
+    )
+    # publish_full_evidence rejects missing required gate (e.g. stealth-runtime)
+    missing_gate_report = {
+        "ok": True,
+        "gates": {k: v for k, v in valid_gates_map.items() if k != "stealth-runtime"},
+    }
+    require(
+        ev_runner.publish_full_evidence(missing_gate_report, deadline=time.monotonic() + 10, cancelled=None) is False,
+        "publish_full_evidence accepted report missing stealth-runtime",
+    )
+
+    evidence_key = hashlib.sha256(instance_id.encode("utf-8")).hexdigest()
+    ev_path = ev_cache / f"full-live-evidence-{evidence_key}.json"
+
+    def write_ev(doc: dict[str, object]) -> None:
+        ev_path.write_bytes(canonical_document(doc).encode("ascii"))
+        os.chmod(ev_path, 0o600)
+
+    def report_with_proof(proof: dict[str, object]) -> dict[str, object]:
+        return {
+            "ok": True,
+            "gates": {
+                **valid_gates_map,
+                "persistence-runtime": {**valid_gates_map["persistence-runtime"], "proof": proof},
+            },
+        }
+
+    unrelated_proofs = {
+        "container": valid_proof(container_id="3" * 64),
+        "data filesystem": valid_proof(filesystem_uuid="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+    }
+    context = SimpleNamespace(instance_name=instance_name, instance_id=instance_id)
+    live = {"ok": True, "observationValid": True, "observation": current_identity}
+    with patch("xenoid.config.resolve_instance", return_value=(context, None, None)), patch(
+        "xenoid.backend.RuntimeManager"
+    ), patch("xenoid.live_observe.LiveAcceptance.observe", return_value=live):
+        for label, proof in unrelated_proofs.items():
+            require(
+                not ev_runner.publish_full_evidence(
+                    report_with_proof(proof), deadline=time.monotonic() + 10, cancelled=None
+                ),
+                f"published persistence proof for a different {label}",
+            )
+        require(
+            ev_runner.publish_full_evidence(
+                report_with_proof(valid_proof()), deadline=time.monotonic() + 10, cancelled=None
+            ),
+            "matching persistence proof was not published",
+        )
+
+    base_ev = json.loads(ev_path.read_bytes())
+    observed_ok = ev_runner.observe_full_evidence(instance_name, instance_id, current_identity)
+    require(observed_ok.get("ok") is True, f"valid full evidence rejected: {observed_ok}")
+
+    for label, proof in unrelated_proofs.items():
+        write_ev({**base_ev, "gates": report_with_proof(proof)["gates"]})
+        observed = ev_runner.observe_full_evidence(instance_name, instance_id, current_identity)
+        require(
+            observed == {"ok": False, "errorCode": "full_live_evidence_identity_mismatch"},
+            f"persistence proof for a different {label} was accepted: {observed}",
+        )
+
+    # Missing required gate -> full_live_evidence_invalid
+    write_ev({**base_ev, "gates": {k: v for k, v in valid_gates_map.items() if k != "drm-runtime"}})
+    obs_missing = ev_runner.observe_full_evidence(instance_name, instance_id, current_identity)
+    require(obs_missing == {"ok": False, "errorCode": "full_live_evidence_invalid"}, f"missing drm-runtime accepted: {obs_missing}")
+
+    # Fake-passed persistence-runtime without proof -> full_live_evidence_invalid
+    write_ev({
+        **base_ev,
+        "gates": {
+            **valid_gates_map,
+            "persistence-runtime": {"state": "passed", "inputSha256": expected_input_sha["persistence-runtime"]},
+        },
+    })
+    obs_fake = ev_runner.observe_full_evidence(instance_name, instance_id, current_identity)
+    require(obs_fake == {"ok": False, "errorCode": "full_live_evidence_invalid"}, f"fake-passed persistence accepted: {obs_fake}")
+
+    # Expired completedAt -> full_live_evidence_stale
+    write_ev({**base_ev, "completedAt": int(time.time()) - 1200})
+    obs_expired = ev_runner.observe_full_evidence(instance_name, instance_id, current_identity)
+    require(obs_expired == {"ok": False, "errorCode": "full_live_evidence_stale"}, f"expired evidence accepted: {obs_expired}")
+
+    # Wrong gate input digest -> full_live_evidence_stale
+    write_ev({
+        **base_ev,
+        "gates": {
+            **valid_gates_map,
+            "stealth-runtime": {"state": "passed", "inputSha256": "0" * 64},
+        },
+    })
+    obs_wrong_sha = ev_runner.observe_full_evidence(instance_name, instance_id, current_identity)
+    require(obs_wrong_sha == {"ok": False, "errorCode": "full_live_evidence_stale"}, f"wrong digest accepted: {obs_wrong_sha}")
+
+    # Wrong runtime identity -> full_live_evidence_identity_mismatch
+    write_ev(base_ev)
+    obs_wrong_id = ev_runner.observe_full_evidence(
+        instance_name, instance_id, {**current_identity, "containerId": "0" * 64}
+    )
+    require(obs_wrong_id == {"ok": False, "errorCode": "full_live_evidence_identity_mismatch"}, f"wrong identity accepted: {obs_wrong_id}")
+
+
 def main() -> int:
     catalog_contract()
     with tempfile.TemporaryDirectory(prefix="xenoid-gates-contract-") as raw:
         root = Path(raw)
         (root / "input.txt").write_text("one\n", encoding="utf-8")
         stdout_document_and_attestation_contract(root)
+        persistence_behavioral_proof_and_full_evidence_contract(root)
         counter = root / "counter.txt"
         command = (
             sys.executable,

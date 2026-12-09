@@ -1,9 +1,7 @@
-// NDK half of the DRM identity probe: reads the Widevine deviceUniqueId and
-// plugin metadata through AMediaDrm_* exactly as a native fingerprint SDK
-// would, and reports them as JSON for comparison with the Java path.
+// NDK half of the DRM identity probe: validates identity on a directly
+// constructed plugin without advertising support or opening a session.
 #include <jni.h>
 #include <media/NdkMediaDrm.h>
-#include <dlfcn.h>
 #include <sys/system_properties.h>
 #include <android/log.h>
 
@@ -41,6 +39,29 @@ static std::string quote(const std::string &value) {
 
 }  // namespace
 
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_example_drmidentityprobe_ProbeActivity_nativeCreateIdentity(JNIEnv *, jclass) {
+  return reinterpret_cast<jlong>(AMediaDrm_createByUUID(kWidevineUuid));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_example_drmidentityprobe_ProbeActivity_nativeReadIdentity(
+    JNIEnv *env, jclass, jlong handle) {
+  auto *drm = reinterpret_cast<AMediaDrm *>(handle);
+  AMediaDrmByteArray id = {};
+  if (AMediaDrm_getPropertyByteArray(drm, "deviceUniqueId", &id) != AMEDIA_OK
+      || id.ptr == nullptr || id.length != 16) {
+    return nullptr;
+  }
+  return env->NewStringUTF(hexOf(id.ptr, id.length).c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_example_drmidentityprobe_ProbeActivity_nativeReleaseIdentity(
+    JNIEnv *, jclass, jlong handle) {
+  AMediaDrm_release(reinterpret_cast<AMediaDrm *>(handle));
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_example_drmidentityprobe_ProbeActivity_nativeProbe(
     JNIEnv *env, jclass) {
@@ -48,6 +69,8 @@ Java_org_example_drmidentityprobe_ProbeActivity_nativeProbe(
   __android_log_write(4, "XenoidDrmIdentityProbe", "PHASE ndk-isCrypto");
   bool supported = AMediaDrm_isCryptoSchemeSupported(kWidevineUuid, nullptr);
   out += "\"supported\":" + std::string(supported ? "true" : "false");
+  out += ",\"mimeSupported\":" + std::string(
+      AMediaDrm_isCryptoSchemeSupported(kWidevineUuid, "video/mp4") ? "true" : "false");
   __android_log_write(4, "XenoidDrmIdentityProbe", "PHASE ndk-createByUUID");
   AMediaDrm *drm = AMediaDrm_createByUUID(kWidevineUuid);
   if (drm == nullptr) {
@@ -73,7 +96,6 @@ Java_org_example_drmidentityprobe_ProbeActivity_nativeProbe(
   const char *version = nullptr;
   const char *description = nullptr;
   const char *algorithms = nullptr;
-  const char *security = nullptr;
   if (AMediaDrm_getPropertyString(drm, "vendor", &vendor) == AMEDIA_OK && vendor) {
     out += ",\"vendor\":" + quote(vendor);
   }
@@ -88,10 +110,26 @@ Java_org_example_drmidentityprobe_ProbeActivity_nativeProbe(
       && algorithms) {
     out += ",\"algorithms\":" + quote(algorithms);
   }
-  if (AMediaDrm_getPropertyString(drm, "securityLevel", &security) == AMEDIA_OK
-      && security) {
-    out += ",\"securityLevel\":" + quote(security);
+  // Android 13 NdkMediaDrm translates IDrm ERROR_DRM_CANNOT_HANDLE to
+  // AMEDIA_ERROR_INVALID_PARAMETER. An unmapped status is merely UNKNOWN.
+  AMediaDrmSessionId session = {};
+  media_status_t opened = AMediaDrm_openSession(drm, &session);
+  bool playbackUnsupported = opened == AMEDIA_ERROR_INVALID_PARAMETER
+      && session.ptr == nullptr && session.length == 0;
+  if (opened == AMEDIA_OK) AMediaDrm_closeSession(drm, &session);
+  const uint8_t *provisionRequest = nullptr;
+  size_t provisionRequestSize = 0;
+  const char *provisionUrl = nullptr;
+  playbackUnsupported &= AMediaDrm_getProvisionRequest(
+      drm, &provisionRequest, &provisionRequestSize, &provisionUrl)
+      == AMEDIA_ERROR_INVALID_PARAMETER && provisionRequest == nullptr
+      && provisionRequestSize == 0 && provisionUrl == nullptr;
+  for (const char *property : {"securityLevel", "hdcpLevel", "maxHdcpLevel"}) {
+    const char *value = nullptr;
+    playbackUnsupported &= AMediaDrm_getPropertyString(drm, property, &value)
+        == AMEDIA_ERROR_INVALID_PARAMETER && value == nullptr;
   }
+  out += ",\"playbackUnsupported\":" + std::string(playbackUnsupported ? "true" : "false");
 
   AMediaDrmByteArray deviceId = {};
   std::string deviceIdHex;

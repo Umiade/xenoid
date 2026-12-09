@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise capture-session autofocus and independent AE/AWB gain locks."""
+"""Exercise capture-session autofocus, AE/AWB locks, and stream cancellation."""
 from __future__ import annotations
 
 import json
@@ -22,6 +22,8 @@ def main() -> int:
 #include <cassert>
 #include "camera_autofocus.h"
 #include "camera_gain_locks.h"
+#include "camera_request_cancellation.h"
+#include "camera_types.h"
 using namespace camera_provider;
 int main() {
     CameraAutofocus focus;
@@ -61,6 +63,26 @@ int main() {
     locks.reset();
     auto reset = locks.apply({4096, 4096, 4096}, true, true);
     assert(reset.exposure == 4096 && reset.red == 4096 && reset.blue == 4096);
+
+    struct Output {
+        StreamDescriptor stream;
+        bool cancelled = false;
+    };
+    const std::array<Output, 2> outputs{{{StreamDescriptor{7}}, {StreamDescriptor{11}}}};
+    CameraRequestCancellation rejected;
+    auto invalid = outputs;
+    rejected.cancelRequest();
+    rejected.flushStreams(invalid, {7});
+    assert(rejected.cancelsRequest(invalid));
+
+    CameraRequestCancellation next;
+    auto valid = outputs;
+    assert(!next.cancelsRequest(valid));
+    next.flushStreams(valid, {7});
+    assert(!next.cancelsRequest(valid));
+    assert(valid[0].cancelled && !valid[1].cancelled);
+    next.flushStreams(valid, {11});
+    assert(next.cancelsRequest(valid));
 }
 ''', encoding="ascii")
         binary = work / "probe"
@@ -68,7 +90,8 @@ int main() {
                         "-include", "initializer_list", "-I", str(ROOT / "native/xenoid-camerahal"),
                         str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=5)
-    print(json.dumps({"ok": True, "autofocusTransitions": True, "gainLockTransitions": True}))
+    print(json.dumps({"ok": True, "autofocusTransitions": True, "gainLockTransitions": True,
+                      "requestCancellation": True}))
     return 0
 
 

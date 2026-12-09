@@ -354,7 +354,14 @@ def prerequisites():
  except OSError as exc:raise Error("tproxy_unsupported") from exc
  if "TPROXY" not in targets4 or "REDIRECT" not in targets4 or "socket" not in matches4:raise Error("tproxy_unsupported")
  if "TPROXY" not in targets6 or "REDIRECT" not in targets6 or "socket" not in matches6:raise Error("ipv6_unsupported")
+def deps_present():
+ for executable in ("ip","iptables","ip6tables","iptables-restore","ip6tables-restore","conntrack","docker","ss","curl","setpriv","sysctl","nsenter","unshare","setcap","ps"):
+  if not tool_opt(executable):return False
+ try:import cryptography,yaml
+ except Exception:return False
+ return True
 def install_deps():
+ if deps_present():return
  if tool_opt("apk"):run([tool("apk"),"add","--no-cache","python3","py3-cryptography","py3-yaml","iproute2","iptables","util-linux","libcap","ca-certificates","curl","conntrack-tools","shadow","procps"],code="dependency_install_failed")
  elif tool_opt("apt-get"):run([tool("apt-get"),"update"],code="dependency_install_failed");run([tool("apt-get"),"install","-y","--no-install-recommends","python3","python3-cryptography","python3-yaml","iproute2","iptables","util-linux","libcap2-bin","ca-certificates","curl","conntrack","procps"],code="dependency_install_failed")
  elif tool_opt("dnf"):run([tool("dnf"),"install","-y","python3","python3-cryptography","python3-pyyaml","iproute","iptables","util-linux","libcap","ca-certificates","curl","conntrack-tools","shadow-utils","procps-ng"],code="dependency_install_failed")

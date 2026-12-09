@@ -1,20 +1,22 @@
-// The control-channel server: it owns the abstract unix socket @teesim, accepts
-// the daemon's connection, and turns each pushed "config" message into calls on
-// the router's staging API. See control.h for the protocol shape.
-//
-// Pure POSIX + the JSON reader + the staging API, so the same object file links
-// into both interceptors (which are built with -fno-exceptions/-fno-rtti); it
-// touches no binder or android headers beyond the property read.
-
+// The control-channel server: it listens on /dev/socket/keymint-control
+// (created by Android init as 0600 keystore:keystore and passed via
+// ANDROID_SOCKET_keymint-control). Each accepted peer is authenticated via
+// SO_PEERCRED (root only) and every frame read/write is bounded by a
+// CLOCK_MONOTONIC per-frame deadline so a slow peer cannot wedge the HAL.
 #include "control.h"
 
+#include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
-
+#include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -27,11 +29,24 @@
 
 namespace {
 
-// Abstract socket: sun_path[0] == '\0', then these bytes. One daemon, one
-// keystore, so a single well-known name suffices.
-constexpr const char kSocketName[] = "teesim";
-constexpr size_t kSocketNameLen = sizeof(kSocketName) - 1;
+constexpr const char kSocketPath[] = "/dev/socket/keymint-control";
+constexpr const char kInitSocketEnv[] = "ANDROID_SOCKET_keymint_control";
+constexpr const char kInitSocketEnvLegacy[] = "ANDROID_SOCKET_keymint-control";
 constexpr size_t kMaxFrame = 8u * 1024 * 1024;
+constexpr int64_t kFrameDeadlineMs = 15000;
+
+#ifdef XENOID_KEYMINT_CONTROL_HOST_TEST
+int64_t g_test_frame_deadline_ms = kFrameDeadlineMs;
+bool g_test_allow_peer = true;
+#endif
+
+int64_t FrameDeadlineMs() {
+#ifdef XENOID_KEYMINT_CONTROL_HOST_TEST
+  return g_test_frame_deadline_ms;
+#else
+  return kFrameDeadlineMs;
+#endif
+}
 
 // Decode standard base64 (padding optional; whitespace ignored). Returns false
 // on any invalid character.
@@ -94,46 +109,168 @@ int AndroidApi() {
   return 0;
 }
 
-bool ReadFull(int fd, void *p, size_t n) {
+bool MonotonicNs(int64_t &out_ns) {
+  struct timespec ts{};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return false;
+  out_ns = static_cast<int64_t>(ts.tv_sec) * 1000000000LL +
+           static_cast<int64_t>(ts.tv_nsec);
+  return true;
+}
+
+bool ConfigureClientSocket(int fd) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0) return false;
+  if ((flags & O_NONBLOCK) == 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    return false;
+  }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+  int one = 1;
+  (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  return true;
+}
+
+bool AuthenticatePeer(int fd) {
+#ifdef XENOID_KEYMINT_CONTROL_HOST_TEST
+  (void)fd;
+  return g_test_allow_peer;
+#elif defined(SO_PEERCRED)
+  struct ucred cred{};
+  socklen_t clen = sizeof(cred);
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
+      clen != sizeof(cred) || cred.uid != 0) {
+    LOGE("control: rejecting unauthorized peer");
+    return false;
+  }
+  return true;
+#else
+  (void)fd;
+  return false;
+#endif
+}
+
+bool ReadFull(int fd, void *p, size_t n, int64_t deadline_ns) {
   uint8_t *b = static_cast<uint8_t *>(p);
   while (n > 0) {
-    ssize_t r = read(fd, b, n);
-    if (r <= 0) return false;
-    b += r;
-    n -= static_cast<size_t>(r);
+    int64_t now_ns = 0;
+    if (!MonotonicNs(now_ns) || now_ns >= deadline_ns) {
+      LOGE("control: frame read deadline exceeded");
+      return false;
+    }
+    ssize_t r = recv(fd, b, n, MSG_DONTWAIT);
+    if (r > 0) {
+      b += r;
+      n -= static_cast<size_t>(r);
+      continue;
+    }
+    if (r == 0) return false;
+    if (errno == EINTR) continue;
+    if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+
+    if (!MonotonicNs(now_ns) || now_ns >= deadline_ns) {
+      LOGE("control: frame read deadline exceeded");
+      return false;
+    }
+    const int64_t rem_ns = deadline_ns - now_ns;
+    const int64_t wait_ms = (rem_ns + 999999LL) / 1000000LL;
+    const int timeout_ms = wait_ms > INT_MAX ? INT_MAX : static_cast<int>(wait_ms);
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int rc = poll(&pfd, 1, timeout_ms);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (rc == 0) {
+      if (!MonotonicNs(now_ns) || now_ns >= deadline_ns) {
+        LOGE("control: frame read deadline exceeded");
+        return false;
+      }
+      continue;
+    }
+    if (pfd.revents & POLLNVAL) return false;
+    if (!(pfd.revents & (POLLIN | POLLHUP | POLLERR))) return false;
   }
   return true;
 }
 
-bool WriteFull(int fd, const void *p, size_t n) {
+bool WriteFull(int fd, const void *p, size_t n, int64_t deadline_ns) {
   const uint8_t *b = static_cast<const uint8_t *>(p);
+  int send_flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+  send_flags |= MSG_NOSIGNAL;
+#endif
   while (n > 0) {
-    ssize_t w = write(fd, b, n);
-    if (w <= 0) return false;
-    b += w;
-    n -= static_cast<size_t>(w);
+    int64_t now_ns = 0;
+    if (!MonotonicNs(now_ns) || now_ns >= deadline_ns) {
+      LOGE("control: frame write deadline exceeded");
+      return false;
+    }
+    ssize_t w = send(fd, b, n, send_flags);
+    if (w > 0) {
+      b += w;
+      n -= static_cast<size_t>(w);
+      continue;
+    }
+    if (w == 0) return false;
+    if (errno == EINTR) continue;
+    if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+
+    if (!MonotonicNs(now_ns) || now_ns >= deadline_ns) {
+      LOGE("control: frame write deadline exceeded");
+      return false;
+    }
+    const int64_t rem_ns = deadline_ns - now_ns;
+    const int64_t wait_ms = (rem_ns + 999999LL) / 1000000LL;
+    const int timeout_ms = wait_ms > INT_MAX ? INT_MAX : static_cast<int>(wait_ms);
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    const int rc = poll(&pfd, 1, timeout_ms);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (rc == 0) {
+      if (!MonotonicNs(now_ns) || now_ns >= deadline_ns) {
+        LOGE("control: frame write deadline exceeded");
+        return false;
+      }
+      continue;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+    if (!(pfd.revents & POLLOUT)) return false;
   }
   return true;
 }
 
-// One length-prefixed frame: [u32 big-endian length][UTF-8 JSON].
+// One length-prefixed frame: [u32 big-endian length][UTF-8 JSON], bounded by
+// one monotonic per-frame deadline covering both header and body.
 bool ReadFrame(int fd, std::string &out) {
+  int64_t now_ns = 0;
+  if (!MonotonicNs(now_ns)) return false;
+  const int64_t deadline_ns = now_ns + FrameDeadlineMs() * 1000000LL;
   uint8_t hdr[4];
-  if (!ReadFull(fd, hdr, 4)) return false;
+  if (!ReadFull(fd, hdr, 4, deadline_ns)) return false;
   uint32_t len = (uint32_t(hdr[0]) << 24) | (uint32_t(hdr[1]) << 16) |
                  (uint32_t(hdr[2]) << 8) | uint32_t(hdr[3]);
   if (len == 0 || len > kMaxFrame) return false;
   out.resize(len);
-  return ReadFull(fd, &out[0], len);
+  return ReadFull(fd, &out[0], len, deadline_ns);
 }
 
 bool WriteFrame(int fd, const std::string &payload) {
+  if (payload.empty() || payload.size() > kMaxFrame) return false;
+  int64_t now_ns = 0;
+  if (!MonotonicNs(now_ns)) return false;
+  const int64_t deadline_ns = now_ns + FrameDeadlineMs() * 1000000LL;
   uint32_t len = static_cast<uint32_t>(payload.size());
   uint8_t hdr[4] = {uint8_t(len >> 24), uint8_t(len >> 16), uint8_t(len >> 8),
                     uint8_t(len)};
-  return WriteFull(fd, hdr, 4) && WriteFull(fd, payload.data(), payload.size());
+  return WriteFull(fd, hdr, 4, deadline_ns) &&
+         WriteFull(fd, payload.data(), payload.size(), deadline_ns);
 }
-
 // Owns the decoded byte spans a TsProfile points into, for the lifetime of one
 // teesim_cfg_add_profile call.
 struct ProfileStorage {
@@ -304,22 +441,26 @@ std::string BuildAck(uint64_t epoch, int applied, int total) {
 
 // Serve one accepted daemon connection until it closes.
 void HandleConnection(int fd) {
-  // Auth: only root (the daemon) may push config.
-  struct ucred cred{};
-  socklen_t clen = sizeof(cred);
-  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 || cred.uid != 0) {
-    LOGE("control: rejecting non-root peer uid=%d", cred.uid);
+  // Non-blocking I/O ensures read/write syscalls never stall past the monotonic
+  // frame deadline; auth restricts control pushes to root (the daemon).
+  if (!ConfigureClientSocket(fd) || !AuthenticatePeer(fd)) {
     close(fd);
     return;
   }
-  WriteFrame(fd, BuildHello());
-
+  if (!WriteFrame(fd, BuildHello())) {
+    close(fd);
+    return;
+  }
   std::string frame;
   while (ReadFrame(fd, frame)) {
     tjson::Value msg;
-    if (!tjson::parse(frame.data(), frame.size(), msg)) {
-      LOGE("control: dropping unparseable frame (%zu bytes)", frame.size());
-      continue;
+    const bool parsed = tjson::parse(frame.data(), frame.size(), msg) && msg.is_object();
+    const size_t frame_len = frame.size();
+    (void)frame_len;
+    std::fill(frame.begin(), frame.end(), '\0');
+    if (!parsed) {
+      LOGE("control: closing peer after invalid frame (%zu bytes)", frame_len);
+      break;
     }
     const tjson::Value *type = msg.get("type");
     std::string t = type ? type->as_string() : std::string();
@@ -327,9 +468,9 @@ void HandleConnection(int fd) {
       uint64_t epoch = 0;
       int applied = 0, total = 0;
       ApplyConfig(msg, epoch, applied, total);
-      WriteFrame(fd, BuildAck(epoch, applied, total));
       LOGI("control: applied config epoch=%llu profiles=%d/%d",
            static_cast<unsigned long long>(epoch), applied, total);
+      if (!WriteFrame(fd, BuildAck(epoch, applied, total))) break;
     } else if (t == "resign") {
       // Re-sign one existing key's attestation leaf under its profile's keybox. The daemon sends the
       // leaf and the owning profile id; we return the patched chain (base64 DER per cert) for it to
@@ -360,65 +501,110 @@ void HandleConnection(int fd) {
       resp += ",\"chainB64\":[";
       resp += sc.certs;
       resp += "]}";
-      WriteFrame(fd, resp);
+      if (!WriteFrame(fd, resp)) break;
     } else if (t == "getUsage") {
       // Poll the router's per-caller key-usage snapshot (see control.h). The router owns the JSON
       // array; we wrap it in the reply envelope and free it.
-      char* j = teesim_usage_json_alloc();
+      char *j = teesim_usage_json_alloc();
       std::string resp = "{\"type\":\"usage\",\"apps\":";
       resp += (j ? j : "[]");
       resp += "}";
       free(j);
-      WriteFrame(fd, resp);
+      if (!WriteFrame(fd, resp)) break;
     } else if (t == "ping") {
       const tjson::Value *e = msg.get("epoch");
       std::string pong = "{\"type\":\"pong\",\"epoch\":";
       pong += std::to_string(e ? e->as_int(0) : 0);
       pong += "}";
-      WriteFrame(fd, pong);
+      if (!WriteFrame(fd, pong)) break;
     }
     // "hello" and unknown types are ignored (forward-compat).
   }
+  std::fill(frame.begin(), frame.end(), '\0');
   close(fd);
 }
 
-void *ServerThread(void *) {
+int OpenControlListener() {
+  // Prefer the pre-bound filesystem socket created by Android init
+  // (`socket keymint-control stream 0600 keystore keystore`).
+  const char *env_fd = getenv(kInitSocketEnv);
+  if (!env_fd || !*env_fd) env_fd = getenv(kInitSocketEnvLegacy);
+  if (env_fd && *env_fd) {
+    char *end = nullptr;
+    long parsed = strtol(env_fd, &end, 10);
+    if (end && *end == '\0' && parsed >= 0 && parsed <= 65535) {
+      int srv = static_cast<int>(parsed);
+      if (fcntl(srv, F_GETFD) >= 0) {
+        (void)fcntl(srv, F_SETFD, FD_CLOEXEC);
+        if (listen(srv, 4) == 0) {
+          LOGI("control: adopted init socket fd=%d (%s)", srv, kSocketPath);
+          return srv;
+        }
+        LOGE("control: listen(init fd=%d) failed: %s", srv, strerror(errno));
+      }
+    }
+  }
+
+#ifdef SOCK_CLOEXEC
+  int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
   int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (srv >= 0) (void)fcntl(srv, F_SETFD, FD_CLOEXEC);
+#endif
   if (srv < 0) {
     LOGE("control: socket() failed: %s", strerror(errno));
-    return nullptr;
+    return -1;
   }
   struct sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
-  addr.sun_path[0] = '\0';  // abstract namespace
-  memcpy(addr.sun_path + 1, kSocketName, kSocketNameLen);
-  socklen_t alen = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + kSocketNameLen);
-
-  // The previous keystore may still own the name for a moment after a restart.
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", kSocketPath);
+  socklen_t alen = static_cast<socklen_t>(
+      offsetof(struct sockaddr_un, sun_path) + strlen(kSocketPath) + 1);
   for (int attempt = 0; attempt < 10; ++attempt) {
+    (void)unlink(kSocketPath);
     if (bind(srv, reinterpret_cast<struct sockaddr *>(&addr), alen) == 0) break;
     if (attempt == 9) {
-      LOGE("control: bind(@teesim) failed: %s", strerror(errno));
+      LOGE("control: bind(%s) failed: %s", kSocketPath, strerror(errno));
       close(srv);
-      return nullptr;
+      return -1;
     }
     sleep(1);
+  }
+  if (chmod(kSocketPath, 0600) != 0) {
+    LOGE("control: chmod(%s, 0600) failed: %s", kSocketPath, strerror(errno));
+    close(srv);
+    return -1;
   }
   if (listen(srv, 4) != 0) {
     LOGE("control: listen() failed: %s", strerror(errno));
     close(srv);
-    return nullptr;
+    return -1;
   }
-  LOGI("control: listening on @%s (hook=%s)", kSocketName, teesim_hook_name());
+  return srv;
+}
+
+void *ServerThread(void *) {
+  int srv = OpenControlListener();
+  if (srv < 0) return nullptr;
+  LOGI("control: listening on %s (hook=%s)", kSocketPath, teesim_hook_name());
 
   for (;;) {
+#if defined(__linux__)
+    int fd = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+#else
     int fd = accept(srv, nullptr, nullptr);
+#endif
     if (fd < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) {
+        continue;
+      }
       LOGE("control: accept() failed: %s", strerror(errno));
       break;
     }
-    HandleConnection(fd);  // one connection at a time; the daemon is the sole client
+#if !defined(__linux__)
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    HandleConnection(fd);  // one connection at a time; bounded by FrameDeadlineMs()
   }
   close(srv);
   return nullptr;
@@ -440,3 +626,17 @@ extern "C" void teesim_control_start(void) {
     started = false;
   }
 }
+
+#ifdef XENOID_KEYMINT_CONTROL_HOST_TEST
+extern "C" void teesim_control_test_set_deadline_ms(int64_t ms) {
+  g_test_frame_deadline_ms = ms;
+}
+
+extern "C" void teesim_control_test_set_allow_peer(bool allow) {
+  g_test_allow_peer = allow;
+}
+
+extern "C" void teesim_control_test_handle_connection(int fd) {
+  HandleConnection(fd);
+}
+#endif

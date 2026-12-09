@@ -30,6 +30,7 @@ from .config import (
     RUNTIME_RESOURCE_FIELDS,
     delete_instance_record,
     initialize_instance,
+    instance_config_path,
     list_instances,
     merge_config,
     resolve_instance,
@@ -42,6 +43,7 @@ from .daemon_client import (
     KEYBOX_MAX_SOURCE_BYTES,
     PROXY_MAX_SOURCE_BYTES,
     DaemonClient,
+    _keybox_public_response,
 )
 from .doctor import build_doctor_report
 from .fleet import DEFAULT_CONCURRENCY, MAX_INLINE_SCRIPT_BYTES, FleetError, FleetOrchestrator
@@ -66,6 +68,8 @@ from .device_identity import (
     materialize_profile,
     public_identity_state,
     stable_identity_digest,
+    stage_instance_profile_apply,
+    validate_instance_profile,
     validate_identity_value,
 )
 from .google_services import (
@@ -952,9 +956,19 @@ def _run_artifact_build(
     *,
     force: bool = False,
 ) -> int:
+    environment = command_env(args)
+    legacy_default = args.project_root / ".xenoid" / "config.json"
+    if instance_config_path(args.project_root, args.instance_name).is_file() or (
+        args.instance_name == "default" and legacy_default.is_file()
+    ):
+        context, cfg, lease = resolve_instance(
+            args.instance_name,
+            project_root=args.project_root,
+        )
+        environment = RuntimeManager(context, cfg, lease).docker_env()
     result = ArtifactBuilder(
         args.project_root,
-        environment=command_env(args),
+        environment=environment,
     ).ensure(targets, force=force)
     print_json(result)
 
@@ -3025,6 +3039,18 @@ def cmd_device_collect(args: argparse.Namespace) -> int:
 def cmd_device_apply(args: argparse.Namespace) -> int:
     profile = read_json_file(args.profile)
     manager = runtime(args)
+    client = daemon(args, manager)
+    keep_existing = args.keep_unique and not args.instance_identity
+    legacy_keep = keep_existing and DeviceIdentityStore(args.context).load() is None
+    requested = (
+        validate_instance_profile(client, profile) if legacy_keep else stage_instance_profile_apply(
+            args.context, manager, client, profile,
+            rotate_stable=not args.keep_unique and not args.instance_identity,
+        )
+    )
+    if requested.get("ok") is not True:
+        print_json(requested)
+        return 1
     bootstrap = manager.reconcile_bootstrap()
     if (
         not isinstance(bootstrap, dict)
@@ -3037,18 +3063,13 @@ def cmd_device_apply(args: argparse.Namespace) -> int:
             "error": code,
             "bootstrap": bootstrap,
         }
+    elif legacy_keep:
+        result = client.apply_fingerprint(profile, regenerate_unique=False)
     else:
-        if args.keep_unique and not args.instance_identity:
-            # Legacy --keep-unique path: apply profile without host identity convergence.
-            result = daemon(args, manager).apply_fingerprint(profile, regenerate_unique=False)
-        else:
-            result = converge_instance_identity(
-                args.context,
-                manager,
-                daemon(args, manager),
-                profile,
-                rotate_stable=not args.keep_unique and not args.instance_identity,
-            )
+        result = converge_instance_identity(args.context, manager, client, profile)
+        if result.get("ok") is True:
+            result["rotated"] = requested["rotated"]
+            result["adopted"] = requested["adopted"]
     if args.generate_frida:
         result = {
             "daemon": result,
@@ -3098,6 +3119,7 @@ def cmd_device_set(args: argparse.Namespace) -> int:
 _KEYBOX_SAFE_PUBLIC_ERRORS = frozenset({
     "attestation_self_test_failed",
     "clear_failed",
+    "daemon_busy",
     "daemon_response_invalid",
     "daemon_unauthorized",
     "daemon_unreachable",
@@ -3106,6 +3128,7 @@ _KEYBOX_SAFE_PUBLIC_ERRORS = frozenset({
     "daemon_transport_unavailable",
     "bootstrap_timeout",
     "rootd_unauthorized",
+    "rootd_command_timeout",
     "rootd_unavailable",
     "rootd_resource_conflict",
     "invalid_keybox",
@@ -3127,10 +3150,8 @@ _KEYBOX_SAFE_PUBLIC_ERRORS = frozenset({
 })
 
 
-def _public_keybox_result(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict) or not isinstance(value.get("ok"), bool):
-        return {"ok": False, "error": "daemon_response_invalid"}
-    if value["ok"] is not True:
+def _public_keybox_result(value: Any, *, check: bool = False) -> dict[str, Any]:
+    if isinstance(value, dict) and value.get("ok") is False:
         error = value.get("error")
         return {
             "ok": False,
@@ -3141,47 +3162,11 @@ def _public_keybox_result(value: Any) -> dict[str, Any]:
             ),
         }
 
-    algorithms = value.get("algorithms")
-    valid_algorithms = (
-        isinstance(algorithms, dict)
-        and set(algorithms)
-        == {"rsa", "ecdsa", "rsaChainCount", "ecdsaChainCount"}
-        and isinstance(algorithms.get("rsa"), bool)
-        and isinstance(algorithms.get("ecdsa"), bool)
-        and isinstance(algorithms.get("rsaChainCount"), int)
-        and not isinstance(algorithms.get("rsaChainCount"), bool)
-        and isinstance(algorithms.get("ecdsaChainCount"), int)
-        and not isinstance(algorithms.get("ecdsaChainCount"), bool)
-        and 0 <= algorithms["rsaChainCount"] <= 64
-        and 0 <= algorithms["ecdsaChainCount"] <= 64
-    )
-    if (
-        not isinstance(value.get("configured"), bool)
-        or not isinstance(value.get("ready"), bool)
-        or not isinstance(value.get("active"), bool)
-        or not valid_algorithms
-    ):
-        return {"ok": False, "error": "daemon_response_invalid"}
-    result = {
-        "ok": True,
-        "configured": value["configured"],
-        "ready": value["ready"],
-        "active": value["active"],
-        "algorithms": {
-            "rsa": algorithms["rsa"],
-            "ecdsa": algorithms["ecdsa"],
-            "rsaChainCount": algorithms["rsaChainCount"],
-            "ecdsaChainCount": algorithms["ecdsaChainCount"],
-        },
-    }
-    error = value.get("error")
-    if isinstance(error, str) and error in _KEYBOX_SAFE_PUBLIC_ERRORS:
-        result["error"] = error
-    return result
+    return _keybox_public_response(value, check=check)
 
 
-def _emit_keybox_result(value: Any) -> int:
-    result = _public_keybox_result(value)
+def _emit_keybox_result(value: Any, *, check: bool = False) -> int:
+    result = _public_keybox_result(value, check=check)
     print_json(result)
     return 0 if result["ok"] is True else 1
 
@@ -3263,18 +3248,21 @@ def cmd_device_keybox_set(args: argparse.Namespace) -> int:
 
 
 def cmd_device_keybox_status(args: argparse.Namespace) -> int:
-    _, client, bootstrap_error = _keybox_mutation_client(args)
-    if client is None:
-        result = {
-            "ok": False,
-            "error": bootstrap_error or "keybox_daemon_unavailable",
-        }
-    else:
-        try:
-            result = client.keybox_status()
-        except Exception:
-            result = {"ok": False, "error": "keybox_daemon_unavailable"}
-    return _emit_keybox_result(result)
+    check = getattr(args, "check", False)
+    try:
+        if check:
+            result = daemon(args).keybox_status(check=True)
+        else:
+            _, client, bootstrap_error = _keybox_mutation_client(args)
+            result = client.keybox_status() if client is not None else {
+                "ok": False,
+                "error": bootstrap_error or "keybox_daemon_unavailable",
+            }
+    except InstanceError as exc:
+        result = {"ok": False, "error": exc.code}
+    except Exception:
+        result = {"ok": False, "error": "keybox_daemon_unavailable"}
+    return _emit_keybox_result(result, check=check)
 
 
 def cmd_device_keybox_clear(args: argparse.Namespace) -> int:
@@ -4840,10 +4828,12 @@ def cmd_ui_action(args: argparse.Namespace) -> int:
 def cmd_app_install(args: argparse.Namespace) -> int:
     raw_path = str(args.path)
     expanded = Path(raw_path).expanduser()
+    split_paths = tuple(getattr(args, "splits", None) or ())
     no_replace = bool(getattr(args, "no_replace", False))
     grant_permissions = bool(getattr(args, "grant_permissions", False))
     is_guest_only = (
-        raw_path.startswith(("/data/", "/sdcard/"))
+        not split_paths
+        and raw_path.startswith(("/data/", "/sdcard/"))
         and not os.path.lexists(expanded)
         and not no_replace
         and not grant_permissions
@@ -4852,12 +4842,11 @@ def cmd_app_install(args: argparse.Namespace) -> int:
         return _emit_research_result(args, bootstrap_client(args).app_install(raw_path))
     result = _research(args, mutate=True).app_install(
         raw_path,
+        split_paths=split_paths,
         replace=not no_replace,
         grant_permissions=grant_permissions,
     )
     return _emit_research_result(args, result)
-
-
 def cmd_app_uninstall(args: argparse.Namespace) -> int:
     result = _research(args, mutate=True).app_uninstall(
         args.package,
@@ -6136,6 +6125,9 @@ def build_parser() -> argparse.ArgumentParser:
     keybox_set.add_argument("file", metavar="FILE")
     keybox_set.set_defaults(func=cmd_device_keybox_set)
     keybox_status = keybox_sub.add_parser("status")
+    keybox_status.add_argument(
+        "--check", action="store_true", help="require a KeyMint ACK for the saved configuration"
+    )
     keybox_status.set_defaults(func=cmd_device_keybox_status)
     keybox_clear = keybox_sub.add_parser("clear")
     keybox_clear.set_defaults(func=cmd_device_keybox_clear)
@@ -6235,6 +6227,7 @@ def build_parser() -> argparse.ArgumentParser:
     app = s.add_subparsers(dest="app_action", required=True)
     ai = app.add_parser("install")
     ai.add_argument("path")
+    ai.add_argument("--split", action="append", default=[], dest="splits", metavar="APK")
     ai.add_argument("--no-replace", action="store_true")
     ai.add_argument("--grant-permissions", action="store_true")
     ai.set_defaults(func=cmd_app_install)
@@ -6506,7 +6499,6 @@ _READ_ONLY_INSTANCE_COMMANDS = frozenset({
     "cmd_automation_plan",
     "cmd_ota_check",
     "cmd_hide_overlay_status",
-    "cmd_device_keybox_status",
     "cmd_mcp_config",
     "cmd_app_list",
     "cmd_app_info",
@@ -6540,7 +6532,9 @@ def _command_mutates_instance(args: argparse.Namespace) -> bool:
         return False
     if handler_name in {"cmd_up", "cmd_delete"} and bool(getattr(args, "dry_run", False)):
         return False
-    if handler_name == "cmd_proxy_status" and not bool(getattr(args, "check", False)):
+    if handler_name in {"cmd_proxy_status", "cmd_device_keybox_status"} and not getattr(
+        args, "check", False
+    ):
         return False
     if (
         handler_name == "cmd_ebpf_action"

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import base64
+import ctypes
+import ctypes.util
+import fcntl
 import hashlib
 import os
 import secrets
@@ -12,13 +15,16 @@ import json
 import lzma
 import re
 import shutil
+import socket
 import stat
+import struct
 import sys
 import tarfile
 import selectors
 import time
 import threading
 import urllib.request
+from urllib.parse import urlparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import tempfile
@@ -151,6 +157,415 @@ _CONVERGENCE_ACCEPTANCE_CHECKS = (
     "protection",
 )
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+_UUID4_PATTERN = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+)
+_ADB_TUNNEL_RECORD_NAME = "adb-tunnel-v1.json"
+_ADB_TUNNEL_LOCK_NAME = "adb-tunnel.lock"
+_ADB_TUNNEL_SCHEMA = "dev.xenoid.adb-tunnel/v1"
+_ADB_TUNNEL_MAX_RECORD_BYTES = 16384
+_ADB_TUNNEL_STARTUP_TIMEOUT_SECONDS = 15.0
+_ADB_TUNNEL_STOP_TIMEOUT_SECONDS = 5.0
+_ADB_TUNNEL_LOCK_TIMEOUT_SECONDS = 20.0
+_ADB_TUNNEL_CONNECT_PROBE_TIMEOUT_SECONDS = 0.5
+_ADB_TUNNEL_POLL_INTERVAL_SECONDS = 0.05
+_ADB_TUNNEL_RECORD_KEYS = frozenset(
+    {
+        "schema",
+        "instanceId",
+        "endpoint",
+        "hostAdbPort",
+        "sshArgv",
+        "pid",
+        "processUid",
+        "processStart",
+    }
+)
+_ADB_TUNNEL_FATAL_ERRORS = frozenset(
+    {
+        "adb_port_conflict",
+        "adb_tunnel_argv_mismatch",
+        "adb_tunnel_endpoint_conflict",
+        "adb_tunnel_endpoint_invalid",
+        "adb_tunnel_endpoint_unavailable",
+        "adb_tunnel_not_listening",
+        "adb_tunnel_ownership_mismatch",
+        "adb_tunnel_pid_mismatch",
+        "adb_tunnel_port_conflict",
+        "adb_tunnel_stale",
+        "adb_tunnel_state_invalid",
+        "adb_tunnel_unavailable",
+        "resource_conflict",
+    }
+)
+_SSH_HOST_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_SSH_USER_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
+_PROCESS_START_PATTERN = re.compile(r"^[a-z]+:[0-9]+(?:\.[0-9]+)?$")
+_DARWIN_PROCESS_LIBS: Optional[tuple[Any, Any]] = None
+_LOCAL_SPAWNED_TUNNELS_LOCK = threading.Lock()
+_LOCAL_SPAWNED_TUNNELS: set[tuple[int, str]] = set()
+
+
+@dataclass(frozen=True)
+class _ProcessIdentity:
+    pid: int
+    uid: int
+    start_id: str
+    argv: tuple[str, ...]
+
+
+def _parse_ssh_docker_endpoint(endpoint: str) -> tuple[str, str, Optional[int]]:
+    """Validate an ssh:// Docker endpoint and return (canonical, ssh_target, ssh_port)."""
+    if (
+        not isinstance(endpoint, str)
+        or not endpoint.startswith("ssh://")
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in endpoint)
+    ):
+        raise InstanceError(
+            "adb_tunnel_endpoint_invalid",
+            "SSH Docker engine endpoint is invalid",
+        )
+    parsed = urlparse(endpoint)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise InstanceError(
+            "adb_tunnel_endpoint_invalid",
+            "SSH Docker engine port is invalid",
+        ) from exc
+    if (
+        parsed.scheme != "ssh"
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+        or parsed.netloc.endswith(":")
+    ):
+        raise InstanceError(
+            "adb_tunnel_endpoint_invalid",
+            "SSH Docker engine endpoint contains unsupported components or credentials",
+        )
+    hostname = parsed.hostname or ""
+    if (
+        not hostname
+        or len(hostname) > 255
+        or hostname.startswith("-")
+        or _SSH_HOST_PATTERN.fullmatch(hostname) is None
+    ):
+        raise InstanceError(
+            "adb_tunnel_endpoint_invalid",
+            "SSH Docker engine hostname is invalid",
+        )
+    username = parsed.username
+    if username is not None and (
+        not username
+        or len(username) > 128
+        or username.startswith("-")
+        or _SSH_USER_PATTERN.fullmatch(username) is None
+    ):
+        raise InstanceError(
+            "adb_tunnel_endpoint_invalid",
+            "SSH Docker engine username is invalid",
+        )
+    if port is not None and not (1 <= port <= 65535):
+        raise InstanceError(
+            "adb_tunnel_endpoint_invalid",
+            "SSH Docker engine port is out of range",
+        )
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    user_prefix = f"{username}@" if username is not None else ""
+    port_suffix = f":{port}" if port is not None else ""
+    canonical = f"ssh://{user_prefix}{host_display}{port_suffix}"
+    ssh_target = f"{username}@{hostname}" if username is not None else hostname
+    return canonical, ssh_target, port
+
+
+def _build_adb_tunnel_ssh_argv(
+    *,
+    ssh_bin: str,
+    ssh_target: str,
+    ssh_port: Optional[int],
+    host_adb_port: int,
+) -> list[str]:
+    """Build the exact nonsecret SSH argv for an instance-scoped loopback ADB forward."""
+    forward_spec = f"127.0.0.1:{host_adb_port}:127.0.0.1:{host_adb_port}"
+    argv = [
+        ssh_bin,
+        "-N",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ControlPersist=no",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "ConnectTimeout=10",
+        "-L",
+        forward_spec,
+    ]
+    if ssh_port is not None:
+        argv.extend(["-p", str(ssh_port)])
+    argv.extend(["--", ssh_target])
+    return argv
+
+
+def _pid_exists(pid: int) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _load_darwin_process_libs() -> Optional[tuple[Any, Any]]:
+    global _DARWIN_PROCESS_LIBS
+    if _DARWIN_PROCESS_LIBS is not None:
+        return _DARWIN_PROCESS_LIBS
+    try:
+        libc_name = ctypes.util.find_library("c")
+        if not libc_name:
+            return None
+        libc = ctypes.CDLL(libc_name, use_errno=True)
+        libc.sysctl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        libc.sysctl.restype = ctypes.c_int
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        libproc.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        libproc.proc_pidinfo.restype = ctypes.c_int
+        _DARWIN_PROCESS_LIBS = (libc, libproc)
+        return _DARWIN_PROCESS_LIBS
+    except OSError:
+        return None
+
+
+def _inspect_live_process_darwin(pid: int) -> Optional[_ProcessIdentity]:
+    libs = _load_darwin_process_libs()
+    if libs is None:
+        return None
+    libc, libproc = libs
+    bsd_size = 136
+    proc_pidtbsdinfo = 3
+    szomb = 5
+    buf = ctypes.create_string_buffer(bsd_size)
+    if libproc.proc_pidinfo(pid, proc_pidtbsdinfo, 0, buf, bsd_size) != bsd_size:
+        return None
+    _, status, _, observed_pid, _, uid, _, ruid = struct.unpack_from("<8I", buf.raw, 0)
+    if observed_pid != pid or status == szomb or uid != ruid:
+        return None
+    start_sec, start_usec = struct.unpack_from("<2Q", buf.raw, 120)
+
+    ctl_kern = 1
+    kern_procargs2 = 49
+    mib = (ctypes.c_int * 3)(ctl_kern, kern_procargs2, pid)
+    raw: Optional[bytes] = None
+    for _ in range(2):
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+            return None
+        alloc = min(size.value + 4096, 1024 * 1024)
+        arg_buf = ctypes.create_string_buffer(alloc)
+        out_size = ctypes.c_size_t(alloc)
+        if libc.sysctl(mib, 3, arg_buf, ctypes.byref(out_size), None, 0) == 0:
+            raw = arg_buf.raw[: out_size.value]
+            break
+    if raw is None or len(raw) < 4:
+        return None
+    argc = struct.unpack_from("=i", raw, 0)[0]
+    if argc <= 0 or argc > 4096:
+        return None
+    pos = raw.find(b"\x00", 4)
+    if pos == -1:
+        return None
+    while pos < len(raw) and raw[pos] == 0:
+        pos += 1
+    argv: list[str] = []
+    for _ in range(argc):
+        if pos >= len(raw):
+            return None
+        end = raw.find(b"\x00", pos)
+        if end == -1:
+            return None
+        argv.append(raw[pos:end].decode("utf-8", errors="surrogateescape"))
+        pos = end + 1
+
+    verify_buf = ctypes.create_string_buffer(bsd_size)
+    if libproc.proc_pidinfo(pid, proc_pidtbsdinfo, 0, verify_buf, bsd_size) != bsd_size:
+        return None
+    _, status2, _, observed_pid2, _, uid2, _, ruid2 = struct.unpack_from("<8I", verify_buf.raw, 0)
+    start_sec2, start_usec2 = struct.unpack_from("<2Q", verify_buf.raw, 120)
+    if (
+        observed_pid2 != pid
+        or status2 == szomb
+        or uid2 != uid
+        or ruid2 != ruid
+        or start_sec2 != start_sec
+        or start_usec2 != start_usec
+    ):
+        return None
+    return _ProcessIdentity(
+        pid=pid,
+        uid=int(uid),
+        start_id=f"darwin:{start_sec}.{start_usec:06d}",
+        argv=tuple(argv),
+    )
+
+
+def _parse_linux_proc_stat(stat_text: str) -> Optional[tuple[str, str]]:
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_text[rparen + 1 :].split()
+    if len(fields) <= 19:
+        return None
+    state = fields[0]
+    starttime = fields[19]
+    if state in {"Z", "X", "x"} or not starttime.isdigit():
+        return None
+    return state, starttime
+
+
+def _inspect_live_process_linux(pid: int) -> Optional[_ProcessIdentity]:
+    proc_dir = Path(f"/proc/{pid}")
+    try:
+        stat_first = _parse_linux_proc_stat((proc_dir / "stat").read_text(encoding="ascii", errors="replace"))
+        if stat_first is None:
+            return None
+        _, starttime = stat_first
+        status_text = (proc_dir / "status").read_text(encoding="ascii", errors="replace")
+        uid: Optional[int] = None
+        for line in status_text.splitlines():
+            if line.startswith("Uid:"):
+                parts = line.split()
+                if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+                    real_uid = int(parts[1])
+                    eff_uid = int(parts[2])
+                    if real_uid != eff_uid:
+                        return None
+                    uid = eff_uid
+                break
+        if uid is None:
+            return None
+        raw_cmdline = (proc_dir / "cmdline").read_bytes()
+        if not raw_cmdline:
+            return None
+        if raw_cmdline.endswith(b"\x00"):
+            raw_cmdline = raw_cmdline[:-1]
+        argv = tuple(
+            item.decode("utf-8", errors="surrogateescape")
+            for item in raw_cmdline.split(b"\x00")
+        )
+        if not argv or not argv[0]:
+            return None
+        stat_second = _parse_linux_proc_stat((proc_dir / "stat").read_text(encoding="ascii", errors="replace"))
+        if stat_second is None or stat_second[1] != starttime:
+            return None
+        return _ProcessIdentity(
+            pid=pid,
+            uid=uid,
+            start_id=f"linux:{starttime}",
+            argv=argv,
+        )
+    except OSError:
+        return None
+
+
+def _inspect_live_process(pid: int) -> Optional[_ProcessIdentity]:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    if sys.platform == "darwin":
+        return _inspect_live_process_darwin(pid)
+    if sys.platform.startswith("linux"):
+        return _inspect_live_process_linux(pid)
+    return None
+
+
+def _tcp_loopback_port_listening(
+    port: int,
+    *,
+    timeout: float = _ADB_TUNNEL_CONNECT_PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    probe_timeout = max(0.05, float(timeout))
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=probe_timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _tcp_loopback_port_available(port: int) -> bool:
+    if _tcp_loopback_port_listening(port, timeout=0.2):
+        return False
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _reap_child_nohang(pid: int, start_id: str) -> None:
+    key = (pid, start_id)
+    with _LOCAL_SPAWNED_TUNNELS_LOCK:
+        if key not in _LOCAL_SPAWNED_TUNNELS:
+            return
+    try:
+        reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        with _LOCAL_SPAWNED_TUNNELS_LOCK:
+            _LOCAL_SPAWNED_TUNNELS.discard(key)
+        return
+    except OSError:
+        return
+    if reaped_pid == pid:
+        with _LOCAL_SPAWNED_TUNNELS_LOCK:
+            _LOCAL_SPAWNED_TUNNELS.discard(key)
+
+
+def _strict_json_object(payload: bytes) -> dict[str, Any]:
+    def exact_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError("duplicate JSON key")
+            out[key] = value
+        return out
+
+    parsed = json.loads(payload.decode("utf-8"), object_pairs_hook=exact_object)
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON root must be an object")
+    return parsed
 
 _CAMERA_UPLOAD_MIN_BYTES_PER_SECOND = 512 * 1024
 _CAMERA_UPLOAD_TIMEOUT_FLOOR_SECONDS = 600
@@ -451,7 +866,7 @@ class RuntimeManager:
         temporary = tempfile.TemporaryDirectory(prefix="xenoid-artifacts-")
         destination = Path(temporary.name)
         try:
-            builder = ArtifactBuilder(self.context.project_root)
+            builder = ArtifactBuilder(self.context.project_root, environment=self.docker_env())
             snapshot = builder.snapshot(consumer)
             builder.stage(snapshot, destination)
         except (KeyError, OSError, RuntimeError, ValueError) as exc:
@@ -486,6 +901,894 @@ class RuntimeManager:
     @property
     def adb_target(self) -> str:
         return f"127.0.0.1:{self.lease.host_adb_port}"
+    def _open_adb_tunnel_state_dir(self, *, create: bool) -> Optional[int]:
+        self.ensure_instance_lease()
+        root = self.context.state_root
+        if not os.path.lexists(root):
+            if not create:
+                return None
+            parent = root.parent
+            if os.path.lexists(parent):
+                try:
+                    parent_info = parent.lstat()
+                except OSError as exc:
+                    raise InstanceError(
+                        "adb_tunnel_state_invalid",
+                        "instance state parent directory is unsafe",
+                    ) from exc
+                if (
+                    not stat.S_ISDIR(parent_info.st_mode)
+                    or stat.S_ISLNK(parent_info.st_mode)
+                    or parent_info.st_uid != os.getuid()
+                ):
+                    raise InstanceError(
+                        "adb_tunnel_state_invalid",
+                        "instance state parent directory is unsafe",
+                    )
+            try:
+                root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(root, 0o700)
+            except OSError as exc:
+                raise InstanceError(
+                    "adb_tunnel_state_invalid",
+                    "instance state directory could not be created safely",
+                ) from exc
+        uid = os.getuid()
+        try:
+            info = root.lstat()
+        except OSError as exc:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "instance state directory is unsafe",
+            ) from exc
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != uid
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "instance state directory permissions or type are unsafe",
+            )
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            dir_fd = os.open(root, flags)
+        except OSError as exc:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "instance state directory could not be opened safely",
+            ) from exc
+        try:
+            opened = os.fstat(dir_fd)
+            if (
+                opened.st_dev != info.st_dev
+                or opened.st_ino != info.st_ino
+                or not stat.S_ISDIR(opened.st_mode)
+                or opened.st_uid != uid
+                or stat.S_IMODE(opened.st_mode) != 0o700
+            ):
+                raise InstanceError(
+                    "adb_tunnel_state_invalid",
+                    "instance state directory changed during open",
+                )
+        except BaseException:
+            os.close(dir_fd)
+            raise
+        return dir_fd
+
+    @contextmanager
+    def _adb_tunnel_lock(
+        self,
+        dir_fd: int,
+        *,
+        timeout: float = _ADB_TUNNEL_LOCK_TIMEOUT_SECONDS,
+    ) -> Iterator[None]:
+        flags = os.O_CREAT | os.O_RDWR
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            lock_fd = os.open(_ADB_TUNNEL_LOCK_NAME, flags, 0o600, dir_fd=dir_fd)
+        except OSError as exc:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel lock file is unsafe",
+            ) from exc
+        locked = False
+        try:
+            info = os.fstat(lock_fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                raise InstanceError(
+                    "adb_tunnel_state_invalid",
+                    "ADB tunnel lock file permissions or ownership are unsafe",
+                )
+            effective = bounded_timeout(timeout)
+            wait_limit = timeout if effective is None else effective
+            deadline = time.monotonic() + max(0.05, wait_limit)
+            while True:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise InstanceError(
+                            "adb_tunnel_busy",
+                            "timed out waiting for ADB tunnel state lock",
+                        ) from exc
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            yield
+        finally:
+            if locked:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(lock_fd)
+
+    def _read_adb_tunnel_record(
+        self,
+        dir_fd: int,
+    ) -> Optional[tuple[dict[str, Any], os.stat_result]]:
+        uid = os.getuid()
+        try:
+            linfo = os.stat(_ADB_TUNNEL_RECORD_NAME, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata could not be inspected safely",
+            ) from exc
+        if (
+            not stat.S_ISREG(linfo.st_mode)
+            or stat.S_ISLNK(linfo.st_mode)
+            or linfo.st_uid != uid
+            or linfo.st_nlink != 1
+            or stat.S_IMODE(linfo.st_mode) != 0o600
+            or linfo.st_size <= 0
+            or linfo.st_size > _ADB_TUNNEL_MAX_RECORD_BYTES
+        ):
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata file failed symlink/owner/mode/size checks",
+            )
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(_ADB_TUNNEL_RECORD_NAME, flags, dir_fd=dir_fd)
+        except OSError as exc:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata could not be opened safely",
+            ) from exc
+        try:
+            finfo = os.fstat(fd)
+            if (
+                finfo.st_dev != linfo.st_dev
+                or finfo.st_ino != linfo.st_ino
+                or not stat.S_ISREG(finfo.st_mode)
+                or finfo.st_uid != uid
+                or finfo.st_nlink != 1
+                or stat.S_IMODE(finfo.st_mode) != 0o600
+                or finfo.st_size <= 0
+                or finfo.st_size > _ADB_TUNNEL_MAX_RECORD_BYTES
+            ):
+                raise InstanceError(
+                    "adb_tunnel_state_invalid",
+                    "ADB tunnel metadata file changed or failed safety checks",
+                )
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(_ADB_TUNNEL_MAX_RECORD_BYTES + 1)
+        finally:
+            os.close(fd)
+        if not raw or len(raw) > _ADB_TUNNEL_MAX_RECORD_BYTES:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata size is invalid",
+            )
+        try:
+            doc = _strict_json_object(raw)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata JSON is invalid",
+            ) from exc
+        if set(doc.keys()) != _ADB_TUNNEL_RECORD_KEYS:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata schema keys are invalid",
+            )
+        if doc.get("schema") != _ADB_TUNNEL_SCHEMA:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata schema version is unsupported",
+            )
+        instance_id = doc.get("instanceId")
+        if not isinstance(instance_id, str) or _UUID4_PATTERN.fullmatch(instance_id) is None:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata instance identity is invalid",
+            )
+        endpoint = doc.get("endpoint")
+        if not isinstance(endpoint, str):
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata endpoint is invalid",
+            )
+        try:
+            canonical_endpoint, _, _ = _parse_ssh_docker_endpoint(endpoint)
+        except InstanceError as exc:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata endpoint is invalid",
+            ) from exc
+        if canonical_endpoint != endpoint:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata endpoint is not canonical",
+            )
+        host_port = doc.get("hostAdbPort")
+        if (
+            not isinstance(host_port, int)
+            or isinstance(host_port, bool)
+            or not (1 <= host_port <= 65535)
+        ):
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata port is invalid",
+            )
+        ssh_argv = doc.get("sshArgv")
+        if (
+            not isinstance(ssh_argv, list)
+            or not (2 <= len(ssh_argv) <= 64)
+            or not all(
+                isinstance(item, str)
+                and bool(item)
+                and len(item) <= 1024
+                and "\x00" not in item
+                for item in ssh_argv
+            )
+        ):
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata SSH argv is invalid",
+            )
+        pid = doc.get("pid")
+        process_uid = doc.get("processUid")
+        process_start = doc.get("processStart")
+        if (
+            not isinstance(pid, int)
+            or isinstance(pid, bool)
+            or pid <= 1
+            or not isinstance(process_uid, int)
+            or isinstance(process_uid, bool)
+            or process_uid < 0
+            or not isinstance(process_start, str)
+            or not (1 <= len(process_start) <= 64)
+            or _PROCESS_START_PATTERN.fullmatch(process_start) is None
+        ):
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata process fields are invalid",
+            )
+        return doc, finfo
+
+    def _write_adb_tunnel_record(self, dir_fd: int, record: Mapping[str, Any]) -> None:
+        uid = os.getuid()
+        try:
+            existing = os.stat(_ADB_TUNNEL_RECORD_NAME, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        except OSError as exc:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata destination is unsafe",
+            ) from exc
+        if existing is not None and (
+            not stat.S_ISREG(existing.st_mode)
+            or stat.S_ISLNK(existing.st_mode)
+            or existing.st_uid != uid
+            or existing.st_nlink != 1
+            or stat.S_IMODE(existing.st_mode) != 0o600
+        ):
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "refusing to overwrite unsafe ADB tunnel metadata path",
+            )
+        payload = (
+            json.dumps(record, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+            + "\n"
+        ).encode("ascii")
+        if not payload or len(payload) > _ADB_TUNNEL_MAX_RECORD_BYTES:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata exceeds size limit",
+            )
+        tmp_name = f".{_ADB_TUNNEL_RECORD_NAME}.{secrets.token_hex(12)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb", closefd=True) as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                existing_after = os.stat(_ADB_TUNNEL_RECORD_NAME, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                existing_after = None
+            if existing_after is not None and (
+                not stat.S_ISREG(existing_after.st_mode)
+                or stat.S_ISLNK(existing_after.st_mode)
+                or existing_after.st_uid != uid
+                or existing_after.st_nlink != 1
+                or stat.S_IMODE(existing_after.st_mode) != 0o600
+            ):
+                raise InstanceError(
+                    "adb_tunnel_state_invalid",
+                    "ADB tunnel metadata destination became unsafe during write",
+                )
+            os.replace(tmp_name, _ADB_TUNNEL_RECORD_NAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.fsync(dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def _unlink_adb_tunnel_record(self, dir_fd: int, expected_stat: os.stat_result) -> None:
+        try:
+            current = os.stat(_ADB_TUNNEL_RECORD_NAME, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata could not be verified before removal",
+            ) from exc
+        if (
+            current.st_dev != expected_stat.st_dev
+            or current.st_ino != expected_stat.st_ino
+            or not stat.S_ISREG(current.st_mode)
+            or stat.S_ISLNK(current.st_mode)
+            or current.st_uid != os.getuid()
+        ):
+            raise InstanceError(
+                "adb_tunnel_state_invalid",
+                "ADB tunnel metadata changed before removal",
+            )
+        os.unlink(_ADB_TUNNEL_RECORD_NAME, dir_fd=dir_fd)
+        os.fsync(dir_fd)
+
+    def _spawn_adb_tunnel_process(self, ssh_argv: list[str]) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            ssh_argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            env=self.docker_env(),
+        )
+
+    def _inspect_adb_tunnel_process(self, pid: int) -> Optional[_ProcessIdentity]:
+        return _inspect_live_process(pid)
+
+    def _adb_tunnel_pid_exists(self, pid: int) -> bool:
+        return _pid_exists(pid)
+
+    def _adb_tunnel_port_listening(
+        self,
+        port: int,
+        *,
+        timeout: float = _ADB_TUNNEL_CONNECT_PROBE_TIMEOUT_SECONDS,
+    ) -> bool:
+        return _tcp_loopback_port_listening(port, timeout=timeout)
+
+    def _adb_tunnel_port_available(self, port: int) -> bool:
+        return _tcp_loopback_port_available(port)
+
+    def _process_matches_adb_tunnel_record(
+        self,
+        identity: Optional[_ProcessIdentity],
+        record: Mapping[str, Any],
+        expected_argv: list[str],
+    ) -> bool:
+        return (
+            identity is not None
+            and identity.pid == record["pid"]
+            and identity.uid == record["processUid"]
+            and identity.uid == os.getuid()
+            and identity.start_id == record["processStart"]
+            and list(identity.argv) == expected_argv
+        )
+
+    def _signal_verified_adb_tunnel(
+        self,
+        pid: int,
+        sig: int,
+        record: Mapping[str, Any],
+        expected_argv: list[str],
+    ) -> bool:
+        identity = self._inspect_adb_tunnel_process(pid)
+        if not self._process_matches_adb_tunnel_record(identity, record, expected_argv):
+            return False
+        try:
+            os.kill(pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError as exc:
+            raise InstanceError(
+                "adb_tunnel_stop_failed",
+                "permission denied signaling owned SSH ADB tunnel",
+            ) from exc
+
+    def ensure_adb_tunnel(
+        self,
+        *,
+        timeout: float = _ADB_TUNNEL_STARTUP_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        """Ensure an instance-owned local loopback SSH forward exists for ssh:// Docker contexts."""
+        self.ensure_instance_lease()
+        configured_context = (self.cfg.docker_context or "").strip()
+        endpoint = self.docker_endpoint_host()
+        if not endpoint:
+            if configured_context:
+                raise InstanceError(
+                    "adb_tunnel_endpoint_unavailable",
+                    "configured Docker context endpoint is unavailable",
+                )
+            return {"ok": True, "required": False, "transport": "local"}
+        if endpoint.startswith("unix://"):
+            return {"ok": True, "required": False, "transport": "local"}
+        if endpoint.startswith("tcp://"):
+            raise InstanceError(
+                "resource_conflict",
+                "remote Docker contexts must use ssh://",
+            )
+        if not endpoint.startswith("ssh://"):
+            raise InstanceError(
+                "adb_tunnel_endpoint_invalid",
+                "unsupported Docker context endpoint scheme for ADB transport",
+            )
+        port = self.lease.host_adb_port
+        if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+            raise InstanceError("adb_port_conflict", "invalid lease host ADB port")
+        if self.context.instance_name != "default" and port == 5555:
+            raise InstanceError(
+                "adb_port_conflict",
+                "non-default instance cannot target default ADB port 5555",
+            )
+        canonical_endpoint, ssh_target, ssh_port = _parse_ssh_docker_endpoint(endpoint)
+        ssh_bin = which("ssh")
+        if ssh_bin is None:
+            raise InstanceError(
+                "adb_tunnel_unavailable",
+                "ssh binary is not available on host",
+            )
+        expected_argv = _build_adb_tunnel_ssh_argv(
+            ssh_bin=ssh_bin,
+            ssh_target=ssh_target,
+            ssh_port=ssh_port,
+            host_adb_port=port,
+        )
+        dir_fd = self._open_adb_tunnel_state_dir(create=True)
+        assert dir_fd is not None
+        try:
+            with self._adb_tunnel_lock(dir_fd):
+                loaded = self._read_adb_tunnel_record(dir_fd)
+                if loaded is not None:
+                    record, _ = loaded
+                    if record["instanceId"] != self.context.instance_id:
+                        raise InstanceError(
+                            "adb_tunnel_ownership_mismatch",
+                            "ADB tunnel metadata belongs to a different instance",
+                        )
+                    if record["endpoint"] != canonical_endpoint:
+                        raise InstanceError(
+                            "adb_tunnel_endpoint_conflict",
+                            "ADB tunnel metadata is bound to a different SSH endpoint",
+                        )
+                    if record["hostAdbPort"] != port:
+                        raise InstanceError(
+                            "adb_tunnel_port_conflict",
+                            "ADB tunnel metadata is bound to a different ADB port",
+                        )
+                    if record["sshArgv"] != expected_argv:
+                        raise InstanceError(
+                            "adb_tunnel_argv_mismatch",
+                            "ADB tunnel metadata SSH command does not match expected tunnel",
+                        )
+                    if record["processUid"] != os.getuid():
+                        raise InstanceError(
+                            "adb_tunnel_ownership_mismatch",
+                            "ADB tunnel metadata process owner does not match current user",
+                        )
+                    pid = int(record["pid"])
+                    identity = self._inspect_adb_tunnel_process(pid)
+                    if self._process_matches_adb_tunnel_record(identity, record, expected_argv):
+                        if not self._adb_tunnel_port_listening(port):
+                            raise InstanceError(
+                                "adb_tunnel_not_listening",
+                                "recorded SSH ADB tunnel process is not listening on the lease port",
+                            )
+                        return {
+                            "ok": True,
+                            "required": True,
+                            "transport": "ssh-forward",
+                            "reused": True,
+                            "pid": pid,
+                            "endpoint": canonical_endpoint,
+                            "hostAdbPort": port,
+                        }
+                    if identity is not None or self._adb_tunnel_pid_exists(pid):
+                        raise InstanceError(
+                            "adb_tunnel_pid_mismatch",
+                            "recorded ADB tunnel PID belongs to an unrelated process",
+                        )
+                    raise InstanceError(
+                        "adb_tunnel_stale",
+                        "recorded SSH ADB tunnel process is no longer running",
+                    )
+
+                if not self._adb_tunnel_port_available(port):
+                    raise InstanceError(
+                        "adb_port_conflict",
+                        f"local ADB port 127.0.0.1:{port} is already in use",
+                    )
+                try:
+                    proc = self._spawn_adb_tunnel_process(expected_argv)
+                except OSError as exc:
+                    raise InstanceError(
+                        "adb_tunnel_start_failed",
+                        "failed to start SSH ADB tunnel process",
+                    ) from exc
+                try:
+                    effective = bounded_timeout(timeout)
+                    wait_limit = timeout if effective is None else effective
+                    deadline = time.monotonic() + max(0.05, wait_limit)
+                    while True:
+                        rc = proc.poll()
+                        if rc is not None:
+                            try:
+                                proc.wait(timeout=1)
+                            except subprocess.TimeoutExpired:
+                                pass
+                            raise InstanceError(
+                                "adb_tunnel_start_failed",
+                                f"SSH ADB tunnel exited during startup (code {rc})",
+                            )
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise InstanceError(
+                                "adb_tunnel_start_timeout",
+                                "timed out waiting for SSH ADB tunnel listener",
+                            )
+                        probe_budget = min(_ADB_TUNNEL_CONNECT_PROBE_TIMEOUT_SECONDS, remaining)
+                        if self._adb_tunnel_port_listening(port, timeout=probe_budget):
+                            rc_after = proc.poll()
+                            if rc_after is not None:
+                                raise InstanceError(
+                                    "adb_tunnel_start_failed",
+                                    f"SSH ADB tunnel exited before readiness (code {rc_after})",
+                                )
+                            identity = self._inspect_adb_tunnel_process(proc.pid)
+                            if (
+                                identity is None
+                                or identity.uid != os.getuid()
+                                or list(identity.argv) != expected_argv
+                            ):
+                                raise InstanceError(
+                                    "adb_tunnel_start_failed",
+                                    "started SSH ADB tunnel failed process identity verification",
+                                )
+                            if proc.poll() is not None:
+                                raise InstanceError(
+                                    "adb_tunnel_start_failed",
+                                    "SSH ADB tunnel exited before metadata commit",
+                                )
+                            record = {
+                                "schema": _ADB_TUNNEL_SCHEMA,
+                                "instanceId": self.context.instance_id,
+                                "endpoint": canonical_endpoint,
+                                "hostAdbPort": port,
+                                "sshArgv": list(expected_argv),
+                                "pid": int(proc.pid),
+                                "processUid": int(identity.uid),
+                                "processStart": identity.start_id,
+                            }
+                            self._write_adb_tunnel_record(dir_fd, record)
+                            with _LOCAL_SPAWNED_TUNNELS_LOCK:
+                                _LOCAL_SPAWNED_TUNNELS.add((int(proc.pid), identity.start_id))
+                            return {
+                                "ok": True,
+                                "required": True,
+                                "transport": "ssh-forward",
+                                "reused": False,
+                                "pid": int(proc.pid),
+                                "endpoint": canonical_endpoint,
+                                "hostAdbPort": port,
+                            }
+                        time.sleep(min(_ADB_TUNNEL_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
+                except BaseException:
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                            try:
+                                proc.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                pass
+                    raise
+        finally:
+            os.close(dir_fd)
+
+    def close_adb_tunnel(
+        self,
+        *,
+        timeout: float = _ADB_TUNNEL_STOP_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        """Close this instance's verified SSH ADB tunnel without signaling unrelated PIDs."""
+        self.ensure_instance_lease()
+        dir_fd = self._open_adb_tunnel_state_dir(create=False)
+        if dir_fd is None:
+            return {"ok": True, "closed": False, "present": False}
+        try:
+            try:
+                os.stat(_ADB_TUNNEL_RECORD_NAME, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return {"ok": True, "closed": False, "present": False}
+            with self._adb_tunnel_lock(dir_fd):
+                loaded = self._read_adb_tunnel_record(dir_fd)
+                if loaded is None:
+                    return {"ok": True, "closed": False, "present": False}
+                record, record_stat = loaded
+                if record["instanceId"] != self.context.instance_id:
+                    raise InstanceError(
+                        "adb_tunnel_ownership_mismatch",
+                        "ADB tunnel metadata belongs to a different instance",
+                    )
+                if record["hostAdbPort"] != self.lease.host_adb_port:
+                    raise InstanceError(
+                        "adb_tunnel_port_conflict",
+                        "ADB tunnel metadata port does not match instance lease",
+                    )
+                if record["processUid"] != os.getuid():
+                    raise InstanceError(
+                        "adb_tunnel_ownership_mismatch",
+                        "ADB tunnel metadata process owner does not match current user",
+                    )
+                _, ssh_target, ssh_port = _parse_ssh_docker_endpoint(record["endpoint"])
+                expected_record_argv = _build_adb_tunnel_ssh_argv(
+                    ssh_bin=str(record["sshArgv"][0]),
+                    ssh_target=ssh_target,
+                    ssh_port=ssh_port,
+                    host_adb_port=int(record["hostAdbPort"]),
+                )
+                if record["sshArgv"] != expected_record_argv:
+                    raise InstanceError(
+                        "adb_tunnel_argv_mismatch",
+                        "ADB tunnel metadata SSH command is invalid",
+                    )
+                pid = int(record["pid"])
+                identity = self._inspect_adb_tunnel_process(pid)
+                if not self._process_matches_adb_tunnel_record(identity, record, expected_record_argv):
+                    pid_reused = identity is not None or self._adb_tunnel_pid_exists(pid)
+                    self._unlink_adb_tunnel_record(dir_fd, record_stat)
+                    return {
+                        "ok": True,
+                        "closed": False,
+                        "present": True,
+                        "pidReused": pid_reused,
+                        "stale": not pid_reused,
+                        "recordRemoved": True,
+                    }
+
+                effective = bounded_timeout(timeout)
+                wait_limit = timeout if effective is None else effective
+                deadline = time.monotonic() + max(0.2, wait_limit)
+                term_deadline = min(deadline, time.monotonic() + min(3.0, max(0.1, wait_limit * 0.6)))
+                signaled = self._signal_verified_adb_tunnel(
+                    pid,
+                    signal.SIGTERM,
+                    record,
+                    expected_record_argv,
+                )
+                process_start = str(record["processStart"])
+                if signaled:
+                    _reap_child_nohang(pid, process_start)
+                while signaled and time.monotonic() < term_deadline:
+                    _reap_child_nohang(pid, process_start)
+                    current = self._inspect_adb_tunnel_process(pid)
+                    if not self._process_matches_adb_tunnel_record(current, record, expected_record_argv):
+                        signaled = False
+                        break
+                    time.sleep(min(_ADB_TUNNEL_POLL_INTERVAL_SECONDS, max(0.0, term_deadline - time.monotonic())))
+                if signaled:
+                    kill_sent = self._signal_verified_adb_tunnel(
+                        pid,
+                        signal.SIGKILL,
+                        record,
+                        expected_record_argv,
+                    )
+                    if kill_sent:
+                        _reap_child_nohang(pid, process_start)
+                    while kill_sent and time.monotonic() < deadline:
+                        _reap_child_nohang(pid, process_start)
+                        current = self._inspect_adb_tunnel_process(pid)
+                        if not self._process_matches_adb_tunnel_record(current, record, expected_record_argv):
+                            kill_sent = False
+                            break
+                        time.sleep(min(_ADB_TUNNEL_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
+                    if kill_sent:
+                        _reap_child_nohang(pid, process_start)
+                        final = self._inspect_adb_tunnel_process(pid)
+                        if self._process_matches_adb_tunnel_record(final, record, expected_record_argv):
+                            raise InstanceError(
+                                "adb_tunnel_stop_failed",
+                                "failed to stop owned SSH ADB tunnel process",
+                            )
+                with _LOCAL_SPAWNED_TUNNELS_LOCK:
+                    _LOCAL_SPAWNED_TUNNELS.discard((pid, process_start))
+                self._unlink_adb_tunnel_record(dir_fd, record_stat)
+                return {
+                    "ok": True,
+                    "closed": True,
+                    "present": True,
+                    "pid": pid,
+                    "recordRemoved": True,
+                }
+        finally:
+            os.close(dir_fd)
+
+
+    def verify_adb_instance_target(
+        self,
+        *,
+        require_booted: bool = True,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        """Prove via owned container inspection and a read-only random challenge that ADB reaches this instance."""
+        if self.context.instance_name != "default" and self.lease.host_adb_port == 5555:
+            raise InstanceError(
+                "adb_port_conflict",
+                "non-default instance cannot target default ADB port 5555",
+            )
+        container, err = self._owned_container_record(timeout=min(15, max(1, int(timeout))))
+        if not isinstance(container, dict) or not self._container_has_lease_owner(container):
+            raise InstanceError("runtime_unavailable", err or "owned container is unavailable")
+        state = container.get("State")
+        if not isinstance(state, dict) or state.get("Running") is not True:
+            raise InstanceError("runtime_unavailable", "owned container is not running")
+        container_id = str(container.get("Id") or "")
+        if _SHA256_PATTERN.fullmatch(container_id) is None:
+            raise InstanceError("runtime_unavailable", "owned container ID is invalid")
+        ports = (container.get("NetworkSettings") or {}).get("Ports")
+        bindings = ports.get(f"{self.lease.android_adb_port}/tcp") if isinstance(ports, dict) else None
+        if not isinstance(bindings, list) or not any(
+            isinstance(item, dict)
+            and item.get("HostIp") == "127.0.0.1"
+            and str(item.get("HostPort") or "") == str(self.lease.host_adb_port)
+            for item in bindings
+        ):
+            raise InstanceError("adb_port_conflict", "owned container ADB port binding does not match lease")
+        adb = which("adb")
+        if adb is None:
+            raise InstanceError("adb_unavailable", "adb binary is not available on host")
+        tunnel = self.ensure_adb_tunnel(timeout=min(15.0, max(1.0, timeout)))
+        target = self.adb_target
+        run([adb, "connect", target], timeout=10, env=self.docker_env())
+        adb_state = run([adb, "-s", target, "get-state"], timeout=10, env=self.docker_env())
+        if adb_state.returncode != 0 or (adb_state.stdout or "").strip() != "device":
+            raise InstanceError("runtime_unavailable", f"no live adb device at {target}")
+
+        nonce = secrets.token_hex(16)
+        holder = subprocess.Popen(
+            [
+                *self.docker_base_cmd(),
+                "exec",
+                "-i",
+                container_id,
+                "sh",
+                "-c",
+                'printf "%s|%s\\n" "$$" "$(readlink /proc/self/ns/net)"; IFS= read -r _ || true',
+                "xenoid-adb-challenge",
+                nonce,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=self.docker_env(),
+        )
+        selector = selectors.DefaultSelector()
+        try:
+            if holder.stdout is None:
+                raise InstanceError("adb_instance_mismatch", "challenge holder stdout unavailable")
+            selector.register(holder.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + min(10.0, max(1.0, timeout))
+            header = ""
+            while time.monotonic() < deadline and not header:
+                for key, _ in selector.select(max(0.05, min(0.5, deadline - time.monotonic()))):
+                    header = key.fileobj.readline()
+                    if header:
+                        break
+                if not header and holder.poll() is not None:
+                    break
+            pid_text, sep, expected_netns = header.strip().partition("|")
+            if (
+                not sep
+                or not pid_text.isdigit()
+                or int(pid_text) <= 1
+                or re.fullmatch(r"net:\[[0-9]+\]", expected_netns) is None
+            ):
+                raise InstanceError("adb_instance_mismatch", "failed to stage read-only container challenge")
+            probe = run(
+                [
+                    adb,
+                    "-s",
+                    target,
+                    "shell",
+                    f"tr '\\0' ' ' < /proc/{pid_text}/cmdline; printf '\\nNET=%s\\n' \"$(readlink /proc/self/ns/net)\"",
+                ],
+                timeout=10,
+                env=self.docker_env(),
+            )
+            lines = [line.strip() for line in (probe.stdout or "").replace("\r", "").splitlines() if line.strip()]
+            cmdline_ok = any(nonce in line for line in lines)
+            netns_ok = f"NET={expected_netns}" in lines
+            if probe.returncode != 0 or not cmdline_ok or not netns_ok:
+                raise InstanceError(
+                    "adb_instance_mismatch",
+                    "ADB connection did not verify against owned container challenge",
+                )
+        finally:
+            selector.close()
+            if holder.stdin is not None:
+                try:
+                    holder.stdin.close()
+                except OSError:
+                    pass
+            try:
+                holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.wait()
+
+        if require_booted:
+            boot = run(
+                [adb, "-s", target, "shell", "getprop", "sys.boot_completed"],
+                timeout=10,
+                env=self.docker_env(),
+            )
+            if boot.returncode != 0 or (boot.stdout or "").strip() != "1":
+                raise InstanceError("runtime_unavailable", "owned container has not completed Android boot")
+        return {
+            "ok": True,
+            "adbTarget": target,
+            "containerId": container_id,
+            "instanceName": self.context.instance_name,
+            "instanceId": self.context.instance_id,
+            "netns": expected_netns,
+            "adbTransport": tunnel["transport"],
+        }
 
     def doctor(self) -> list[Check]:
         info = host_info()
@@ -496,7 +1799,8 @@ class RuntimeManager:
             Check("scrcpy", which("scrcpy") is not None, which("scrcpy") or "not found", "brew install scrcpy" if info["system"] == "Darwin" else "install scrcpy"),
         ]
         if info["system"] == "Darwin":
-            checks.insert(2, Check("colima", which("colima") is not None, which("colima") or "not found", "brew install colima"))
+            if self.should_use_colima():
+                checks.insert(2, Check("colima", which("colima") is not None, which("colima") or "not found", "brew install colima"))
             if info["machine"] not in {"arm64", "aarch64"}:
                 checks.append(Check("apple-silicon", False, f"machine={info['machine']}", "Use an Apple Silicon Mac"))
         elif info["system"] == "Linux" and info["machine"] not in {"arm64", "aarch64"}:
@@ -547,8 +1851,13 @@ class RuntimeManager:
         return 12 if total >= 24 else 8
 
     def colima_start_command(self) -> list[str]:
+        command = ["colima", "start"]
+        profile = self._colima_profile_for_context(self.effective_docker_context())
+        if profile is not None:
+            command.extend(["--profile", profile])
         return [
-            "colima", "start", "--arch", "aarch64", "--vm-type", "vz",
+            *command,
+            "--arch", "aarch64", "--vm-type", "vz",
             "--memory", str(self.colima_memory_gb()), "--cpu", "8", "--disk", "120",
         ]
 
@@ -635,7 +1944,7 @@ class RuntimeManager:
             self.context.project_root,
             self.docker_base_cmd(),
             self.docker_env(),
-            artifact_builder=ArtifactBuilder(self.context.project_root),
+            artifact_builder=ArtifactBuilder(self.context.project_root, environment=self.docker_env()),
             runner=self._run_runtime_image_command,
             engine_lock=self._runtime_image_engine_lock,
         )
@@ -696,18 +2005,10 @@ class RuntimeManager:
             )
             command = [*ssh_cmd, remote_command]
         elif self.should_use_colima():
-            command = [
-                "colima",
-                "ssh",
-                "--",
-                "sudo",
-                "-n",
-                "sh",
-                "-c",
-                script,
-                "xenoid-runtime-image-lock",
-                lock_name,
-            ]
+            command = self._colima_ssh_command(
+                "sudo", "-n", "sh", "-c", script,
+                "xenoid-runtime-image-lock", lock_name,
+            )
         else:
             command = [
                 "sudo",
@@ -988,11 +2289,18 @@ class RuntimeManager:
         if not ctx:
             return ""
         docker = which("docker") or "docker"
-        proc = run([docker, "context", "inspect", ctx, "--format", "{{.Endpoints.docker.Host}}"])
-        if proc.returncode != 0:
+        raw = bytearray()
+        timeout = bounded_timeout(15.0) or 15.0
+        proc = run_bounded(
+            [docker, "context", "inspect", ctx, "--format", "{{.Endpoints.docker.Host}}"],
+            cwd=self.context.project_root,
+            deadline=time.monotonic() + max(0.001, timeout),
+            project_root=self.context.project_root,
+            stdout_consumer=lambda chunk: raw.extend(chunk) if len(raw) + len(chunk) <= 4096 else None,
+        )
+        if not proc.ok:
             return ""
-        return (proc.stdout or "").strip()
-
+        return raw.decode("utf-8", errors="replace").strip()
     def _docker_host_is_remote(self) -> bool:
         host = self.docker_endpoint_host()
         return host.startswith("ssh://") or host.startswith("tcp://")
@@ -1023,10 +2331,10 @@ class RuntimeManager:
             "(test -e /dev/binder && echo legacy) || echo none"
         )
         if self.should_use_colima():
-            return ["colima", "ssh", "--", "sh", "-c", probe]
+            return self._colima_ssh_command("sh", "-c", probe)
         ssh_cmd = self.remote_docker_ssh_cmd()
         if ssh_cmd:
-            return [*ssh_cmd, "sh", "-c", probe]
+            return [*ssh_cmd, shlex.join(["sh", "-c", probe])]
         return None
 
     def binder_volume_args(self) -> list[str]:
@@ -1074,12 +2382,12 @@ class RuntimeManager:
         if self.should_use_colima():
             if which("colima") is None:
                 return {"ok": False, "error": "colima not found"}
-            proc = run(["colima", "ssh", "--", "sh", "-c", script], timeout=600, env=self.docker_env())
+            proc = run(self._colima_ssh_command("sh", "-c", script), timeout=600, env=self.docker_env())
             ok = proc.returncode == 0 and "BINDER_READY" in (proc.stdout or "")
             return {"ok": ok, "backend": "colima", "returncode": proc.returncode, "stdout": proc.stdout.strip()[-800:], "stderr": proc.stderr.strip()[-800:]}
         ssh_cmd = self.remote_docker_ssh_cmd()
         if ssh_cmd:
-            proc = run([*ssh_cmd, "sh", "-c", script], timeout=600, env=self.docker_env())
+            proc = run([*ssh_cmd, shlex.join(["sh", "-c", script])], timeout=600, env=self.docker_env())
             ok = proc.returncode == 0 and "BINDER_READY" in (proc.stdout or "")
             return {"ok": ok, "backend": "remote-ssh", "ssh": ssh_cmd[-1], "returncode": proc.returncode, "stdout": proc.stdout.strip()[-800:], "stderr": proc.stderr.strip()[-800:]}
         if host_info()["system"] == "Linux":
@@ -1103,6 +2411,38 @@ class RuntimeManager:
         # Default macOS local path when no remote docker_context is configured.
         return host_info()["system"] == "Darwin" and not (self.cfg.docker_context or "").strip()
 
+    @staticmethod
+    def _colima_profile_for_context(context: str) -> Optional[str]:
+        if context == "colima":
+            return "default"
+        if context.startswith("colima-") and len(context) > len("colima-"):
+            return context[len("colima-"):]
+        return None
+
+    def _colima_ssh_command(self, *remote: str) -> list[str]:
+        command = [which("colima") or "colima"]
+        if self.should_use_colima():
+            profile = self._colima_profile_for_context(self.effective_docker_context())
+            if profile is not None:
+                command.extend(["--profile", profile])
+        return [*command, "ssh", "--", *remote]
+
+    def engine_script_env(self) -> dict[str, str]:
+        env = self.docker_env()
+        context = self.effective_docker_context()
+        env["XENOID_DOCKER_CONTEXT"] = context
+        if self.should_use_colima():
+            profile = self._colima_profile_for_context(context)
+            if profile is not None:
+                env["XENOID_COLIMA_PROFILE"] = profile
+        return env
+
+    def _append_colima_mode(self, command: list[str]) -> None:
+        command.append("--colima")
+        profile = self._colima_profile_for_context(self.effective_docker_context())
+        if profile is not None:
+            command.extend(["--colima-profile", profile])
+
     def build_ebpf_command(self) -> list[str]:
         script = self.context.project_root / "scripts" / "build-ebpf.sh"
         cmd = [str(script)]
@@ -1115,7 +2455,7 @@ class RuntimeManager:
                 cmd.extend(["--ssh-port", port])
             return cmd
         if self.should_use_colima():
-            cmd.append("--colima")
+            self._append_colima_mode(cmd)
             return cmd
         cmd.append("--local")
         return cmd
@@ -1131,7 +2471,7 @@ class RuntimeManager:
                 port = ssh_cmd[ssh_cmd.index("-p") + 1]
                 cmd.extend(["--ssh-port", port])
         elif self.should_use_colima():
-            cmd.append("--colima")
+            self._append_colima_mode(cmd)
         else:
             cmd.append("--local")
         cmd.append(action)
@@ -1150,7 +2490,7 @@ class RuntimeManager:
                 cmd.extend(["--ssh-port", port])
             return cmd
         if self.should_use_colima():
-            cmd.append("--colima")
+            self._append_colima_mode(cmd)
             return cmd
         cmd.append("--local")
         return cmd
@@ -1200,17 +2540,10 @@ cat >/dev/null
                 ),
             ]
         elif self.should_use_colima():
-            command = [
-                "colima",
-                "ssh",
-                "--",
-                "sudo",
-                "-n",
-                "sh",
-                "-c",
-                script,
+            command = self._colima_ssh_command(
+                "sudo", "-n", "sh", "-c", script,
                 "xenoid-shared-protection-lock",
-            ]
+            )
         elif self.docker_endpoint_host().startswith("tcp://"):
             raise InstanceError(
                 "shared_protection_engine_unavailable",
@@ -1427,11 +2760,14 @@ cat >/dev/null
             "test -r /proc/interrupts && "
             "head -n 1 /proc/interrupts | grep -q 'CPU0' && "
             "test -r /proc/softirqs && "
-            "head -n 1 /proc/softirqs | grep -q 'CPU0'"
+            "head -n 1 /proc/softirqs | grep -q 'CPU0' && "
+            "test \"$(cat /sys/fs/selinux/enforce)\" = 1 && "
+            "! grep -Eiq 'docker|containerd' /proc/self/cgroup"
         )
         result = self.docker_exec(["sh", "-c", command], timeout=30)
         shared = self.shared_protection_status()
         kernel = shared.get("kernel") if isinstance(shared, Mapping) else None
+        ebpf = shared.get("ebpf") if isinstance(shared, Mapping) else None
         expected_digest = (
             shared.get("expectedDigest") if isinstance(shared, Mapping) else None
         )
@@ -1447,6 +2783,11 @@ cat >/dev/null
             and isinstance(kernel, Mapping)
             and kernel.get("ok") is True
             and kernel.get("loaded") is True
+            and isinstance(ebpf, Mapping)
+            and ebpf.get("ok") is True
+            and ebpf.get("loaded") is True
+            and ebpf.get("attach") == "lsm"
+            and ebpf.get("schema") == "dev.xenoid.ebpf-deployment/v2"
         )
         result["sharedProtection"] = {
             "ok": shared_ok,
@@ -1455,6 +2796,10 @@ cat >/dev/null
             "kernelLoaded": bool(
                 isinstance(kernel, Mapping) and kernel.get("loaded") is True
             ),
+            "ebpfLoaded": bool(
+                isinstance(ebpf, Mapping) and ebpf.get("loaded") is True
+            ),
+            "ebpfAttach": ebpf.get("attach") if isinstance(ebpf, Mapping) else None,
         }
         if not shared_ok:
             result["ok"] = False
@@ -1947,7 +3292,7 @@ cat >/dev/null
                 shlex.join(["sudo", "-n", "sh", "-c", script]),
             ]
         elif self.should_use_colima():
-            command = ["colima", "ssh", "--", "sudo", "-n", "sh", "-c", script]
+            command = self._colima_ssh_command("sudo", "-n", "sh", "-c", script)
         else:
             command = ["sudo", "-n", "sh", "-c", script]
         return run(command, timeout=timeout, env=self.docker_env())
@@ -1996,7 +3341,7 @@ cat >/dev/null
         if ssh_cmd:
             command = [*ssh_cmd, shlex.join(remote)]
         elif self.should_use_colima():
-            command = ["colima", "ssh", "--", *remote]
+            command = self._colima_ssh_command(*remote)
         elif self.docker_endpoint_host().startswith("tcp://"):
             raise InstanceError(
                 "shared_protection_engine_unavailable",
@@ -2343,7 +3688,7 @@ cat >/dev/null
                     seed_drm_id or "-",
                 ]
             )
-        env = self.docker_env()
+        env = self.engine_script_env()
         ssh_cmd = self.remote_docker_ssh_cmd()
         if ssh_cmd:
             env["XENOID_ENGINE_SSH"] = ssh_cmd[-1]
@@ -2423,7 +3768,7 @@ cat >/dev/null
     def _run_boot_identity_seed(self, boot_id: str) -> dict[str, Any]:
         script = self.context.project_root / "scripts" / "seed-boot-identity.sh"
         command = [str(script), self.lease.volume_name, boot_id]
-        env = self.docker_env()
+        env = self.engine_script_env()
         ssh_cmd = self.remote_docker_ssh_cmd()
         if ssh_cmd:
             env["XENOID_ENGINE_SSH"] = ssh_cmd[-1]
@@ -3383,7 +4728,7 @@ cat >/dev/null
             + ([f"androidboot.redroid_gpu_node={selected_node}"] if selected_node and resolved == "host" else []),
         }
 
-    def _android_boot_command(self) -> list[str]:
+    def _android_boot_command(self, *, scope_nonce: Optional[str] = None) -> list[str]:
         gpu = self.resolve_gpu_plan()
         if gpu.get("ok") is not True:
             raise InstanceError(
@@ -3403,6 +4748,7 @@ cat >/dev/null
             "androidboot.use_memfd=true",
             "androidboot.use_redroid_c2=1",
             "androidboot.mode=normal",
+            *([f"xenoid.scope_nonce={scope_nonce}"] if scope_nonce is not None else []),
         ]
 
     def _container_resource_args(self) -> list[str]:
@@ -3426,7 +4772,27 @@ cat >/dev/null
             "cpus": self.cfg.cpus,
             "shmSizeMb": self.cfg.shm_size_mb,
             "pidsLimit": self.cfg.pids_limit,
+            "cgroupns": "private",
         }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def _runtime_scope_nonce_path(self) -> Path:
+        return self.context.state_root / "runtime-scope.json"
+
+    def _runtime_scope_nonce(self) -> Optional[str]:
+        try:
+            payload = json.loads(self._runtime_scope_nonce_path().read_text())
+            nonce = payload.get("nonce") if isinstance(payload, dict) else None
+            return nonce if isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce) else None
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _new_runtime_scope_nonce(self) -> str:
+        nonce = secrets.token_hex(16)
+        path = self._runtime_scope_nonce_path()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_text(json.dumps({"nonce": nonce}, sort_keys=True) + "\n")
+        path.chmod(0o600)
+        return nonce
 
     def docker_create_command(self) -> list[str]:
         dns_args = [
@@ -3434,10 +4800,14 @@ cat >/dev/null
             for address in self.cfg.network_dns_servers
             for argument in ("--dns", address)
         ]
+        boot_command = self._android_boot_command(
+            scope_nonce=self._runtime_scope_nonce() or "pending"
+        )
         return [
             *self.docker_base_cmd(),
             "create",
             "--privileged",
+            "--cgroupns=private",
             "--restart=no",
             "--name",
             self.lease.container_name,
@@ -3462,7 +4832,7 @@ cat >/dev/null
             *self.cfg.extra_docker_args,
             *self.binder_volume_args(),
             self.effective_image(),
-            *self._android_boot_command(),
+            *boot_command,
         ]
 
     def docker_exec(
@@ -3707,7 +5077,7 @@ cat >/dev/null
 
     def runtime_preflight(self) -> dict[str, Any]:
         script = self.context.project_root / "scripts" / "redroid-preflight.sh"
-        proc = run([str(script)], env=self.docker_env())
+        proc = run([str(script)], env=self.engine_script_env())
         try:
             data = json.loads(proc.stdout)
         except Exception:
@@ -3817,9 +5187,12 @@ cat >/dev/null
             and self._managed_container_labels_match(labels)
             and isinstance(labels, dict)
             and labels.get("dev.xenoid.resource_spec_sha256") == self._container_resource_identity()
-            and config.get("Cmd") == self._android_boot_command()
+            and config.get("Cmd") == self._android_boot_command(
+                scope_nonce=self._runtime_scope_nonce() or "pending"
+            )
             and host_config.get("AutoRemove") is False
             and host_config.get("Privileged") is True
+            and host_config.get("CgroupnsMode") == "private"
             and isinstance(restart_policy, dict)
             and restart_policy.get("Name") == "no"
             and host_config.get("NetworkMode") == self.lease.network_name
@@ -4137,6 +5510,24 @@ cat >/dev/null
         state = container.get("State")
         running = isinstance(state, Mapping) and state.get("Running") is True
         if not running:
+            unregistered = self.shared_protection_manager().unregister_runtime_scope(container_id)
+            if unregistered.get("ok") is not True:
+                return {
+                    **result,
+                    "ok": False,
+                    "error": str(unregistered.get("error") or "shared_protection_scope_unregister_failed"),
+                }
+            try:
+                tunnel_cleanup = self.close_adb_tunnel()
+            except InstanceError as exc:
+                return {
+                    **result,
+                    "ok": False,
+                    "error": exc.code,
+                    "message": str(exc),
+                }
+            if tunnel_cleanup.get("present"):
+                result["adbTunnelCleanup"] = tunnel_cleanup
             return {
                 **result,
                 "ok": True,
@@ -4175,6 +5566,18 @@ cat >/dev/null
         if stopped.returncode != 0:
             result["error"] = "container_stop_failed"
             return result
+        unregistered = self.shared_protection_manager().unregister_runtime_scope(container_id)
+        if unregistered.get("ok") is not True:
+            result["error"] = str(unregistered.get("error") or "shared_protection_scope_unregister_failed")
+            return result
+        try:
+            tunnel_cleanup = self.close_adb_tunnel()
+        except InstanceError as exc:
+            result["error"] = exc.code
+            result["message"] = str(exc)
+            return result
+        if tunnel_cleanup.get("present"):
+            result["adbTunnelCleanup"] = tunnel_cleanup
         result.update({"ok": True, "stopped": True, "preserved": True})
         return result
 
@@ -4271,12 +5674,28 @@ cat >/dev/null
         container, error = self._owned_container_record()
         if container is None:
             if error == "instance container does not exist":
+                try:
+                    tunnel_cleanup = self.close_adb_tunnel()
+                except InstanceError as exc:
+                    return {
+                        "ok": False,
+                        "error": exc.code,
+                        "message": str(exc),
+                        "containerId": expected_container_id,
+                        "operation": operation,
+                        "storage": storage,
+                    }
                 return {
                     "ok": True,
                     "alreadyRemoved": True,
                     "containerId": expected_container_id,
                     "operation": operation,
                     "storage": storage,
+                    **(
+                        {"adbTunnelCleanup": tunnel_cleanup}
+                        if tunnel_cleanup.get("present")
+                        else {}
+                    ),
                 }
             return self._storage_error("resource_conflict", error)
         container_id = str(container.get("Id") or "")
@@ -4577,6 +5996,15 @@ cat >/dev/null
                 result["ok"] = False
                 result["error"] = "proxy_cleanup_failed"
                 return result
+            try:
+                tunnel_cleanup = self.close_adb_tunnel()
+            except InstanceError as exc:
+                result["ok"] = False
+                result["error"] = exc.code
+                result["message"] = str(exc)
+                return result
+            if tunnel_cleanup.get("present"):
+                result["adbTunnelCleanup"] = tunnel_cleanup
         if volume_present:
             removed_volume = run(
                 [*self.docker_base_cmd(), "volume", "rm", self.lease.volume_name],
@@ -4885,6 +6313,10 @@ cat >/dev/null
             return None
         owned, _ = self._owned_container()
         if not owned:
+            return None
+        try:
+            self.ensure_adb_tunnel(timeout=min(15.0, max(1.0, timeout)))
+        except InstanceError:
             return None
         effective_timeout = bounded_timeout(timeout)
         deadline = time.monotonic() + (
@@ -5942,6 +7374,7 @@ cat >/dev/null
                     or "device_boot_seed_failed"
                 ),
             }
+        self._new_runtime_scope_nonce()
         command = self.docker_create_command()
         if not any("/dev/binder" in item for item in command):
             return {
@@ -6150,6 +7583,20 @@ cat >/dev/null
                 if fresh_running:
                     running = True
                     result["alreadyRunning"] = True
+                    scope = self.shared_protection_manager().register_runtime_scope_locked(
+                        container_id,
+                        release_pivot=False,
+                    )
+                    result["runtimeScope"] = scope
+                    if scope.get("ok") is not True:
+                        return {
+                            **result,
+                            "ok": False,
+                            "error": str(
+                                scope.get("error")
+                                or "shared_protection_scope_register_failed"
+                            ),
+                        }
                 else:
                     started = self._shared_protection_engine_shell(
                         "set -eu; command -v docker >/dev/null 2>&1; "
@@ -6169,7 +7616,26 @@ cat >/dev/null
                             "ok": False,
                             "error": "container_start_failed",
                         }
-        # Every create/start/recreate builds a fresh network namespace with
+                    scope = self.shared_protection_manager().register_runtime_scope_locked(
+                        container_id,
+                        release_pivot=True,
+                    )
+                    result["runtimeScope"] = scope
+                    if scope.get("ok") is not True:
+                        self._shared_protection_engine_shell(
+                            "docker stop --time 5 "
+                            + shlex.quote(container_id)
+                            + " >/dev/null 2>&1 || true",
+                            timeout=15,
+                        )
+                        return {
+                            **result,
+                            "ok": False,
+                            "error": str(
+                                scope.get("error")
+                                or "shared_protection_scope_register_failed"
+                            ),
+                        }
         # zeroed per-net state while the staged statfs leaf persists; replay
         # it before any readiness verdict. The kmod rejects writes until
         # rmnet_data0 exists, which init creates asynchronously, so wait for
@@ -6332,6 +7798,18 @@ cat >/dev/null
                 }
             time.sleep(0.5)
         protection = self.shared_protection_manager()
+        if "runtimeScope" not in result and isinstance(result.get("containerId"), str):
+            scope = protection.ensure_runtime_scope(str(result["containerId"]))
+            result["runtimeScope"] = scope
+            if scope.get("ok") is not True:
+                return {
+                    **result,
+                    "ok": False,
+                    "error": str(
+                        scope.get("error")
+                        or "shared_protection_scope_register_failed"
+                    ),
+                }
         status = protection.statfs_fsid_status()
         # Gate on leaf validity only: a malformed nonempty leaf fails closed,
         # while a kernel-value hiccup must not block a never-rotated start.
@@ -6732,16 +8210,37 @@ cat >/dev/null
                 cleanup = self._proxy_failure(exc.code)
             except Exception:
                 cleanup = self._proxy_failure("engine_unavailable")
+            if cleanup.get("ok") is not True:
+                return {
+                    "ok": False,
+                    "alreadyStopped": True,
+                    "containerId": None,
+                    "preserved": True,
+                    "proxyCleanup": cleanup,
+                    "error": "proxy_cleanup_failed",
+                }
+            try:
+                tunnel_cleanup = self.close_adb_tunnel()
+            except InstanceError as exc:
+                return {
+                    "ok": False,
+                    "alreadyStopped": True,
+                    "containerId": None,
+                    "preserved": True,
+                    "proxyCleanup": cleanup,
+                    "error": exc.code,
+                    "message": str(exc),
+                }
             return {
-                "ok": cleanup.get("ok") is True,
+                "ok": True,
                 "alreadyStopped": True,
                 "containerId": None,
                 "preserved": True,
                 "proxyCleanup": cleanup,
                 **(
-                    {}
-                    if cleanup.get("ok") is True
-                    else {"error": "proxy_cleanup_failed"}
+                    {"adbTunnelCleanup": tunnel_cleanup}
+                    if tunnel_cleanup.get("present")
+                    else {}
                 ),
             }
         return self._quiesce_container_safely(container)
@@ -7115,7 +8614,9 @@ cat >/dev/null
             else None
         )
         command_match = (
-            container_config.get("Cmd") == self._android_boot_command()
+            container_config.get("Cmd") == self._android_boot_command(
+                scope_nonce=self._runtime_scope_nonce() or "pending"
+            )
             if isinstance(container_config, dict)
             else None
         )
@@ -7368,7 +8869,7 @@ cat >/dev/null
         builder = object.__new__(ArtifactBuilder)
         builder.project_root = self.context.project_root.resolve()
         builder.catalog = TARGETS
-        builder._requested_environment = dict(os.environ)
+        builder._requested_environment = dict(self.docker_env())
         builder._deadline = time.monotonic() + 60.0
         builder._cancelled = None
         builder._internal_cancel = threading.Event()
@@ -7514,7 +9015,7 @@ cat >/dev/null
         builder.project_root = self.context.project_root.resolve()
         builder.docker_argv = tuple(self.docker_base_cmd())
         builder.docker_env = self.docker_env()
-        builder.artifact_builder = ArtifactBuilder(self.context.project_root)
+        builder.artifact_builder = ArtifactBuilder(self.context.project_root, environment=self.docker_env())
         builder._runner = self._run_runtime_image_command
         builder._engine_lock = self._runtime_image_engine_lock
         builder._cache_root = (
@@ -9125,6 +10626,16 @@ cat >/dev/null
             owned, error = self._owned_container()
             if not owned:
                 return {"ok": False, "error": "resource_conflict", "message": error}
+            if not (args and args[0] in {"disconnect", "devices"}):
+                try:
+                    self.ensure_adb_tunnel(
+                        timeout=min(
+                            _ADB_TUNNEL_STARTUP_TIMEOUT_SECONDS,
+                            max(1.0, float(timeout)) if timeout is not None else _ADB_TUNNEL_STARTUP_TIMEOUT_SECONDS,
+                        )
+                    )
+                except InstanceError as exc:
+                    return {"ok": False, "error": exc.code, "message": str(exc)}
         if args and args[0] == "connect":
             cmd = [adb_bin, "connect", self.adb_target]
         elif global_command or (args and args[0] == "devices"):
@@ -9191,8 +10702,12 @@ cat >/dev/null
         deadline = time.time() + timeout_sec
         last: dict[str, Any] = {}
         while time.time() < deadline:
-            self.adb_connect()
+            conn = self.adb_connect()
+            if conn.get("error") in _ADB_TUNNEL_FATAL_ERRORS:
+                return conn
             state = self.adb(["get-state"])
+            if state.get("error") in _ADB_TUNNEL_FATAL_ERRORS:
+                return state
             last = state
             if state.get("ok") and "device" in state.get("stdout", ""):
                 boot = self.adb(["shell", "getprop", "sys.boot_completed"])
@@ -9277,6 +10792,10 @@ cat >/dev/null
             return False
         owned, _ = self._owned_container()
         if not owned:
+            return False
+        try:
+            self.ensure_adb_tunnel(timeout=min(15.0, max(1.0, timeout)))
+        except InstanceError:
             return False
         command = [
             adb_bin,
@@ -11202,8 +12721,25 @@ cat >/dev/null
                     "permission": permission,
                 }
             granted.append(permission)
+        # On fresh Android 13 priv-app boots, ACCESS_BACKGROUND_LOCATION starts
+        # with APPLY_RESTRICTION so `pm grant` exits 0 without granting it;
+        # re-registering the system APK with `-g` grants the installer exemption.
+        check = self.adb(
+            [
+                "shell",
+                "dumpsys package dev.xenoid.daemon | grep -q 'ACCESS_BACKGROUND_LOCATION: granted=true' "
+                "|| (pm install -r -g /system/priv-app/XenoidDaemon/XenoidDaemon.apk >/dev/null "
+                "&& dumpsys package dev.xenoid.daemon | grep -q 'ACCESS_BACKGROUND_LOCATION: granted=true')",
+            ],
+            timeout=30,
+        )
+        if check.get("ok") is not True:
+            return {
+                "ok": False,
+                "error": "daemon_permission_grant_failed",
+                "permission": "android.permission.ACCESS_BACKGROUND_LOCATION",
+            }
         return {"ok": True, "granted": granted}
-
     def install_daemon(self, apk_path: str) -> dict[str, Any]:
         p = Path(apk_path).expanduser().resolve()
         local = self._local_deploy_identity(p, require_arm64_elf=False)
@@ -12071,6 +13607,10 @@ cat >/dev/null
         owned, error = self._owned_container()
         if not owned:
             return {"ok": False, "error": "resource_conflict", "message": error}
+        try:
+            self.ensure_adb_tunnel()
+        except InstanceError as exc:
+            return {"ok": False, "error": exc.code, "message": str(exc)}
         frida_bin = which("frida")
         if frida_bin is None:
             return {"ok": False, "error": "frida CLI not found; install frida-tools", "fix": "python3 -m pip install frida-tools"}
@@ -12495,8 +14035,8 @@ cat >/dev/null
                 "hostFridaCleanup": host_cleanup,
             }
         restarted = False
-        client = self.daemon_client(timeout=10.0)
-        inspected = client.inspection_status(timeout=10.0)
+        client = self.daemon_client(timeout=120.0)
+        inspected = client.inspection_status(timeout=120.0)
         if inspected.get("ok") is not True:
             return {
                 **result,
@@ -12513,7 +14053,7 @@ cat >/dev/null
                 or inspected.get("caOverlayPresent") is True
             ):
                 stopped = client.frida_stop()
-                inspected = client.inspection_status(timeout=10.0)
+                inspected = client.inspection_status(timeout=120.0)
                 if (
                     not isinstance(stopped, Mapping)
                     or stopped.get("ok") is not True
@@ -12578,8 +14118,8 @@ cat >/dev/null
                         "ok": False,
                         "inspectionRestarted": True,
                     }
-                inspected = self.daemon_client(timeout=10.0).inspection_status(
-                    timeout=10.0
+                inspected = self.daemon_client(timeout=120.0).inspection_status(
+                    timeout=120.0
                 )
             if (
                 inspected.get("ok") is not True
@@ -12643,6 +14183,12 @@ cat >/dev/null
         details = dict(action) if isinstance(action, Mapping) else {}
         profile = details.get("profile")
         client = self.daemon_client()
+        try:
+            identity = DeviceIdentityStore(self.context).load()
+        except IdentityError as exc:
+            return {"ok": False, "error": exc.code}
+        if identity is not None and identity.get("pendingProfile") is not None:
+            profile = identity["pendingProfile"]
         if not isinstance(profile, Mapping):
             dumped = client.profile_helper_dump()
             raw_profile = (
@@ -13077,6 +14623,10 @@ cat >/dev/null
         owned, error = self._owned_container()
         if not owned:
             return {"ok": False, "error": "resource_conflict", "message": error}
+        try:
+            self.ensure_adb_tunnel()
+        except InstanceError as exc:
+            return {"ok": False, "error": exc.code, "message": str(exc)}
         proc = run([scrcpy, "-s", self.adb_target, "--video-codec=h264", "--max-size=1440"], capture=True)
         return {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
 
@@ -13152,7 +14702,7 @@ cat >/dev/null
             colima = which("colima")
             if colima is None:
                 raise InstanceError("engine_unavailable", "Colima host transport is unavailable")
-            return [colima, "ssh", "--", "sudo", "-n", "--"]
+            return self._colima_ssh_command("sudo", "-n", "--")
         if endpoint and not endpoint.startswith("unix://"):
             raise InstanceError("resource_conflict", "proxy engine access requires a local or SSH Docker host")
         if host_info().get("system") != "Linux":

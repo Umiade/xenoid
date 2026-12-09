@@ -44,11 +44,15 @@ def transport(argv: Sequence[str]) -> list[str]:
     mode = "colima" if platform.system() == "Darwin" else "local"
     target = ""
     port = ""
+    profile = ""
     index = 0
     while index < len(argv):
         value = argv[index]
         if value == "--colima":
             mode = "colima"
+        elif value == "--colima-profile" and index + 1 < len(argv):
+            profile = argv[index + 1]
+            index += 1
         elif value == "--local":
             mode = "local"
         elif value == "--ssh" and index + 1 < len(argv):
@@ -62,8 +66,11 @@ def transport(argv: Sequence[str]) -> list[str]:
     if mode == "local":
         return ["sudo", "-n", "sh", "-c", LOCK_SCRIPT, "xenoid-shared-protection-lock"]
     if mode == "colima":
+        command = ["colima"]
+        if profile:
+            command.extend(["--profile", profile])
         return [
-            "colima",
+            *command,
             "ssh",
             "--",
             "sudo",

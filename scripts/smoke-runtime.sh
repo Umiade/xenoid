@@ -4,19 +4,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 if [[ -x ./xenoid ]]; then XENOID_BIN=./xenoid; elif [[ -x ./bin/xenoid ]]; then XENOID_BIN=./bin/xenoid; else XENOID_BIN=xenoid; fi
 OUT="${1:-/tmp/xenoid-runtime-smoke.json}"
-ADB_TARGET="$(python3 - <<'PY'
-import os, sys
-sys.path.insert(0, 'src')
-from pathlib import Path
-from xenoid.config import resolve_instance
-name = os.environ.get('XENOID_INSTANCE') or 'default'
-try:
-    context, cfg, lease = resolve_instance(name, project_root=Path.cwd(), env={})
-    print(f"127.0.0.1:{lease.host_adb_port}")
-except Exception:
-    print('127.0.0.1:5555')
-PY
-)"
+ADB_TARGET="$(python3 "$ROOT/scripts/verify-adb-instance.py")"
 ADB_BIN="$(python3 - <<'PY'
 import sys; sys.path.insert(0, 'src')
 from xenoid.util import which
@@ -28,19 +16,7 @@ checks=()
 OK=true
 # Production root access is token-gated through daemon/rootd. Prefer that path so
 # remote Docker contexts and non-debuggable adbd behave exactly like user commands.
-CONTAINER_NAME="$(python3 - <<'PY'
-import os, sys
-sys.path.insert(0, 'src')
-from pathlib import Path
-from xenoid.config import resolve_instance
-name = os.environ.get('XENOID_INSTANCE') or 'default'
-try:
-    context, cfg, lease = resolve_instance(name, project_root=Path.cwd(), env={})
-    print(lease.container_name)
-except Exception:
-    print('xenoid-android')
-PY
-)"
+CONTAINER_NAME="$(python3 "$ROOT/scripts/verify-adb-instance.py" --field containerName)"
 ROOT_CH=adb
 if "$XENOID_BIN" root status >/tmp/xenoid-smoke-root-channel.out 2>&1 && ./scripts/json-ok.py </tmp/xenoid-smoke-root-channel.out; then
   ROOT_CH=rootd
@@ -427,12 +403,12 @@ else
   add overlay_status false "$(cat /tmp/xenoid-smoke-overlay-status.out)"
 fi
 
-# App-visible adb.tcp.port=-1 comes from the shim only; the global property must stay usable for host TCP adb.
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(getprop ro.debuggable)" = 0 && test "$(getprop ro.adb.secure)" = 1 && { test -z "$(getprop init.svc.adbd)" || test "$(getprop init.svc.adbd)" = stopped; } && LD_PRELOAD=/data/local/tmp/.ld/core.so getprop service.adb.tcp.port | grep -qx -- -1' >/tmp/xenoid-smoke-adb-hide.out 2>&1; then add adb_debug_hidden true "ro.debuggable=$("$ADB_BIN" -s "$ADB_TARGET" shell getprop ro.debuggable 2>/dev/null), ro.adb.secure=$("$ADB_BIN" -s "$ADB_TARGET" shell getprop ro.adb.secure 2>/dev/null), app service.adb.tcp.port=$("$ADB_BIN" -s "$ADB_TARGET" shell 'LD_PRELOAD=/data/local/tmp/.ld/core.so getprop service.adb.tcp.port' 2>/dev/null), global service.adb.tcp.port=$("$ADB_BIN" -s "$ADB_TARGET" shell getprop service.adb.tcp.port 2>/dev/null), init.svc.adbd=$("$ADB_BIN" -s "$ADB_TARGET" shell getprop init.svc.adbd 2>/dev/null)"; else add adb_debug_hidden false "$(cat /tmp/xenoid-smoke-adb-hide.out)"; fi
+# Global properties remain clean while host TCP adb stays usable; app-scoped adb hiding is verified by smoke-stealth-runtime.sh.
+if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(getprop ro.debuggable)" = 0 && test "$(getprop ro.adb.secure)" = 1 && { test -z "$(getprop init.svc.adbd)" || test "$(getprop init.svc.adbd)" = stopped; }' >/tmp/xenoid-smoke-adb-hide.out 2>&1; then add adb_debug_hidden true "ro.debuggable=$("$ADB_BIN" -s "$ADB_TARGET" shell getprop ro.debuggable 2>/dev/null), ro.adb.secure=$("$ADB_BIN" -s "$ADB_TARGET" shell getprop ro.adb.secure 2>/dev/null)"; else add adb_debug_hidden false "$(cat /tmp/xenoid-smoke-adb-hide.out)"; fi
 
 # Raven hardware identity is present before graphics and framework startup.
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(getprop ro.boot.verifiedbootstate)" = green && test "$(getprop ro.boot.flash.locked)" = 1 && test "$(getprop ro.boot.vbmeta.device_state)" = locked && test "$(getprop ro.boot.veritymode)" = enforcing && test "$(getprop ro.boot.hardware)" = raven && test "$(getprop ro.boot.hardware.sku)" = G8V0U && test "$(getprop ro.boot.bootreason)" = reboot,normal && test "$(getprop ro.bootmode)" = normal' >/tmp/xenoid-smoke-boot-verified.out 2>&1; then add boot_verified_state true "verifiedbootstate=green flash.locked=1 vbmeta=locked verity=enforcing hardware=raven sku=G8V0U bootreason=reboot,normal bootmode=normal"; else add boot_verified_state false "$(cat /tmp/xenoid-smoke-boot-verified.out)"; fi
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(LD_PRELOAD=/data/local/tmp/.ld/core.so getprop ro.hardware)" = raven && test "$(getprop ro.product.device)" = raven && test "$(getprop ro.product.model)" = "Pixel 6 Pro"' >/tmp/xenoid-smoke-hardware-identity.out 2>&1; then add hardware_identity true "app ro.hardware=raven (global=$("$ADB_BIN" -s "$ADB_TARGET" shell getprop ro.hardware 2>/dev/null)) device=raven model=Pixel 6 Pro"; else add hardware_identity false "$(cat /tmp/xenoid-smoke-hardware-identity.out)"; fi
+if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(getprop ro.hardware)" = raven && test "$(getprop ro.product.device)" = raven && test "$(getprop ro.product.model)" = "Pixel 6 Pro"' >/tmp/xenoid-smoke-hardware-identity.out 2>&1; then add hardware_identity true "ro.hardware=raven device=raven model=Pixel 6 Pro"; else add hardware_identity false "$(cat /tmp/xenoid-smoke-hardware-identity.out)"; fi
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'test ! -e /system/xbin/su && test ! -e /system/bin/su && ! ls /data/local/tmp/libxenoid_*.so >/dev/null 2>&1' >/tmp/xenoid-smoke-leak-surfaces.out 2>&1; then add hide_leak_surfaces true "su paths and retired top-level libraries absent"; else add hide_leak_surfaces false "$(cat /tmp/xenoid-smoke-leak-surfaces.out)"; fi
 
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(getprop ro.oem_unlock_supported)" = 1 && test "$(getprop sys.oem_unlock_allowed)" = 0 && test "$(getprop ro.boot.warranty_bit)" = 0 && test "$(getprop ro.warranty_bit)" = 0 && test "$(getprop ro.build.version.security_patch)" = 2022-10-05 && test "$(getprop ro.vendor.build.security_patch)" = 2022-10-05' >/tmp/xenoid-smoke-oem.out 2>&1; then add oem_unlock_attestation_props true "oem_unlock_supported=1 oem_unlock_allowed=0 warranty=0 security_patch=2022-10-05"; else add oem_unlock_attestation_props false "$(cat /tmp/xenoid-smoke-oem.out)"; fi
@@ -446,24 +422,55 @@ if "$ADB_BIN" -s "$ADB_TARGET" shell 'bad="virtio|xen|vbox|vmw|kvm|qemu|openstac
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'bad="virtio|xen|vbox|vmw|kvm|qemu|openstack|hypervisor"; if [ -e /proc/device-tree/model ]; then grep -Eiq "pixel|google|raven" /proc/device-tree/model && ! grep -Eiq "$bad" /proc/device-tree/model /proc/device-tree/compatible 2>/dev/null; elif [ -e /sys/firmware/devicetree/base/model ]; then grep -Eiq "pixel|google|raven" /sys/firmware/devicetree/base/model && ! grep -Eiq "$bad" /sys/firmware/devicetree/base/model /sys/firmware/devicetree/base/compatible 2>/dev/null; else exit 77; fi' >/tmp/xenoid-smoke-devicetree.out 2>&1; then add devicetree true "device-tree identity sanitized"; else rc=$?; if [ "$rc" = 77 ]; then add devicetree true "no device-tree sysfs/proc on this runtime; skip"; else add devicetree false "$(cat /tmp/xenoid-smoke-devicetree.out)"; fi; fi
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'bad="ksu|kernelsu|apatch|magisk|frida|virtio|xen|vbox|vmw|qemu|kvm"; ! grep -Eiq "$bad" /proc/kallsyms /sys/kernel/debug/tracing/kprobe_events /sys/kernel/debug/tracing/uprobe_events /sys/kernel/tracing/kprobe_events /sys/kernel/tracing/uprobe_events 2>/dev/null' >/tmp/xenoid-smoke-kallsyms-tracing.out 2>&1; then add kallsyms_tracing true "kallsyms/tracing sanitized"; else add kallsyms_tracing false "$(cat /tmp/xenoid-smoke-kallsyms-tracing.out)"; fi
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'bad="virtio|qemu|vbox|xen|vmw|hvc|xvc"; ! grep -Eiq "$bad" /proc/devices /proc/misc /proc/tty/drivers /proc/driver/rtc 2>/dev/null && grep -q binder /proc/devices 2>/dev/null && grep -q ashmem /proc/misc 2>/dev/null' >/tmp/xenoid-smoke-kernel-devices.out 2>&1; then add kernel_device_tables true "proc devices/misc/tty/driver tables sanitized"; else add kernel_device_tables false "$(cat /tmp/xenoid-smoke-kernel-devices.out)"; fi
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'if [ -e /sys/class/rtc/rtc0/name ]; then test "$(cat /sys/class/rtc/rtc0/name 2>/dev/null)" = rtc-pm8xxx && test "$(cat /sys/class/rtc/rtc0/hctosys 2>/dev/null)" = 1 && test "$(cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null)" = 1715040000; else exit 77; fi' >/tmp/xenoid-smoke-rtc.out 2>&1; then add rtc_sysfs true "rtc0 sysfs sanitized"; else rc=$?; if [ "$rc" = 77 ]; then add rtc_sysfs true "no /sys/class/rtc/rtc0 on this runtime; skip"; else add rtc_sysfs false "$(cat /tmp/xenoid-smoke-rtc.out)"; fi; fi
+if "$ADB_BIN" -s "$ADB_TARGET" shell 'if [ -e /sys/class/rtc/rtc0/name ]; then epoch="$(cat /sys/class/rtc/rtc0/since_epoch)" && now="$(date +%s)" && test -n "$(cat /sys/class/rtc/rtc0/name)" && test $((epoch - now)) -ge -15 && test $((epoch - now)) -le 15; else exit 77; fi' >/tmp/xenoid-smoke-rtc.out 2>&1; then add rtc_sysfs true "real RTC driver and live epoch"; else rc=$?; if [ "$rc" = 77 ]; then add rtc_sysfs true "RTC unavailable on this runtime"; else add rtc_sysfs false "$(cat /tmp/xenoid-smoke-rtc.out)"; fi; fi
 
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(awk "/MemTotal/ {print \$2}" /proc/meminfo)" = 12582912 && test "$(cat /sys/devices/system/cpu/online)" = "0-7"' >/tmp/xenoid-smoke-resource-overlay.out 2>&1; then add resource_overlay true "memory=12582912 KiB, cpu online=0-7"; else add resource_overlay false "$(cat /tmp/xenoid-smoke-resource-overlay.out)"; fi
+if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(awk "/MemTotal/ {print \$2}" /proc/meminfo)" = 12582912 && test -s /sys/devices/system/cpu/online' >/tmp/xenoid-smoke-resource-overlay.out 2>&1; then add resource_overlay true "profile memory and native online CPU set available"; else add resource_overlay false "$(cat /tmp/xenoid-smoke-resource-overlay.out)"; fi
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'grep -q "nr_free_pages" /proc/vmstat 2>/dev/null && grep -q "Node 0, zone" /proc/zoneinfo 2>/dev/null && grep -q "Node 0" /proc/buddyinfo 2>/dev/null && ! grep -q "Node 1" /proc/zoneinfo /proc/buddyinfo /proc/pagetypeinfo 2>/dev/null' >/tmp/xenoid-smoke-memory-proc.out 2>&1; then add memory_proc_details true "vmstat/zoneinfo/buddyinfo single-node sanitized"; else add memory_proc_details false "$(cat /tmp/xenoid-smoke-memory-proc.out)"; fi
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(grep -E "^cpu[0-9]+ " /proc/stat 2>/dev/null | wc -l | tr -d " ")" = 8 && grep -q "CPU7" /proc/softirqs 2>/dev/null && ! grep -q "CPU8" /proc/softirqs /proc/schedstat 2>/dev/null' >/tmp/xenoid-smoke-cpu-proc-stats.out 2>&1; then add cpu_proc_stats true "proc/stat softirqs schedstat expose 8 CPUs"; else add cpu_proc_stats false "$(cat /tmp/xenoid-smoke-cpu-proc-stats.out)"; fi
+if "$ADB_BIN" -s "$ADB_TARGET" shell 'set -eu;
+  expand() { echo "$1" | awk -F, '\''{for(i=1;i<=NF;i++){n=split($i,a,"-");for(c=a[1];c<=(n==1?a[1]:a[2]);c++)print c}}'\''; }
+  online=$(cat /sys/devices/system/cpu/online);
+  test -n "$online";
+  expected=$(expand "$online");
+  test "$(awk '\''/^cpu[0-9]+ / {sub(/^cpu/, "", $1); print $1}'\'' /proc/stat)" = "$expected";
+  test "$(awk '\''/^processor[[:space:]]*:/ {print $3}'\'' /proc/cpuinfo)" = "$expected";
+  if [ -e /proc/schedstat ]; then
+    test "$(awk '\''/^cpu[0-9]+ / {sub(/^cpu/, "", $1); print $1}'\'' /proc/schedstat)" = "$expected";
+    before=$(awk '\''$1=="timestamp" {print $2}'\'' /proc/schedstat);
+    sleep 0.1;
+    after=$(awk '\''$1=="timestamp" {print $2}'\'' /proc/schedstat);
+    test "$after" -gt "$before";
+  fi' >/tmp/xenoid-smoke-cpu-proc-stats.out 2>&1; then add cpu_proc_stats true "cpuinfo/stat/schedstat follow native online CPUs; scheduler timestamp advances"; else add cpu_proc_stats false "$(cat /tmp/xenoid-smoke-cpu-proc-stats.out)"; fi
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(cat /proc/sys/kernel/ostype 2>/dev/null)" = Linux && grep -q android13 /proc/sys/kernel/osrelease 2>/dev/null && ! grep -Eiq "overlay|docker|container|ubuntu|generic|x86_64|epyc" /proc/filesystems /proc/swaps /proc/sys/kernel/osrelease /proc/sys/kernel/version 2>/dev/null' >/tmp/xenoid-smoke-kernel-proc.out 2>&1; then add kernel_proc_misc true "kernel proc/sysctl misc sanitized"; else add kernel_proc_misc false "$(cat /tmp/xenoid-smoke-kernel-proc.out)"; fi
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'test "$(cat /proc/sys/kernel/kptr_restrict 2>/dev/null)" = 2 && test "$(cat /proc/sys/kernel/dmesg_restrict 2>/dev/null)" = 1 && test "$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null)" = 3' >/tmp/xenoid-smoke-kernel-hardening.out 2>&1; then add kernel_hardening true "kptr/dmesg/perf hardened"; else add kernel_hardening false "$(cat /tmp/xenoid-smoke-kernel-hardening.out)"; fi
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'dev="$(cat /sys/block/sda/dev 2>/dev/null)" && test "$(grep -E "[[:space:]]sda$" /proc/partitions | tr -s " " | cut -d" " -f4)" = 125000000 && grep -Eq "[[:space:]]sda[[:space:]]" /proc/diskstats && test -b /dev/block/sda && test -L /dev/block/platform/14700000.ufs/by-name/userdata && test "$(readlink /dev/block/platform/14700000.ufs/by-name/userdata)" = ../../../sda && test -b /dev/block/platform/14700000.ufs/by-name/userdata && test -L /sys/block/sda && test "$(readlink /sys/block/sda)" = ../devices/virtual/block/sda && test -L /sys/class/block/sda && test "$(readlink /sys/class/block/sda)" = ../../devices/virtual/block/sda && test -n "$dev" && test -L "/sys/dev/block/$dev" && test "$(cat /sys/block/sda/size 2>/dev/null)" = 250000000 && test "$(cat /sys/block/sda/queue/logical_block_size 2>/dev/null)" = 512 && test "$(cat /sys/block/sda/queue/rotational 2>/dev/null)" = 0 && set -- /sys/block/* && test "$#" = 1 && test "${1##*/}" = sda' >/tmp/xenoid-smoke-storage-surfaces.out 2>&1; then add storage_surfaces true "proc/dev/sysfs expose one coherent 128000000000-byte non-rotational Raven userdata contract"; else add storage_surfaces false "$(cat /tmp/xenoid-smoke-storage-surfaces.out)"; fi
-# Mount namespace: two views. (a) Global fixed-path view via /proc/1/* (bind-mount overlay works there).
-# (b) App-process view via shim-injected reader (LD_PRELOAD) — what a hooked app sees.
-# Plain-shell /proc/mounts and /proc/self/* are per-reader-resolved and need the P2 kernel module; tracked as known gap.
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'bad="docker|containerd|overlayfs|upperdir|lowerdir|workdir|/var/lib|xenoid|colima|lxc"; ! grep -Eiq "$bad" /proc/1/cgroup /proc/1/mounts /proc/1/mountinfo /proc/1/mountstats /proc/cgroups 2>/dev/null && grep -q "/system" /proc/1/mountinfo 2>/dev/null && grep -qE " - f2fs /dev/block/platform/14700000[.]ufs/by-name/userdata " /proc/1/mountinfo 2>/dev/null && grep -q "mounted on /data with fstype f2fs" /proc/1/mountstats 2>/dev/null && grep -q "cpuset" /proc/cgroups 2>/dev/null' >/tmp/xenoid-smoke-mount-ns.out 2>&1; then
-  if "$ADB_BIN" -s "$ADB_TARGET" shell 'bad="docker|containerd|overlayfs|upperdir|lowerdir|workdir|/var/lib|xenoid|colima|lxc"; ! XENOID_TEST_FORCE_APP_UID=1 LD_PRELOAD=/data/local/tmp/.ld/core.so grep -Eiq "$bad" /proc/self/cgroup /proc/self/mounts /proc/self/mountinfo /proc/self/mountstats 2>/dev/null && XENOID_TEST_FORCE_APP_UID=1 LD_PRELOAD=/data/local/tmp/.ld/core.so grep -qE " /data f2fs | - f2fs /dev/block/platform/14700000[.]ufs/by-name/userdata " /proc/self/mounts /proc/self/mountinfo 2>/dev/null'; then add mount_namespace true "global(pid1) and app-process(shim) mount views expose Raven f2fs; raw mountinfo remains kernel-owned"; else add mount_namespace false "shim view dirty: $(cat /tmp/xenoid-smoke-mount-ns.out)"; fi
-else add mount_namespace false "pid1 view dirty: $(cat /tmp/xenoid-smoke-mount-ns.out)"; fi
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'grep -q "TracerPid:[[:space:]]*0" /proc/1/status && grep -q "NSpid:[[:space:]]*1" /proc/1/status && grep -q "Cpus_allowed_list:[[:space:]]*0-7" /proc/1/status && grep -q "0[[:space:]]*0[[:space:]]*4294967295" /proc/1/uid_map && grep -q "u:r:init:s0" /proc/1/attr/current 2>/dev/null' >/tmp/xenoid-smoke-proc-identity-tables.out 2>&1; then
-  if "$ADB_BIN" -s "$ADB_TARGET" shell 'LD_PRELOAD=/data/local/tmp/.ld/core.so grep -q "TracerPid:[[:space:]]*0" /proc/self/status 2>/dev/null && LD_PRELOAD=/data/local/tmp/.ld/core.so grep -q "Cpus_allowed_list:[[:space:]]*0-7" /proc/self/status 2>/dev/null' >>/tmp/xenoid-smoke-proc-identity-tables.out 2>&1; then add proc_identity_tables true "proc status/id-map/attr sanitized (pid1 global + shim app view)"; else add proc_identity_tables false "shim app view mismatch: $(cat /tmp/xenoid-smoke-proc-identity-tables.out)"; fi
-else add proc_identity_tables false "pid1 view mismatch: $(cat /tmp/xenoid-smoke-proc-identity-tables.out)"; fi
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'if [ -e /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq ]; then test "$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null)" = 2995000 && test "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)" = schedutil; else exit 77; fi; if [ -e /sys/devices/system/cpu/cpu0/topology/core_id ]; then test "$(cat /sys/devices/system/cpu/cpu0/topology/core_id 2>/dev/null)" = 0; fi' >/tmp/xenoid-smoke-cpu-sysfs.out 2>&1; then add cpu_sysfs true "cpu0 cpufreq/topology sanitized"; else rc=$?; if [ "$rc" = 77 ]; then add cpu_sysfs true "no cpu0 cpufreq on this runtime; skip"; else add cpu_sysfs false "$(cat /tmp/xenoid-smoke-cpu-sysfs.out)"; fi; fi
+# Maintenance sees real ext4 mounts; app f2fs is proved by the ordinary/isolated APK below.
+if "$ADB_BIN" -s "$ADB_TARGET" shell 'set -eu;
+  test "$(stat -fc %t /data)" = ef53;
+  for prefix in /proc/1 /proc/self; do
+    awk '\''$5=="/data" {for(i=7;i<NF;i++) if($i=="-" && $(i+1)=="ext4") ok=1} END {exit !ok}'\'' "$prefix/mountinfo";
+    awk '\''$2=="/data" && $3=="ext4" {ok=1} END {exit !ok}'\'' "$prefix/mounts";
+    grep -q "mounted on /data with fstype ext4" "$prefix/mountstats";
+  done;
+  test -n "$(cat /proc/self/cgroup)";
+  ! grep -Eiq "docker|containerd|colima|lxc" /proc/1/cgroup /proc/self/cgroup' >/tmp/xenoid-smoke-mount-ns.out 2>&1; then
+  add mount_namespace true "maintenance ext4 mount/statfs agreement and real private cgroup view"
+else add mount_namespace false "mount/cgroup mismatch: $(cat /tmp/xenoid-smoke-mount-ns.out)"; fi
+if "$ADB_BIN" -s "$ADB_TARGET" shell 'grep -q "TracerPid:[[:space:]]*0" /proc/1/status && grep -q "NSpid:[[:space:]]*1" /proc/1/status && grep -q "Cpus_allowed_list:[[:space:]]*[0-9]" /proc/1/status && grep -q "TracerPid:[[:space:]]*0" /proc/self/status && grep -q "Cpus_allowed_list:[[:space:]]*[0-9]" /proc/self/status && grep -q "0[[:space:]]*0[[:space:]]*4294967295" /proc/1/uid_map && grep -q "u:r:init:s0" /proc/1/attr/current 2>/dev/null' >/tmp/xenoid-smoke-proc-identity-tables.out 2>&1; then
+  add proc_identity_tables true "proc status/id-map/attr kernel-coherent across pid1 and self"
+else add proc_identity_tables false "proc status/id-map/attr mismatch: $(cat /tmp/xenoid-smoke-proc-identity-tables.out)"; fi
+if "$ADB_BIN" -s "$ADB_TARGET" shell 'set -eu;
+  for cpu in /sys/devices/system/cpu/cpu[0-9]*; do
+    test -d "$cpu" || continue;
+    if [ -e "$cpu/topology/core_id" ]; then
+      grep -qE "^-?[0-9]+$" "$cpu/topology/core_id";
+      test -n "$(cat "$cpu/topology/thread_siblings_list")";
+    fi;
+    if [ -e "$cpu/cpufreq/cpuinfo_max_freq" ]; then
+      low=$(cat "$cpu/cpufreq/cpuinfo_min_freq"); high=$(cat "$cpu/cpufreq/cpuinfo_max_freq");
+      test "$low" -gt 0 && test "$high" -ge "$low";
+      test -n "$(cat "$cpu/cpufreq/scaling_governor")";
+    fi;
+  done' >/tmp/xenoid-smoke-cpu-sysfs.out 2>&1; then add cpu_sysfs true "native topology; measured cpufreq when available, otherwise unavailable"; else add cpu_sysfs false "$(cat /tmp/xenoid-smoke-cpu-sysfs.out)"; fi
 
 # Read both consumers of the same virtual battery sample. A ticker update can
 # race the read, so require a stable sample for this comparison.
@@ -505,7 +512,18 @@ else
   add thermal_sysfs false "$(cat /tmp/xenoid-smoke-thermal-sysfs.out)"
 fi
 "$XENOID_BIN" device set input.name sec_touchscreen >/tmp/xenoid-smoke-input-name.out 2>&1 || true
-if "$ADB_BIN" -s "$ADB_TARGET" shell 'if [ -e /proc/bus/input/devices ]; then grep -q "sec_touchscreen" /proc/bus/input/devices && grep -q "gpio-keys" /proc/bus/input/devices && ! grep -Eiq "xenoid|frida|minitouch|uinput" /proc/bus/input/devices; else exit 77; fi' >/tmp/xenoid-smoke-input-devices.out 2>&1; then add input_devices_proc true "sec_touchscreen and gpio-keys present; no xenoid/frida/minitouch/uinput"; else rc=$?; if [ "$rc" = 77 ]; then add input_devices_proc true "no /proc/bus/input/devices on this runtime; skip"; else add input_devices_proc false "$(cat /tmp/xenoid-smoke-input-devices.out)"; fi; fi
+if as_root 'set -eu;
+  state=/mnt/vendor/persist_staging/input_events;
+  test -s "$state";
+  while read event sysname; do
+    test -c "/dev/input/$event";
+    test -r "/sys/class/input/$sysname/$event/dev";
+    grep -qE "^H: Handlers=.*(=| )${event}( |$)" /proc/bus/input/devices;
+    grep -qE "^S: Sysfs=.*/${sysname}$" /proc/bus/input/devices;
+  done < "$state";
+  grep -q "sec_touchscreen" /proc/bus/input/devices;
+  grep -q "gpio-keys" /proc/bus/input/devices;
+  ! grep -Eiq "xenoid|frida|minitouch|qpnp_pon" /proc/bus/input/devices' >/tmp/xenoid-smoke-input-devices.out 2>&1; then add input_devices_proc true "kernel records match owned published evdev devices"; else add input_devices_proc false "$(cat /tmp/xenoid-smoke-input-devices.out)"; fi
 "$XENOID_BIN" device apply examples/fingerprints/pixel-raven-android13.json --keep-unique >/tmp/xenoid-smoke-display-profile.out 2>&1 || true
 if "$ADB_BIN" -s "$ADB_TARGET" shell 'wm size | grep -q "1440x3120" && wm density | grep -q "560" && if [ -e /proc/fb ]; then grep -q "msmfb" /proc/fb; else exit 77; fi; if [ -e /sys/class/graphics/fb0/virtual_size ]; then test "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" = "1440,3120" && grep -q "1440x3120p-60" /sys/class/graphics/fb0/modes && grep -q "1440x3120p-120" /sys/class/graphics/fb0/modes; fi' >/tmp/xenoid-smoke-framebuffer.out 2>&1; then add framebuffer_sysfs true "wm/fb0 converge at 1440x3120/560 with 60/120 Hz modes"; else rc=$?; if [ "$rc" = 77 ]; then add framebuffer_sysfs true "no /proc/fb on this runtime; wm profile verified"; else add framebuffer_sysfs false "$(cat /tmp/xenoid-smoke-framebuffer.out)"; fi; fi
 "$XENOID_BIN" device set serial 3A4940E5EDFA >/tmp/xenoid-smoke-usb-serial.out 2>&1 || true

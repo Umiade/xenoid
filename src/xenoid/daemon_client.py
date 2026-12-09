@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import re
 import selectors
@@ -9,8 +10,9 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from http.client import HTTPException, HTTPResponse
 from pathlib import Path
-from typing import Any, Literal, Optional, Sequence, Union
+from typing import Any, Literal, Mapping, Optional, Sequence, Union
 
 from .config import InstanceContext, InstanceError, InstanceLease
 from .util import bounded_timeout
@@ -35,6 +37,10 @@ DAEMON_TOKEN_PATH = "/data/data/dev.xenoid.daemon/files/daemon.token"
 DAEMON_APP_DATA_PATH = "/data/data/dev.xenoid.daemon"
 BOOTSTRAP_POLL_TIMEOUT_SECONDS = 240.0
 BOOTSTRAP_WORKER_TIMEOUT_MS = 230_000
+_ROOT_COMMAND_ROUTES = frozenset({"/root/exec", "/app/install"})
+_ROOT_COMMAND_MIN_TIMEOUT_MS = 100
+_ROOT_COMMAND_MAX_TIMEOUT_MS = 230_000
+_ROOT_COMMAND_TIMEOUT_HEADER = "X-Xenoid-Timeout-Ms"
 _CONTAINER_ID_CACHE_TTL_SECONDS = 2.0
 _TOKEN_PATTERN = re.compile(r"[0-9a-f]{32}")
 _RUNTIME_EPOCH_PATTERN = re.compile(r"[0-9a-f]{64}")
@@ -73,6 +79,7 @@ _KEYBOX_SHA256 = re.compile(r"[0-9a-f]{64}")
 _KEYBOX_SAFE_ERRORS = frozenset({
     "attestation_self_test_failed",
     "clear_failed",
+    "daemon_busy",
     "daemon_response_invalid",
     "daemon_unauthorized",
     "daemon_unreachable",
@@ -85,6 +92,8 @@ _KEYBOX_SAFE_ERRORS = frozenset({
     "native_rejected",
     "native_unavailable",
     "response_too_large",
+    "rootd_command_timeout",
+    "rootd_unavailable",
     "state_persist_failed",
     "unsupported_keybox",
 })
@@ -125,7 +134,7 @@ def _keybox_algorithms(value: Any) -> Optional[dict[str, Any]]:
     }
 
 
-def _keybox_public_response(value: Any) -> dict[str, Any]:
+def _keybox_public_response(value: Any, *, check: bool = False) -> dict[str, Any]:
     if not isinstance(value, dict) or not isinstance(value.get("ok"), bool):
         return _keybox_failure("daemon_response_invalid")
     if value["ok"] is not True:
@@ -147,6 +156,21 @@ def _keybox_public_response(value: Any) -> dict[str, Any]:
         "active": value["active"],
         "algorithms": algorithms,
     }
+    if check:
+        configured = result["configured"]
+        low, high = (2, 64) if configured else (0, 0)
+        if (
+            value.keys() != result.keys() | {"checked"}
+            or value.get("checked") is not True
+            or result["ready"] is not True
+            or result["active"] is not configured
+            or algorithms["rsa"] is not configured
+            or algorithms["ecdsa"] is not configured
+            or not low <= algorithms["rsaChainCount"] <= high
+            or not low <= algorithms["ecdsaChainCount"] <= high
+        ):
+            return _keybox_failure("daemon_response_invalid")
+        result["checked"] = True
     error = value.get("error")
     if isinstance(error, str) and error in _KEYBOX_SAFE_ERRORS:
         result["error"] = error
@@ -714,13 +738,38 @@ def wait_for_proxy_check(
         time.sleep(min(max(0.01, poll_interval), remaining))
 
 
+class _DaemonDeadlineReader(io.RawIOBase):
+    def __init__(self, connection: socket.socket, deadline: float):
+        self.connection = connection
+        self.deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("daemon request deadline exceeded")
+        self.connection.settimeout(remaining)
+        return self.connection.recv_into(buffer)
+
+
+class _DeadlineResponseSocket:
+    def __init__(self, connection: socket.socket, deadline: float):
+        self.connection = connection
+        self.deadline = deadline
+
+    def makefile(self, mode: str) -> io.BufferedReader:
+        return io.BufferedReader(_DaemonDeadlineReader(self.connection, self.deadline))
+
+
 class DaemonClient:
     def __init__(
         self,
         context: InstanceContext,
         lease: InstanceLease,
         docker_argv: Sequence[str],
-        timeout: float = 10.0,
+        timeout: Optional[float] = None,
     ):
         if (
             lease.instance_id != context.instance_id
@@ -734,7 +783,8 @@ class DaemonClient:
         if not docker_argv or isinstance(docker_argv, (str, bytes)):
             raise ValueError("docker argv is required")
         self.base = f"http://127.0.0.1:{lease.host_daemon_port}"
-        self.timeout = timeout
+        self._operation_timeout = timeout
+        self.timeout = 10.0 if timeout is None else timeout
         self._context = context
         self._lease = lease
         self._docker_argv = tuple(str(part) for part in docker_argv)
@@ -1042,9 +1092,11 @@ class DaemonClient:
         body: Optional[Any] = None,
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
-        data = None if body is None else json.dumps(body).encode()
-        request_timeout = self.timeout if timeout is None else timeout
+        request_timeout = bounded_timeout(self.timeout if timeout is None else timeout)
         deadline = time.monotonic() + max(0.0, request_timeout)
+        if method == "POST" and path in _ROOT_COMMAND_ROUTES:
+            return self._root_command_request(path, body, deadline)
+        data = None if body is None else json.dumps(body).encode()
         for attempt in range(2):
             headers = {
                 "Content-Type": "application/json",
@@ -1075,6 +1127,8 @@ class DaemonClient:
                     # into memory. (A 401 always raises HTTPError and is handled
                     # below, so there is no 401 success branch.)
                     raw = response.read(PROXY_MAX_RESPONSE_BYTES + 1)
+                    if time.monotonic() >= deadline:
+                        return _proxy_failure("daemon_unreachable")
                     if len(raw) > PROXY_MAX_RESPONSE_BYTES:
                         return _proxy_failure("response_too_large")
                     if not raw:
@@ -1097,6 +1151,8 @@ class DaemonClient:
                     return _proxy_failure("daemon_unauthorized", 401)
                 try:
                     raw = exc.read(PROXY_MAX_RESPONSE_BYTES + 1)
+                except (HTTPException, OSError, ValueError):
+                    return _proxy_failure("daemon_unreachable")
                 finally:
                     exc.close()
                 if len(raw) > PROXY_MAX_RESPONSE_BYTES:
@@ -1109,10 +1165,64 @@ class DaemonClient:
                     _proxy_error_from_response(result),
                     exc.code,
                 )
-            except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            except (HTTPException, OSError, ValueError):
                 self._clear_token()
                 return _proxy_failure("daemon_unreachable")
         return _proxy_failure("daemon_unauthorized")
+
+    def _root_command_request(self, path: str, body: Any, deadline: float) -> dict[str, Any]:
+        payload = json.dumps(body).encode("utf-8")
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            token = self._get_token(force=attempt > 0, timeout=remaining)
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                with socket.create_connection(("127.0.0.1", self._lease.host_daemon_port), remaining) as connection:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    timeout_ms = min(_ROOT_COMMAND_MAX_TIMEOUT_MS, int(remaining * 1000))
+                    if timeout_ms < _ROOT_COMMAND_MIN_TIMEOUT_MS:
+                        return _proxy_failure("rootd_command_timeout")
+                    header = (
+                        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Content-Type: application/json\r\nAccept: application/json\r\n"
+                        f"X-Xenoid-Token: {token or ''}\r\n{_ROOT_COMMAND_TIMEOUT_HEADER}: {timeout_ms}\r\n"
+                        f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+                    ).encode("ascii")
+                    connection.settimeout(remaining)
+                    connection.sendall(header + payload)
+                    with HTTPResponse(_DeadlineResponseSocket(connection, deadline)) as response:
+                        response.begin()
+                        if response.status == 401:
+                            self._clear_token()
+                            if attempt == 0:
+                                continue
+                            return _proxy_failure("daemon_unauthorized", 401)
+                        if response.length is None or response.chunked:
+                            return _proxy_failure("daemon_response_invalid")
+                        if response.length > PROXY_MAX_RESPONSE_BYTES:
+                            return _proxy_failure("response_too_large")
+                        if response.length <= 0:
+                            return _proxy_failure("daemon_response_invalid")
+                        raw = response.read()
+                        if time.monotonic() >= deadline:
+                            break
+                        try:
+                            parsed = json.loads(raw)
+                        except (UnicodeError, json.JSONDecodeError):
+                            return _proxy_failure("daemon_response_invalid")
+                        if response.status != 200:
+                            return _proxy_failure(_proxy_error_from_response(parsed), response.status)
+                        return parsed if isinstance(parsed, dict) else _proxy_failure("daemon_response_invalid")
+            except (HTTPException, OSError, ValueError):
+                self._clear_token()
+                break
+        return _proxy_failure("daemon_unreachable")
 
 
     def _public_json_request(
@@ -1539,17 +1649,20 @@ class DaemonClient:
             timeout=150,
         )
 
-    def keybox_status(self, timeout: Optional[float] = None) -> dict[str, Any]:
+    def keybox_status(
+        self, timeout: Optional[float] = None, *, check: bool = False
+    ) -> dict[str, Any]:
         return _keybox_public_response(
             self.request(
-                "GET",
+                "POST" if check else "GET",
                 "/keybox/status",
                 timeout=(
                     KEYBOX_STATUS_TIMEOUT_SECONDS
                     if timeout is None
                     else timeout
                 ),
-            )
+            ),
+            check=check,
         )
 
     def keybox_source(
@@ -1648,8 +1761,14 @@ class DaemonClient:
     def root_status(self, timeout: Optional[float] = None) -> dict[str, Any]:
         return self.request("GET", "/root/status", timeout=timeout)
 
-    def root_exec(self, command: str) -> dict[str, Any]:
-        return self.request("POST", "/root/exec", {"command": command})
+    def root_exec(
+        self,
+        command: str,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        if timeout is None:
+            timeout = 60.0 if self._operation_timeout is None else self._operation_timeout
+        return self.request("POST", "/root/exec", {"command": command}, timeout=timeout)
 
     def google_identity_status(
         self, timeout: Optional[float] = None
@@ -1713,13 +1832,13 @@ class DaemonClient:
         return self.request("POST", "/frida/start", {"port": port}, timeout=90)
 
     def frida_stop(self) -> dict[str, Any]:
-        return self.request("POST", "/frida/stop", timeout=30)
+        return self.request("POST", "/frida/stop", timeout=120)
 
     def frida_status(self) -> dict[str, Any]:
         return self.request("GET", "/frida/status")
 
     def inspection_status(self, timeout: Optional[float] = None) -> dict[str, Any]:
-        value = self.request("GET", "/inspect/status", timeout=timeout)
+        value = self.request("GET", "/inspect/status", timeout=120 if timeout is None else timeout)
         flags = ("inspectionClean", "processesActive", "artifactsPresent", "caOverlayPresent", "restartRequired")
         if (
             isinstance(value, dict)
@@ -1752,11 +1871,33 @@ class DaemonClient:
     def collect_fingerprint(self) -> dict[str, Any]:
         return self.request("GET", "/fingerprint/collect")
 
-    def apply_fingerprint(self, profile: dict[str, Any], regenerate_unique: bool = True) -> dict[str, Any]:
-        # Full apply fans out to dozens of rootd exec calls (props, overlay re-mount,
-        # ssaid, netctl) — far beyond the 10s default. Give it the same headroom as ota_apply.
-        return self.request("POST", "/fingerprint/apply", {"profile": profile, "regenerateUnique": regenerate_unique}, timeout=120)
+    def apply_fingerprint(
+        self,
+        profile: Mapping[str, Any],
+        regenerate_unique: bool = True,
+        *,
+        validate_only: bool = False,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "profile": dict(profile),
+            "regenerateUnique": False if validate_only else bool(regenerate_unique),
+        }
+        if validate_only:
+            payload["validateOnly"] = True
+        return self.request("POST", "/fingerprint/apply", payload, timeout=timeout)
 
+    def validate_fingerprint(
+        self,
+        profile: Mapping[str, Any],
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        return self.apply_fingerprint(
+            profile,
+            regenerate_unique=False,
+            validate_only=True,
+            timeout=timeout,
+        )
     def set_fingerprint_field(self, field: str, value: Any) -> dict[str, Any]:
         return self.request("POST", "/fingerprint/set", {"field": field, "value": value}, timeout=30)
 
@@ -1937,8 +2078,14 @@ class DaemonClient:
     def automation_jobs(self) -> dict[str, Any]:
         return self.request("GET", "/automation/jobs", timeout=15.0)
 
-    def app_install(self, path: str) -> dict[str, Any]:
-        return self.request("POST", "/app/install", {"path": path}, timeout=120)
+    def app_install(
+        self,
+        path: str,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        if timeout is None:
+            timeout = 120.0 if self._operation_timeout is None else self._operation_timeout
+        return self.request("POST", "/app/install", {"path": path}, timeout=timeout)
 
     def app_uninstall(self, package: str) -> dict[str, Any]:
         return self.request("POST", "/app/uninstall", {"package": package})

@@ -32,6 +32,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "camera_request_cancellation.h"
 #include "camera_source.h"
 #include "camera_buffer.h"
 #include "camera_device.h"
@@ -321,7 +322,7 @@ struct CameraSession::Impl {
         RequestSettings settings;
         std::vector<PendingBuffer> buffers;
         uint64_t cancellationGeneration = 0;
-        bool cancelAll = false;
+        CameraRequestCancellation cancellation;
     };
 
     Impl(const CameraProfile& profileValue,
@@ -439,20 +440,15 @@ struct CameraSession::Impl {
         nextFrameDeadline =
                 deadline + std::chrono::nanoseconds(kNominalFrameDurationNs);
         condition.wait_until(lock, deadline, [&] {
-            return request.cancelAll ||
-                    cancelInFlight.load(std::memory_order_acquire) ||
+            return cancelInFlight.load(std::memory_order_acquire) ||
                     request.cancellationGeneration != cancellationGeneration;
         });
-        return !request.cancelAll &&
-                !cancelInFlight.load(std::memory_order_acquire) &&
+        return !cancelInFlight.load(std::memory_order_acquire) &&
                 request.cancellationGeneration == cancellationGeneration;
     }
 
     void processRequest(PendingRequest& request) {
-        const bool allBuffersCancelled = std::all_of(
-                request.buffers.begin(), request.buffers.end(),
-                [](const PendingBuffer& buffer) { return buffer.cancelled; });
-        if (request.cancelAll || allBuffersCancelled || !waitForFrame(request)) {
+        if (request.cancellation.cancelsRequest(request.buffers) || !waitForFrame(request)) {
             returnRequestError(request);
             return;
         }
@@ -586,9 +582,7 @@ struct CameraSession::Impl {
                 queue.erase(queue.begin());
                 inFlight = true;
                 cancelInFlight.store(
-                        request.cancelAll ||
-                                request.cancellationGeneration !=
-                                        cancellationGeneration,
+                        request.cancellationGeneration != cancellationGeneration,
                         std::memory_order_release);
                 condition.notify_all();
             }
@@ -619,7 +613,7 @@ struct CameraSession::Impl {
                 ++cancellationGeneration;
                 cancelInFlight.store(true, std::memory_order_release);
                 for (auto& request : queue) {
-                    request.cancelAll = true;
+                    request.cancellation.cancelRequest();
                 }
             }
             stopWorker = true;
@@ -780,7 +774,7 @@ ScopedAStatus CameraSession::flush() {
     ++impl_->cancellationGeneration;
     impl_->cancelInFlight.store(true, std::memory_order_release);
     for (auto& request : impl_->queue) {
-        request.cancelAll = true;
+        request.cancellation.cancelRequest();
     }
     impl_->condition.notify_all();
     submissionLock.unlock();
@@ -943,7 +937,7 @@ ScopedAStatus CameraSession::processCaptureRequest(
         Impl::PendingRequest request;
         request.frameNumber = parcel.frameNumber;
         request.cancellationGeneration = requestGeneration;
-        request.cancelAll = cancelBatch;
+        if (cancelBatch) request.cancellation.cancelRequest();
         std::string error;
         CameraMetadata fmqSettings;
         const CameraMetadata* settings = &parcel.settings;
@@ -959,11 +953,20 @@ ScopedAStatus CameraSession::processCaptureRequest(
             }
             settings = &fmqSettings;
         }
+        bool settingsRejected = false;
         if (!parseRequestSettings(
                     impl_->profile, *settings,
                     nextSettings ? &*nextSettings : nullptr,
                     &request.settings, &error)) {
-            return halError(Status::ILLEGAL_ARGUMENT, error);
+            if (settings->metadata.empty() && !nextSettings) {
+                return halError(Status::ILLEGAL_ARGUMENT, error);
+            }
+            __android_log_print(
+                    ANDROID_LOG_WARN, "camera-provider",
+                    "rejecting request %d with ERROR_REQUEST: %s",
+                    parcel.frameNumber, error.c_str());
+            request.cancellation.cancelRequest();
+            settingsRejected = true;
         }
         request.buffers.reserve(parcel.outputBuffers.size());
         for (size_t index = 0; index < parcel.outputBuffers.size(); ++index) {
@@ -994,7 +997,9 @@ ScopedAStatus CameraSession::processCaptureRequest(
             request.buffers.push_back(std::move(pendingBuffer));
         }
 
-        nextSettings = request.settings;
+        if (!settingsRejected) {
+            nextSettings = request.settings;
+        }
         nextFrameNumber = parcel.frameNumber;
         pendingRequests.push_back(std::move(request));
     }
@@ -1023,19 +1028,7 @@ ScopedAStatus CameraSession::signalStreamFlush(
         return ScopedAStatus::ok();
     }
     for (auto& request : impl_->queue) {
-        for (auto& buffer : request.buffers) {
-            for (const int32_t streamId : streamIds) {
-                if (buffer.stream.id == streamId) {
-                    buffer.cancelled = true;
-                    break;
-                }
-            }
-        }
-        request.cancelAll = std::all_of(
-                request.buffers.begin(), request.buffers.end(),
-                [](const Impl::PendingBuffer& buffer) {
-                    return buffer.cancelled;
-                });
+        request.cancellation.flushStreams(request.buffers, streamIds);
     }
     impl_->condition.notify_all();
     return ScopedAStatus::ok();

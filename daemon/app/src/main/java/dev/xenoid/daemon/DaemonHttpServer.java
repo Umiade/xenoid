@@ -32,7 +32,7 @@ final class DaemonHttpServer implements Closeable {
     interface Router {
         boolean authorized(String path, String controlToken, String agentToken);
         int bodyLimit(String method, String path);
-        Response dispatch(String method, String path, String body);
+        Response dispatch(String method, String path, String body, int rootBudgetMs);
         void stream(Socket client, String body) throws IOException;
         void input(Socket client) throws IOException;
     }
@@ -62,6 +62,7 @@ final class DaemonHttpServer implements Closeable {
     private static final int MAX_HEADER_BYTES = 32768;
     private static final long HEADER_READ_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(5);
     private static final long SOURCE_READ_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(15);
+    private static final long KEYBOX_CHECK_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(20);
     private final ServerSocket listener;
     private final Router router;
     private final ThreadPoolExecutor fastPool = pool(16, 64, "xenoid-http");
@@ -141,6 +142,7 @@ final class DaemonHttpServer implements Closeable {
         String method;
         String path;
         String body;
+        long rootDeadline;
 
         Client(Socket socket) { this.socket = socket; }
 
@@ -194,6 +196,13 @@ final class DaemonHttpServer implements Closeable {
         }
         String method = parts[0];
         String path = parts[1];
+        boolean keyboxCheck = "POST".equals(method) && "/keybox/status".equals(path);
+        if (keyboxCheck) {
+            client.rootDeadline = client.headerDeadline - HEADER_READ_TIMEOUT_NS
+                    + KEYBOX_CHECK_TIMEOUT_NS;
+        }
+        boolean timedRootRoute = "POST".equals(method)
+                && ("/root/exec".equals(path) || "/app/install".equals(path));
         int contentLength = 0;
         boolean sawContentLength = false;
         String controlToken = null;
@@ -226,6 +235,15 @@ final class DaemonHttpServer implements Closeable {
             } else if ("x-xenoid-agent-token".equals(name)) {
                 if (agentToken != null || value.length() > 128) throw new HttpFailure();
                 agentToken = value;
+            } else if (timedRootRoute && "x-xenoid-timeout-ms".equals(name)) {
+                if (client.rootDeadline != 0) throw new HttpFailure();
+                int timeout = parseContentLength(value);
+                if (timeout < RootHelper.MIN_TIMEOUT_MS || timeout > RootHelper.MAX_TIMEOUT_MS) {
+                    throw new HttpFailure();
+                }
+                // Include the elapsed header/body admission and dispatch queue time.
+                client.rootDeadline = client.headerDeadline - HEADER_READ_TIMEOUT_NS
+                        + TimeUnit.MILLISECONDS.toNanos(timeout);
             } else if ("transfer-encoding".equals(name)) {
                 throw new HttpFailure();
             }
@@ -243,6 +261,7 @@ final class DaemonHttpServer implements Closeable {
         }
         timed.deadline = System.nanoTime() + ("/proxy/source".equals(path)
                 ? SOURCE_READ_TIMEOUT_NS : HEADER_READ_TIMEOUT_NS);
+        if (client.rootDeadline != 0) timed.deadline = Math.min(timed.deadline, client.rootDeadline);
         byte[] bytes = new byte[contentLength];
         String body;
         try {
@@ -291,7 +310,7 @@ final class DaemonHttpServer implements Closeable {
                 return false;
             }
         }
-        if (longOperation(path)) {
+        if (keyboxCheck || longOperation(path)) {
             try {
                 longOpPool.execute(client);
                 return true;
@@ -315,7 +334,11 @@ final class DaemonHttpServer implements Closeable {
         }
         Response response;
         try {
-            response = router.dispatch(client.method, client.path, client.body);
+            int rootBudgetMs = client.rootDeadline == 0 ? RootHelper.DEFAULT_EXEC_TIMEOUT_MS
+                    : (int) TimeUnit.NANOSECONDS.toMillis(client.rootDeadline - System.nanoTime());
+            response = rootBudgetMs < RootHelper.MIN_TIMEOUT_MS
+                    ? failure(504, "errorCode", "rootd_command_timeout")
+                    : router.dispatch(client.method, client.path, client.body, rootBudgetMs);
         } catch (JsonRequest.InvalidRequest invalid) {
             response = failure(400, "error", "invalid_request");
         }

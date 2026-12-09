@@ -18,7 +18,7 @@ A successful `up` means the runtime, daemon, device profile, protection, storage
 - Idempotent, resumable convergence with content-addressed artifacts and runtime images.
 - Coherent Pixel 6 Pro (`raven`) identity across framework, property, HAL, procfs, sysfs, filesystem, cellular, and raw-syscall surfaces.
 - Configurable guest/DRM graphics, CPU/memory/PID limits, and app-scoped Mali-G78 GLES/Vulkan query identity.
-- Dynamic Tensor telemetry, touch-coupled IMU, audio/GNSS/fingerprint HALs, and Camera2 autofocus/FULL support.
+- Dynamic Tensor telemetry, touch-coupled IMU, audio/GNSS/fingerprint HALs, and Camera2 autofocus/LIMITED support.
 - On-device H.264/Opus streaming with an authenticated zero-dependency Web Console, low-latency input, and selector automation.
 - Crash-safe data snapshots/clones, transactional signed OTA, and bounded multi-instance fleet orchestration.
 - App/logcat/JDWP debugging, host network conditioning, CI instrumentation, zero-footprint PCAP, reversible system CA, and opt-in Frida sessions with verified cleanup.

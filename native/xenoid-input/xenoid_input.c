@@ -39,6 +39,7 @@
 #include <sys/un.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "xenoid_touch_impulse.h"
 #include <math.h>
@@ -79,6 +80,7 @@ struct touch_slot {
 static struct touch_slot g_slots[MAX_TOUCH_SLOTS];
 static int g_next_tracking = 1;
 static char g_key_event_node[PATH_MAX];
+static char g_key_sysname[64];
 
 static const int g_supported_keys[] = {
     KEY_POWER, KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_BACK,
@@ -460,6 +462,9 @@ static int create_device(void) {
         close(fd);
         return -1;
     }
+#ifdef UI_SET_PHYS
+    (void)ioctl(fd, UI_SET_PHYS, "i2c/sec_touchscreen/input0");
+#endif
 
     struct uinput_setup usetup;
     memset(&usetup, 0, sizeof(usetup));
@@ -515,6 +520,9 @@ static int create_key_device(void) {
             return -1;
         }
     }
+#ifdef UI_SET_PHYS
+    (void)ioctl(fd, UI_SET_PHYS, "gpio-keys/input0");
+#endif
     struct uinput_setup usetup;
     memset(&usetup, 0, sizeof(usetup));
     usetup.id.bustype = BUS_HOST;
@@ -533,12 +541,20 @@ static int create_key_device(void) {
 #define INPUT_GROUP_ID 1004
 
 static char g_event_node[PATH_MAX];
+static char g_sysname[64];
 
-static int publish_event_node_to(int fd, char *node_out, size_t node_size) {
+static int publish_event_node_to(int fd, char *node_out, size_t node_size,
+                                  char *sysname_out, size_t sysname_size) {
     char sysname[64];
     memset(sysname, 0, sizeof(sysname));
     if (ioctl(fd, UI_GET_SYSNAME(sizeof(sysname)), sysname) < 0) {
         perror("UI_GET_SYSNAME");
+        return -1;
+    }
+    const char *digits = sysname + 5;
+    if (strncmp(sysname, "input", 5) || !*digits ||
+        digits[strspn(digits, "0123456789")] || strlen(sysname) >= sysname_size) {
+        errno = EINVAL;
         return -1;
     }
 
@@ -553,7 +569,8 @@ static int publish_event_node_to(int fd, char *node_out, size_t node_size) {
     char event_name[64] = {0};
     struct dirent *entry;
     while ((entry = readdir(dir)) != NULL) {
-        if (!strncmp(entry->d_name, "event", 5) && entry->d_name[5] >= '0' && entry->d_name[5] <= '9') {
+        if (!strncmp(entry->d_name, "event", 5) && entry->d_name[5] &&
+            !entry->d_name[5 + strspn(entry->d_name + 5, "0123456789")]) {
             snprintf(event_name, sizeof(event_name), "%s", entry->d_name);
             break;
         }
@@ -573,7 +590,8 @@ static int publish_event_node_to(int fd, char *node_out, size_t node_size) {
     }
     unsigned int major_number = 0;
     unsigned int minor_number = 0;
-    int parsed = sscanf(dev_text, "%u:%u", &major_number, &minor_number);
+    char extra;
+    int parsed = sscanf(dev_text, "%u:%u %c", &major_number, &minor_number, &extra);
     free(dev_text);
     if (parsed != 2) {
         fprintf(stderr, "invalid input device number\n");
@@ -625,11 +643,12 @@ static int publish_event_node_to(int fd, char *node_out, size_t node_size) {
         node_out[0] = 0;
         return -1;
     }
+    snprintf(sysname_out, sysname_size, "%s", sysname);
     return 0;
 }
 
 static int publish_event_node(int fd) {
-    return publish_event_node_to(fd, g_event_node, sizeof(g_event_node));
+    return publish_event_node_to(fd, g_event_node, sizeof(g_event_node), g_sysname, sizeof(g_sysname));
 }
 
 static void unpublish_event_node_path(char *node_path) {
@@ -641,6 +660,48 @@ static void unpublish_event_node_path(char *node_path) {
 
 static void unpublish_event_node(void) {
     unpublish_event_node_path(g_event_node);
+}
+static const char *event_basename(const char *path) {
+    if (!path || !path[0]) return NULL;
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static void publish_active_input_events(void) {
+    const char *dir = "/mnt/vendor/persist_staging";
+    const char *tmp = "/mnt/vendor/persist_staging/.input_events.tmp";
+    const char *dst = "/mnt/vendor/persist_staging/input_events";
+    (void)mkdir("/mnt", 0755);
+    (void)mkdir("/mnt/vendor", 0755);
+    (void)mkdir(dir, 0700);
+    (void)chmod(dir, 0700);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        char buf[256];
+        const char *touch = event_basename(g_event_node);
+        const char *keys = event_basename(g_key_event_node);
+        int n = snprintf(buf, sizeof(buf), "%s%s%s%s%s%s%s%s",
+                         touch ? touch : "", touch ? " " : "", touch ? g_sysname : "", touch ? "\n" : "",
+                         keys ? keys : "", keys ? " " : "", keys ? g_key_sysname : "", keys ? "\n" : "");
+        if (n > 0 && (size_t)n < sizeof(buf)) {
+            (void)write(fd, buf, (size_t)n);
+        }
+        close(fd);
+        (void)chmod(tmp, 0600);
+        if (rename(tmp, dst) != 0) unlink(tmp);
+    }
+    if (access("/mnt/vendor/persist_staging/overlay.d/proc_bus_input_devices", F_OK) == 0
+            && access("/system/bin/xenoid-overlay-helper", X_OK) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            execl("/system/bin/xenoid-overlay-helper", "xenoid-overlay-helper",
+                  "refresh-input", (char *)NULL);
+            _exit(127);
+        } else if (pid > 0) {
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        }
+    }
 }
 
 static void destroy_device(int fd) {
@@ -1320,10 +1381,12 @@ static int reload_input_device(int *input_fd, FILE *out) {
     int replacement = create_device();
     if (replacement < 0 || publish_event_node(replacement) < 0) {
         if (replacement >= 0) destroy_device(replacement);
+        publish_active_input_events();
         fprintf(out, "{\"ok\":false,\"error\":\"input device reload failed\"}\n");
         return 2;
     }
     *input_fd = replacement;
+    publish_active_input_events();
     return status(out);
 }
 
@@ -1425,10 +1488,12 @@ static int run_service(void) {
     }
     reset_slots();
     int key_fd = create_key_device();
-    if (key_fd >= 0 && publish_event_node_to(key_fd, g_key_event_node, sizeof(g_key_event_node)) < 0) {
+    if (key_fd >= 0 && publish_event_node_to(key_fd, g_key_event_node, sizeof(g_key_event_node),
+                                            g_key_sysname, sizeof(g_key_sysname)) < 0) {
         destroy_device(key_fd);
         key_fd = -1;
     }
+    publish_active_input_events();
 
     struct stat st;
     if (lstat(INPUT_SOCKET_PATH, &st) == 0) {
@@ -1606,6 +1671,7 @@ static int run_service(void) {
     unlink(INPUT_SOCKET_PATH);
     unpublish_event_node();
     unpublish_event_node_path(g_key_event_node);
+    publish_active_input_events();
     destroy_device(key_fd);
     destroy_device(input_fd);
     return g_stop_service ? 0 : 2;

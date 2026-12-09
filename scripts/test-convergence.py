@@ -3245,18 +3245,31 @@ def owned_runtime_envelope_storage_errors() -> None:
 
 @case("imageProtectionRequiresDigestBoundLiveProducerProof")
 def image_protection_live_producer_proof() -> None:
-    shared = {"ok": True, "expectedDigest": PROTECTION_DIGEST, "currentDigest": PROTECTION_DIGEST,
-              "kernel": {"ok": True, "loaded": True}}
+    shared = {
+        "ok": True,
+        "expectedDigest": PROTECTION_DIGEST,
+        "currentDigest": PROTECTION_DIGEST,
+        "kernel": {"ok": True, "loaded": True},
+        "ebpf": {
+            "ok": True,
+            "loaded": True,
+            "attach": "lsm",
+            "schema": "dev.xenoid.ebpf-deployment/v2",
+        },
+    }
     manager = SimpleNamespace(docker_exec=lambda *_args, **_kwargs: {"ok": True}, shared_protection_status=lambda: shared)
     require(RuntimeManager.image_protection_status(manager)["ok"], "valid live producer proof rejected")
     for bad in (
-        {**shared, "currentDigest": "f" * 64}, {**shared, "ok": False},
+        {**shared, "currentDigest": "f" * 64},
+        {**shared, "ok": False},
         {**shared, "kernel": {"ok": True, "loaded": False}},
+        {**shared, "ebpf": {**shared["ebpf"], "loaded": False}},
+        {**shared, "ebpf": {**shared["ebpf"], "attach": "kprobe"}},
+        {**shared, "ebpf": {**shared["ebpf"], "schema": "dev.xenoid.ebpf-deployment/v1"}},
     ):
         manager.shared_protection_status = lambda bad=bad: bad
         result = RuntimeManager.image_protection_status(manager)
         require(not result["ok"] and not result["sharedProtection"]["ok"], "missing producer identity was accepted")
-
 
 @case("inspectionCleanupPreservesCustomAndSiblingScripts")
 def inspection_cleanup_preserves_scripts() -> None:
@@ -3333,6 +3346,84 @@ def prepare_location_replacement_handles_resumed_armed_and_stopped_epoch() -> No
             f"resumed armed epoch should skip replacement prep, got: {res_new}",
         )
         require(not started_calls, "resumed container was needlessly started")
+
+
+@case("reconcileIdentityResumesExactPersistedEffectiveCandidateWithoutRotation")
+def reconcile_identity_resumes_exact_persisted_effective_candidate_without_rotation() -> None:
+    from xenoid.config import initialize_instance
+    from xenoid.device_identity import DeviceIdentityStore, stage_instance_profile_apply
+
+    with tempfile.TemporaryDirectory(prefix="xenoid-identity-resume-") as raw:
+        root = Path(raw)
+        project_root = root / "project"
+        state_home = root / "state-home"
+        (project_root / "src" / "xenoid").mkdir(parents=True)
+        state_home.mkdir(parents=True)
+        context, _, lease = initialize_instance(
+            "resume-check",
+            project_root=project_root,
+            state_home=state_home,
+        )
+        store = DeviceIdentityStore(context)
+        store.initialize()
+        _, boot = store.prepare_epoch(OLD_CONTAINER)
+        initial = store.mark_applied(boot["containerEpoch"])
+
+        canonical = json.loads(
+            (ROOT / "examples" / "fingerprints" / "pixel-raven-android13.json").read_text(encoding="utf-8")
+        )
+        candidate = {**canonical, "display": {**canonical["display"], "densityDpi": 420}}
+
+        applied_profiles: list[dict[str, Any]] = []
+        accept = False
+
+        class _ResumeClient:
+            def profile_helper_dump(self) -> dict[str, Any]:
+                raise AssertionError("up tried to read a guest profile before using the durable host candidate")
+
+            def validate_fingerprint(self, profile: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True, "validated": True}
+
+            def apply_fingerprint(self, profile: dict[str, Any], regenerate_unique: bool = True) -> dict[str, Any]:
+                require(not regenerate_unique, "up requested new daemon identities")
+                applied_profiles.append(profile)
+                return {"ok": True, "accepted": accept}
+
+        manager = SimpleNamespace(
+            context=context,
+            lease=lease,
+            _convergence_action_name=RuntimeManager._convergence_action_name,
+            daemon_client=lambda timeout=10.0: _ResumeClient(),
+            location_runtime_container_id=lambda: OLD_CONTAINER,
+            collect_persisted_device_identity=lambda: {},
+            ensure_drm_identity=lambda: {"ok": True},
+            data_sentinel=lambda create=False: {"ok": True},
+        )
+        for rotate in (False, True):
+            accept = False
+            applied_profiles.clear()
+            before = store.load()
+            staged = stage_instance_profile_apply(context, manager, _ResumeClient(), candidate, rotate_stable=rotate)
+            require(staged["ok"] is True, f"explicit profile was not staged: {staged}")
+            pending = store.load()
+            require(pending is not None and pending["pending"]["phase"] == "pending", "profile did not enter pending phase")
+            target = pending["pendingProfile"]
+            require(not applied_profiles and target["display"]["densityDpi"] == 420,
+                    "exact candidate was not durable before the first guest apply")
+            if rotate:
+                require(pending["stable"] != before["stable"], "explicit rotate did not fix new identities")
+            else:
+                require(pending["stable"] == before["stable"] and pending["pending"]["bootId"] == initial["active"]["bootId"],
+                        "keep-unique changed a durable identity")
+            failed = RuntimeManager.reconcile_identity(manager, "converge")
+            require(failed.get("ok") is False and store.load() == pending, "unaccepted guest apply cleared the pending target")
+            accept = True
+            result = RuntimeManager.reconcile_identity(manager, "converge")
+            require(result.get("ok") is True and result.get("rotated") is False, f"identity resume failed: {result}")
+            require(applied_profiles == [target, target], "up did not use the exact candidate on both attempts")
+            after = store.load()
+            require(after["stable"] == pending["stable"] and after["pending"] is None and "pendingProfile" not in after,
+                    "accepted target did not commit exactly once")
 
 
 def main() -> int:

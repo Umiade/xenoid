@@ -49,6 +49,12 @@ Xenoid 的所有重要变更都记录在此。格式遵循
 
 ### 修复
 
+- 多个本地 Colima 引擎并存时，运行时、快照、保护、代理、存储与 preflight
+  的宿主操作不再串到当前 profile；配置的 Docker context 会固定对应的
+  Colima profile，已初始化实例的 `build all` 与 `up` 使用同一引擎 context。
+- zygote seccomp 边界在既有 `getpriority` 之外同时封闭
+  `setpriority(PRIO_USER, …)` 活跃 UID 探测，普通与隔离应用均返回 `ESRCH`，
+  进程及进程组的优先级操作保持可用。
 - 自动化等待任务真正完成并传播动作与脚本失败；删除失败后通过正则执行器
   重放操作的路径，设备端 30 秒超时后停止并释放 WebView。宿主执行通过
   stdin 传递认证凭据，缺少 Node.js 时明确失败，不再把静态计划当作执行结果。

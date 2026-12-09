@@ -1544,6 +1544,7 @@ def call_tool(runtime: MCPRuntime, name: str, args: dict[str, Any]) -> Any:
             client,
             read_json_file(str(args["profilePath"])),
             rotate_stable=bool(args.get("regenerateUnique", True)),
+            apply_request=True,
         ))
     if name == "xenoid_device_generate_frida":
         return text_result(mgr.generate_profile_frida(

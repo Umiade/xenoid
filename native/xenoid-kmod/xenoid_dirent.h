@@ -22,9 +22,13 @@ struct xenoid_dir_context {
 static bool xenoid_dirent_hidden(const char *name, int length)
 {
     static const char *const markers[] = {
-        "magisk", "zygisk", "frida", "xposed", "lsposed", "riru",
-        "xenoid", "redroid", "virtio", "vbox", ".fs64", ".inputd", "persist_staging",
+        "magisk", "zygisk", "frida", "xposed", "lsposed", "riru", "gum-js-loop",
+        "gmain", "gdbus", "vbox", "vmw", "xen",
+        "virtio", "virtio_blk", "virtio_pci", "virtio_net", "virtio_scsi", "virtio_mmio",
+        "xen_blkfront", "xen_netfront", "dmi",
+        "xenoid", "Xenoid", "redroid", ".fs64", ".inputd", "persist_staging",
     };
+    static const char *const block_prefixes[] = { "vda", "vdb", "vdc" };
     unsigned int i;
     int offset;
 
@@ -40,6 +44,9 @@ static bool xenoid_dirent_hidden(const char *name, int length)
             if (!memcmp(name + offset, markers[i], size))
                 return true;
     }
+    for (i = 0; i < sizeof(block_prefixes) / sizeof(block_prefixes[0]); i++)
+        if (length >= 3 && !memcmp(name, block_prefixes[i], 3))
+            return true;
     return false;
 }
 

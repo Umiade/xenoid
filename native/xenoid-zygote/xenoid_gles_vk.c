@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <strings.h>
 #include <unistd.h>
 
@@ -42,11 +43,11 @@ static void (*real_gl_int64)(GLenum, GLint64 *);
 static const char *(*real_egl_string)(EGLDisplay, EGLint);
 static EGLContext (*real_egl_current)(void);
 static __eglMustCastToProperFunctionPointerType (*real_egl_proc)(const char *);
-static VkResult (*real_vk_create)(const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *);
-static void (*real_vk_destroy)(VkInstance, const VkAllocationCallbacks *);
 static void (*real_vk_props)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
 static void (*real_vk_props2)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
 static PFN_vkVoidFunction (*real_vk_instance_proc)(VkInstance, const char *);
+static void (*real_vk_destroy)(VkInstance, const VkAllocationCallbacks *);
+static PFN_vkVoidFunction real_vk_global_proc;
 
 static void *next_symbol(void *handle, const char *name) {
 #ifdef XENOID_GRAPHICS_TEST
@@ -93,23 +94,25 @@ static void resolve_graphics(void) {
   real_egl_string = (const char *(*)(EGLDisplay, EGLint))next_symbol(RTLD_NEXT, "eglQueryString");
   real_egl_current = (EGLContext (*)(void))next_symbol(RTLD_NEXT, "eglGetCurrentContext");
   real_egl_proc = (__eglMustCastToProperFunctionPointerType (*)(const char *))next_symbol(RTLD_NEXT, "eglGetProcAddress");
-  real_vk_create = (VkResult (*)(const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *))next_symbol(RTLD_NEXT, "vkCreateInstance");
-  real_vk_destroy = (void (*)(VkInstance, const VkAllocationCallbacks *))next_symbol(RTLD_NEXT, "vkDestroyInstance");
   real_vk_instance_proc = (PFN_vkVoidFunction (*)(VkInstance, const char *))next_symbol(RTLD_NEXT, "vkGetInstanceProcAddr");
   real_vk_props = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties *))next_symbol(RTLD_NEXT, "vkGetPhysicalDeviceProperties");
   real_vk_props2 = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *))next_symbol(RTLD_NEXT, "vkGetPhysicalDeviceProperties2");
-  if (!real_vk_instance_proc) {
-    void *driver = dlopen("libvk_swiftshader.so", RTLD_NOW | RTLD_LOCAL);
-    if (!driver) driver = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (driver) {
-      real_vk_create = (VkResult (*)(const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *))next_symbol(driver, "vkCreateInstance");
-      real_vk_instance_proc = (PFN_vkVoidFunction (*)(VkInstance, const char *))next_symbol(driver, "vkGetInstanceProcAddr");
+  real_vk_destroy = (void (*)(VkInstance, const VkAllocationCallbacks *))next_symbol(RTLD_NEXT, "vkDestroyInstance");
+  if (!real_vk_instance_proc || !real_vk_props || !real_vk_props2 || !real_vk_destroy) {
+    void *loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (loader) {
+      if (!real_vk_instance_proc)
+        real_vk_instance_proc = (PFN_vkGetInstanceProcAddr)next_symbol(loader, "vkGetInstanceProcAddr");
+      if (!real_vk_props)
+        real_vk_props = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties *))next_symbol(loader, "vkGetPhysicalDeviceProperties");
+      if (!real_vk_props2)
+        real_vk_props2 = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *))next_symbol(loader, "vkGetPhysicalDeviceProperties2");
+      if (!real_vk_destroy)
+        real_vk_destroy = (void (*)(VkInstance, const VkAllocationCallbacks *))next_symbol(loader, "vkDestroyInstance");
     }
   }
-  if (real_vk_instance_proc) {
-    if (!real_vk_props) real_vk_props = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties *))real_vk_instance_proc(VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties");
-    if (!real_vk_props2) real_vk_props2 = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *))real_vk_instance_proc(VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties2");
-  }
+  if (real_vk_instance_proc)
+    real_vk_global_proc = real_vk_instance_proc(VK_NULL_HANDLE, "vkGetInstanceProcAddr");
 }
 
 static void prepare(void) { pthread_once(&graphics_once, resolve_graphics); }
@@ -301,74 +304,142 @@ void vkGetPhysicalDeviceProperties2(VkPhysicalDevice device, VkPhysicalDevicePro
     if (spoof_for_caller(caller)) normalize_properties2(properties);
   }
 }
-void vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice device, VkPhysicalDeviceProperties2 *properties) {
-  const void *caller = __builtin_return_address(0);
-  prepare();
-  if (real_vk_props2 && properties) {
-    real_vk_props2(device, properties);
-    if (spoof_for_caller(caller)) normalize_properties2(properties);
-  }
-}
-VkResult vkCreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator, VkInstance *instance) {
-  prepare();
-  return real_vk_create ? real_vk_create(info, allocator, instance) : VK_ERROR_INITIALIZATION_FAILED;
-}
 
-#define INSTANCE_SLOTS 8
-struct instance_slot {
-  VkInstance instance;
-  void (*props)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
-  void (*props2)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
-  void (*khr)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
+/* Static RX trampoline pools keyed by unique real function pointer (not by
+   VkInstance), paired with a dynamically grown (instance, slot) ref table.
+   On real Android libvulkan.so, all instances share at most 3 internal loader
+   targets; even synthetic multi-ICD/layer drivers with up to 128 distinct
+   concurrent targets are wrapped without any RWX pages or fixed instance cap.
+   If every distinct-target slot is simultaneously live, fall back to real
+   rather than returning NULL. */
+#define VK_PROPS_SLOTS 128
+#define VK_DESTROY_SLOTS 8
+#define VK_KIND_PROPS 1
+#define VK_KIND_PROPS2 2
+#define VK_KIND_DESTROY 3
+
+struct vk_props_slot {
+  void (*target)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
+  uint32_t refs;
 };
-static struct instance_slot slots[INSTANCE_SLOTS];
-static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
+struct vk_props2_slot {
+  void (*target)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
+  uint32_t refs;
+};
+struct vk_destroy_slot {
+  void (*target)(VkInstance, const VkAllocationCallbacks *);
+  uint32_t refs;
+};
+struct vk_inst_binding {
+  VkInstance instance;
+  uint8_t kind;
+  uint16_t slot;
+};
 
-#define SLOT_FUNCTIONS(N) \
-static void slot_props_##N(VkPhysicalDevice d, VkPhysicalDeviceProperties *p) { \
-  const void *caller = __builtin_return_address(0); \
-  if (slots[N].props && p) { slots[N].props(d, p); if (spoof_for_caller(caller)) normalize_properties(p); } \
-} \
-static void slot_props2_##N(VkPhysicalDevice d, VkPhysicalDeviceProperties2 *p) { \
-  const void *caller = __builtin_return_address(0); \
-  if (slots[N].props2 && p) { slots[N].props2(d, p); if (spoof_for_caller(caller)) normalize_properties2(p); } \
-} \
-static void slot_khr_##N(VkPhysicalDevice d, VkPhysicalDeviceProperties2 *p) { \
-  const void *caller = __builtin_return_address(0); \
-  if (slots[N].khr && p) { slots[N].khr(d, p); if (spoof_for_caller(caller)) normalize_properties2(p); } \
-}
-SLOT_FUNCTIONS(0) SLOT_FUNCTIONS(1) SLOT_FUNCTIONS(2) SLOT_FUNCTIONS(3)
-SLOT_FUNCTIONS(4) SLOT_FUNCTIONS(5) SLOT_FUNCTIONS(6) SLOT_FUNCTIONS(7)
-#undef SLOT_FUNCTIONS
+static struct vk_props_slot vk_props_slots[VK_PROPS_SLOTS];
+static struct vk_props2_slot vk_props2_slots[VK_PROPS_SLOTS];
+static struct vk_destroy_slot vk_destroy_slots[VK_DESTROY_SLOTS];
+static struct vk_inst_binding *vk_bindings;
+static size_t vk_binding_count;
+static size_t vk_binding_cap;
+static pthread_mutex_t vk_slot_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static PFN_vkVoidFunction instance_dispatch(VkInstance instance, const char *name) {
-  if (!real_vk_instance_proc) return NULL;
-  PFN_vkVoidFunction real = real_vk_instance_proc(instance, name);
-  if (!real) return NULL;
-  pthread_mutex_lock(&slot_lock);
-  int slot = -1;
-  for (int index = 0; index < INSTANCE_SLOTS; index++) {
-    if (slots[index].instance == instance) { slot = index; break; }
-  }
-  if (slot < 0) {
-    for (int index = 0; index < INSTANCE_SLOTS; index++) {
-      if (!slots[index].instance) { slot = index; slots[index].instance = instance; break; }
+static void release_instance_bindings(VkInstance instance) {
+  if (!instance) return;
+  pthread_mutex_lock(&vk_slot_lock);
+  size_t i = 0;
+  while (i < vk_binding_count) {
+    if (vk_bindings[i].instance == instance) {
+      uint8_t kind = vk_bindings[i].kind;
+      uint16_t slot = vk_bindings[i].slot;
+      if (kind == VK_KIND_PROPS && slot < VK_PROPS_SLOTS && vk_props_slots[slot].refs > 0)
+        vk_props_slots[slot].refs--;
+      else if (kind == VK_KIND_PROPS2 && slot < VK_PROPS_SLOTS && vk_props2_slots[slot].refs > 0)
+        vk_props2_slots[slot].refs--;
+      else if (kind == VK_KIND_DESTROY && slot < VK_DESTROY_SLOTS && vk_destroy_slots[slot].refs > 0)
+        vk_destroy_slots[slot].refs--;
+      vk_bindings[i] = vk_bindings[--vk_binding_count];
+    } else {
+      i++;
     }
   }
-  if (slot < 0) { pthread_mutex_unlock(&slot_lock); return NULL; }
-  PFN_vkVoidFunction result = NULL;
-#define SELECT_SLOT(N) else if (slot == N) { \
-  if (!strcmp(name, "vkGetPhysicalDeviceProperties")) { slots[N].props = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties *))real; result = (PFN_vkVoidFunction)slot_props_##N; } \
-  else if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) { slots[N].props2 = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *))real; result = (PFN_vkVoidFunction)slot_props2_##N; } \
-  else { slots[N].khr = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *))real; result = (PFN_vkVoidFunction)slot_khr_##N; } \
+  pthread_mutex_unlock(&vk_slot_lock);
 }
-  if (slot < 0) { }
-  SELECT_SLOT(0) SELECT_SLOT(1) SELECT_SLOT(2) SELECT_SLOT(3)
-  SELECT_SLOT(4) SELECT_SLOT(5) SELECT_SLOT(6) SELECT_SLOT(7)
-#undef SELECT_SLOT
-  pthread_mutex_unlock(&slot_lock);
-  return result;
+
+static int record_instance_binding_locked(VkInstance instance, uint8_t kind, uint16_t slot) {
+  if (!instance) return 0;
+  for (size_t i = 0; i < vk_binding_count; i++) {
+    if (vk_bindings[i].instance == instance && vk_bindings[i].kind == kind
+        && vk_bindings[i].slot == slot) {
+      return 0;
+    }
+  }
+  if (vk_binding_count == vk_binding_cap) {
+    size_t next_cap = vk_binding_cap ? vk_binding_cap * 2 : 32;
+    struct vk_inst_binding *grown = (struct vk_inst_binding *)realloc(
+        vk_bindings, next_cap * sizeof(*vk_bindings));
+    if (!grown) return -1;
+    vk_bindings = grown;
+    vk_binding_cap = next_cap;
+  }
+  vk_bindings[vk_binding_count++] = (struct vk_inst_binding){instance, kind, slot};
+  return 1;
 }
+
+#define VK_DO_16(M, BASE, P) \
+  M(BASE+0, P##0)   M(BASE+1, P##1)   M(BASE+2, P##2)   M(BASE+3, P##3) \
+  M(BASE+4, P##4)   M(BASE+5, P##5)   M(BASE+6, P##6)   M(BASE+7, P##7) \
+  M(BASE+8, P##8)   M(BASE+9, P##9)   M(BASE+10, P##a)  M(BASE+11, P##b) \
+  M(BASE+12, P##c)  M(BASE+13, P##d)  M(BASE+14, P##e)  M(BASE+15, P##f)
+#define VK_DO_128(M) \
+  VK_DO_16(M, 0, x0_)   VK_DO_16(M, 16, x1_)  VK_DO_16(M, 32, x2_)  VK_DO_16(M, 48, x3_) \
+  VK_DO_16(M, 64, x4_)  VK_DO_16(M, 80, x5_)  VK_DO_16(M, 96, x6_)  VK_DO_16(M, 112, x7_)
+#define VK_DO_8(M) M(0, 0) M(1, 1) M(2, 2) M(3, 3) M(4, 4) M(5, 5) M(6, 6) M(7, 7)
+#define VK_SLOT_FN_PROPS(IDX, TAG) \
+  static void vk_props_tramp_##TAG(VkPhysicalDevice d, VkPhysicalDeviceProperties *p) { \
+    const void *caller = __builtin_return_address(0); \
+    void (*fn)(VkPhysicalDevice, VkPhysicalDeviceProperties *) = __atomic_load_n(&vk_props_slots[IDX].target, __ATOMIC_ACQUIRE); \
+    if (fn && p) { fn(d, p); if (spoof_for_caller(caller)) normalize_properties(p); } \
+  }
+#define VK_SLOT_FN_PROPS2(IDX, TAG) \
+  static void vk_props2_tramp_##TAG(VkPhysicalDevice d, VkPhysicalDeviceProperties2 *p) { \
+    const void *caller = __builtin_return_address(0); \
+    void (*fn)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *) = __atomic_load_n(&vk_props2_slots[IDX].target, __ATOMIC_ACQUIRE); \
+    if (fn && p) { fn(d, p); if (spoof_for_caller(caller)) normalize_properties2(p); } \
+  }
+#define VK_SLOT_FN_DESTROY(IDX, TAG) \
+  static void vk_destroy_tramp_##TAG(VkInstance inst, const VkAllocationCallbacks *alloc) { \
+    void (*fn)(VkInstance, const VkAllocationCallbacks *) = __atomic_load_n(&vk_destroy_slots[IDX].target, __ATOMIC_ACQUIRE); \
+    if (fn) fn(inst, alloc); \
+    release_instance_bindings(inst); \
+  }
+#define VK_SLOT_PTR_PROPS(IDX, TAG) vk_props_tramp_##TAG,
+#define VK_SLOT_PTR_PROPS2(IDX, TAG) vk_props2_tramp_##TAG,
+#define VK_SLOT_PTR_DESTROY(IDX, TAG) vk_destroy_tramp_##TAG,
+
+VK_DO_128(VK_SLOT_FN_PROPS)
+VK_DO_128(VK_SLOT_FN_PROPS2)
+VK_DO_8(VK_SLOT_FN_DESTROY)
+
+static void (*const vk_props_tramps[VK_PROPS_SLOTS])(VkPhysicalDevice, VkPhysicalDeviceProperties *) = {
+  VK_DO_128(VK_SLOT_PTR_PROPS)
+};
+static void (*const vk_props2_tramps[VK_PROPS_SLOTS])(VkPhysicalDevice, VkPhysicalDeviceProperties2 *) = {
+  VK_DO_128(VK_SLOT_PTR_PROPS2)
+};
+static void (*const vk_destroy_tramps[VK_DESTROY_SLOTS])(VkInstance, const VkAllocationCallbacks *) = {
+  VK_DO_8(VK_SLOT_PTR_DESTROY)
+};
+
+#undef VK_SLOT_PTR_DESTROY
+#undef VK_SLOT_PTR_PROPS2
+#undef VK_SLOT_PTR_PROPS
+#undef VK_SLOT_FN_DESTROY
+#undef VK_SLOT_FN_PROPS2
+#undef VK_SLOT_FN_PROPS
+#undef VK_DO_8
+#undef VK_DO_128
+#undef VK_DO_16
 
 void vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *allocator) {
   prepare();
@@ -377,31 +448,103 @@ void vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *allocat
     PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)real_vk_instance_proc(instance, "vkDestroyInstance");
     if (destroy) destroy(instance, allocator);
   }
-  pthread_mutex_lock(&slot_lock);
-  for (int index = 0; index < INSTANCE_SLOTS; index++) {
-    if (slots[index].instance == instance) {
-      slots[index].instance = VK_NULL_HANDLE;
-      slots[index].props = NULL;
-      slots[index].props2 = NULL;
-      slots[index].khr = NULL;
-    }
+  release_instance_bindings(instance);
+}
+
+static PFN_vkVoidFunction wrap_vk_props_slot(VkInstance instance, PFN_vkVoidFunction real) {
+  void (*target)(VkPhysicalDevice, VkPhysicalDeviceProperties *) =
+      (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties *))real;
+  pthread_mutex_lock(&vk_slot_lock);
+  int slot = -1;
+  int free_empty = -1;
+  int free_zero = -1;
+  for (int i = 0; i < VK_PROPS_SLOTS; i++) {
+    if (vk_props_slots[i].target == target) { slot = i; break; }
+    if (!vk_props_slots[i].target && free_empty < 0) free_empty = i;
+    if (vk_props_slots[i].refs == 0 && free_zero < 0) free_zero = i;
   }
-  pthread_mutex_unlock(&slot_lock);
+  if (slot < 0) slot = free_empty >= 0 ? free_empty : free_zero;
+  if (slot < 0) { pthread_mutex_unlock(&vk_slot_lock); return real; }
+  __atomic_store_n(&vk_props_slots[slot].target, target, __ATOMIC_RELEASE);
+  int added = record_instance_binding_locked(instance, VK_KIND_PROPS, (uint16_t)slot);
+  if (added > 0) vk_props_slots[slot].refs++;
+  pthread_mutex_unlock(&vk_slot_lock);
+  return (PFN_vkVoidFunction)vk_props_tramps[slot];
+}
+
+static PFN_vkVoidFunction wrap_vk_props2_slot(VkInstance instance, PFN_vkVoidFunction real) {
+  void (*target)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *) =
+      (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *))real;
+  pthread_mutex_lock(&vk_slot_lock);
+  int slot = -1;
+  int free_empty = -1;
+  int free_zero = -1;
+  for (int i = 0; i < VK_PROPS_SLOTS; i++) {
+    if (vk_props2_slots[i].target == target) { slot = i; break; }
+    if (!vk_props2_slots[i].target && free_empty < 0) free_empty = i;
+    if (vk_props2_slots[i].refs == 0 && free_zero < 0) free_zero = i;
+  }
+  if (slot < 0) slot = free_empty >= 0 ? free_empty : free_zero;
+  if (slot < 0) { pthread_mutex_unlock(&vk_slot_lock); return real; }
+  __atomic_store_n(&vk_props2_slots[slot].target, target, __ATOMIC_RELEASE);
+  int added = record_instance_binding_locked(instance, VK_KIND_PROPS2, (uint16_t)slot);
+  if (added > 0) vk_props2_slots[slot].refs++;
+  pthread_mutex_unlock(&vk_slot_lock);
+  return (PFN_vkVoidFunction)vk_props2_tramps[slot];
+}
+
+static PFN_vkVoidFunction wrap_vk_destroy_slot(VkInstance instance, PFN_vkVoidFunction real) {
+  if (real == (PFN_vkVoidFunction)real_vk_destroy) return (PFN_vkVoidFunction)vkDestroyInstance;
+  void (*target)(VkInstance, const VkAllocationCallbacks *) =
+      (void (*)(VkInstance, const VkAllocationCallbacks *))real;
+  pthread_mutex_lock(&vk_slot_lock);
+  int slot = -1;
+  int free_empty = -1;
+  int free_zero = -1;
+  for (int i = 0; i < VK_DESTROY_SLOTS; i++) {
+    if (vk_destroy_slots[i].target == target) { slot = i; break; }
+    if (!vk_destroy_slots[i].target && free_empty < 0) free_empty = i;
+    if (vk_destroy_slots[i].refs == 0 && free_zero < 0) free_zero = i;
+  }
+  if (slot < 0) slot = free_empty >= 0 ? free_empty : free_zero;
+  if (slot < 0) { pthread_mutex_unlock(&vk_slot_lock); return real; }
+  __atomic_store_n(&vk_destroy_slots[slot].target, target, __ATOMIC_RELEASE);
+  int added = record_instance_binding_locked(instance, VK_KIND_DESTROY, (uint16_t)slot);
+  if (added > 0) vk_destroy_slots[slot].refs++;
+  pthread_mutex_unlock(&vk_slot_lock);
+  return (PFN_vkVoidFunction)vk_destroy_tramps[slot];
+}
+
+static PFN_vkVoidFunction wrap_vk_proc(VkInstance instance, const char *name, PFN_vkVoidFunction real) {
+  if (!real) return NULL;
+  if (!strcmp(name, "vkGetPhysicalDeviceProperties")) {
+    if (real == (PFN_vkVoidFunction)real_vk_props)
+      return (PFN_vkVoidFunction)vkGetPhysicalDeviceProperties;
+    return wrap_vk_props_slot(instance, real);
+  }
+  if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) {
+    if (real == (PFN_vkVoidFunction)real_vk_props2)
+      return (PFN_vkVoidFunction)vkGetPhysicalDeviceProperties2;
+    return wrap_vk_props2_slot(instance, real);
+  }
+  if (!strcmp(name, "vkGetPhysicalDeviceProperties2KHR")) {
+    return wrap_vk_props2_slot(instance, real);
+  }
+  if (!strcmp(name, "vkDestroyInstance")) {
+    return wrap_vk_destroy_slot(instance, real);
+  }
+  if ((real == (PFN_vkVoidFunction)real_vk_instance_proc || real == real_vk_global_proc)
+      && !strcmp(name, "vkGetInstanceProcAddr"))
+    return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
+  return real;
 }
 
 PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char *name) {
   const void *caller = __builtin_return_address(0);
   prepare();
   if (!name || !real_vk_instance_proc) return NULL;
-  if (!spoof_for_caller(caller)) return real_vk_instance_proc(instance, name);
-  if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
-  if (!strcmp(name, "vkCreateInstance")) return (PFN_vkVoidFunction)vkCreateInstance;
-  if (!strcmp(name, "vkDestroyInstance")) return (PFN_vkVoidFunction)vkDestroyInstance;
-  if (instance && (!strcmp(name, "vkGetPhysicalDeviceProperties")
-      || !strcmp(name, "vkGetPhysicalDeviceProperties2")
-      || !strcmp(name, "vkGetPhysicalDeviceProperties2KHR")))
-    return instance_dispatch(instance, name);
-  return real_vk_instance_proc(instance, name);
+  PFN_vkVoidFunction real = real_vk_instance_proc(instance, name);
+  return spoof_for_caller(caller) ? wrap_vk_proc(instance, name, real) : real;
 }
 
 __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *name) {
@@ -430,7 +573,7 @@ static int is_graphics_symbol(const char *name) {
       || !strcmp(name, "vkGetInstanceProcAddr")
       || !strcmp(name, "vkGetPhysicalDeviceProperties")
       || !strcmp(name, "vkGetPhysicalDeviceProperties2")
-      || !strcmp(name, "vkGetPhysicalDeviceProperties2KHR");
+      || !strcmp(name, "vkDestroyInstance");
 }
 
 void *XENOID_PUBLIC_DLSYM(void *handle, const char *name) {
@@ -466,11 +609,7 @@ void *XENOID_PUBLIC_DLSYM(void *handle, const char *name) {
   if (!strcmp(name, "glGetInteger64v") && actual == (void *)real_gl_int64) return (void *)glGetInteger64v;
   if (!strcmp(name, "eglQueryString") && actual == (void *)real_egl_string) return (void *)eglQueryString;
   if (!strcmp(name, "eglGetProcAddress") && actual == (void *)real_egl_proc) return (void *)eglGetProcAddress;
-  if (!strcmp(name, "vkGetInstanceProcAddr")) return (void *)vkGetInstanceProcAddr;
-  if (!strcmp(name, "vkGetPhysicalDeviceProperties")) return (void *)vkGetPhysicalDeviceProperties;
-  if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) return (void *)vkGetPhysicalDeviceProperties2;
-  if (global_lookup && !strcmp(name, "vkGetPhysicalDeviceProperties2KHR")) return (void *)vkGetPhysicalDeviceProperties2KHR;
-  return actual;
+  return (void *)wrap_vk_proc(VK_NULL_HANDLE, name, (PFN_vkVoidFunction)actual);
 #undef XENOID_FORWARD_DLSYM
 }
 

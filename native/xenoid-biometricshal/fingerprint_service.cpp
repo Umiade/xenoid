@@ -189,7 +189,7 @@ public:
         props.commonProps.sensorStrength = common::SensorStrength::STRONG;
         props.commonProps.maxEnrollmentsPerUser = 4;
         auto& component = props.commonProps.componentInfo.emplace_back();
-        component.componentId = "virtual-fingerprint";
+        component.componentId = "fingerprintSensor";
         component.softwareVersion = "2";
         props.sensorType = fp::FingerprintSensorType::UNDER_DISPLAY_OPTICAL;
         props.sensorLocations.push_back({0, 720, 2436, 105, ""});

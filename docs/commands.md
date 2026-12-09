@@ -100,7 +100,7 @@ blocked instead of working. It is persisted in the desired state like
 - `./xenoid device generate-frida [--out PATH] [--keep-unique] PROFILE` — generate a Frida script for a profile without applying it.
 - `./xenoid device generate-service-frida [--out PATH] [--keep-unique] PROFILE` — generate the service-side Frida script for a profile.
 - `./xenoid device keybox set FILE` — import a trusted-local KeyMint keybox.
-- `./xenoid device keybox status` — show KeyMint keybox state.
+- `./xenoid device keybox status [--check]` — show KeyMint keybox state; `--check` performs a fresh bounded configuration ACK using only the persisted desired state, without exporting, clearing, or replacing credentials.
 - `./xenoid device keybox clear` — clear the configured keybox.
 - `./xenoid device regenerate [--dry-run] [--google-identity-mode offline-seeded|online-checkin]` — first fail-closed checks that the current checkout and live runtime already converge without mutation, then rotates every per-device uniqueness factor (IDs, SIM, boot, storage, DRM `deviceUniqueId`, per-app SSAID, GAID/GSF, Bluetooth address) in place across one soft reboot; the container is never recreated. Default `offline-seeded` derives a fresh GSF ID offline with microG check-in disabled (`cloudMessaging=unsupported`); `online-checkin` triggers a fresh server-assigned GSF ID over the configured network/proxy and keeps `googleIdentityMode=provider-managed` with FCM active. Run `./xenoid up` first when preflight reports `device_regeneration_runtime_not_converged`.
 
@@ -141,7 +141,7 @@ Frida is never part of normal production startup. After any instrumentation sess
 
 - `./xenoid app list [--third-party | --system]` — list installed Android packages (excluding the control daemon) with UID and version metadata.
 - `./xenoid app info PACKAGE` — inspect permissions, activities, data directory, targetSdk, and signing certificate SHA-256.
-- `./xenoid app install PATH [--no-replace] [--grant-permissions]` — install an APK through the daemon using a random staging path cleaned up in `finally`.
+- `./xenoid app install PATH [--split PATH ...] [--no-replace] [--grant-permissions]` — install one APK, or atomically install a base APK with its API-compatible, same-signer splits, through the daemon. Inputs are staged privately and cleaned up in `finally`; commit recovery verifies the complete installed member set.
 - `./xenoid app uninstall PACKAGE [--keep-data]` — uninstall an application.
 - `./xenoid app launch COMPONENT [--wait] [--debug]` — launch an activity component (for example `com.example.app/.MainActivity`).
 - `./xenoid app start PACKAGE` — resolve and launch the default launcher activity of a package.

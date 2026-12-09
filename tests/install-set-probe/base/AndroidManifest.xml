@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.example.installsetprobe"
+    android:versionCode="1"
+    android:versionName="1.0"
+    android:requiredSplitTypes="feature">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="33" />
+    <uses-permission-sdk-23 android:name="android.permission.CAMERA" android:maxSdkVersion="33" />
+    <uses-permission-sdk-23 android:name="android.permission.RECORD_AUDIO" android:maxSdkVersion="32" />
+    <application
+        android:label="InstallSetProbe"
+        android:extractNativeLibs="true">
+        <activity
+            android:name=".ProbeActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

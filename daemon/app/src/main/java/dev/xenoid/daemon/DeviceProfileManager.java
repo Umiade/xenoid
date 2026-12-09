@@ -1,8 +1,10 @@
 package dev.xenoid.daemon;
 
+import android.os.BatteryManager;
 import android.content.Context;
 import android.system.Os;
 import org.json.JSONObject;
+import org.json.JSONException;
 import org.json.JSONArray;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -13,19 +15,86 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 final class DeviceProfileManager {
     private static final SecureRandom RNG = new SecureRandom();
     private static final String IMEI_TAC = "35180461"; // Pixel 6 Pro (G8V0U) Type Allocation Code
+    // Framebuffer minima and WindowManager's 2x limit on the managed 1440x3120 display.
+    private static final int MIN_DISPLAY_WIDTH = 320;
+    private static final int MIN_DISPLAY_HEIGHT = 480;
+    private static final int MAX_DISPLAY_WIDTH = 2 * 1440;
+    private static final int MAX_DISPLAY_HEIGHT = 2 * 3120;
+    // Android 13 IBatteryPropertiesRegistrar transaction 2 requests an update;
+    // its one-way result is not evidence that Health or BatteryService updated.
     private static final String BATTERY_HEALTH_REFRESH =
-        "stop vendor.health-default >/dev/null 2>&1 || true; "
-        + "start vendor.health-default >/dev/null 2>&1 || true; "
-        + "sleep 1; dumpsys battery reset >/dev/null 2>&1 || true";
+        "/system/bin/service call batteryproperties 2 >/dev/null";
+    private static final int BATTERY_READBACK_TIMEOUT_MS = 5000;
+    private static final String BATTERY_KERNEL_SAMPLE =
+            "cat /sys/class/power_supply/battery/uevent; "
+            + "for charger in ac usb wireless; do printf '%s=' \"$charger\"; "
+            + "cat /sys/class/power_supply/gs101-\"$charger\"/online; done; ";
+    private static final String BATTERY_READBACK = "set -eu; " + BATTERY_KERNEL_SAMPLE
+            + "for property in " + BatteryManager.BATTERY_PROPERTY_CAPACITY
+            + " " + BatteryManager.BATTERY_PROPERTY_STATUS
+            + " " + BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER
+            + " " + BatteryManager.BATTERY_PROPERTY_CURRENT_NOW + "; do echo ---; "
+            + "/system/bin/service call batteryproperties 1 i32 \"$property\"; done; "
+            + "echo ---; /system/bin/dumpsys -t 1 battery; echo ---; " + BATTERY_KERNEL_SAMPLE;
+    // The successful API 33 getProperty reply contains five 32-bit words:
+    // no exception, return code 0, parcelable present, low and high valueLong.
+    private static final Pattern BATTERY_PROPERTY_REPLY = Pattern.compile(
+            "Result: Parcel\\(\\s*0x00000000: 00000000 00000000 00000001 ([0-9a-f]{8}) +'.{16}'"
+            + "\\s*0x00000010: ([0-9a-f]{8}) +'.{16}'\\s*\\)");
+    private static final Pattern BATTERY_SECTION = Pattern.compile("^---$", Pattern.MULTILINE);
+    private static final List<String> BATTERY_STATUS_TEXT = Arrays.asList(
+            "Unknown", "Charging", "Discharging", "Not charging", "Full");
+    private static final List<String> BATTERY_HEALTH_TEXT = Arrays.asList(
+            "Unknown", "Good", "Overheat", "Dead", "Over voltage", "Unspecified failure", "Cold");
+
+    interface Ops {
+        default Map<String,Object> exec(String command) {
+            return exec(command, RootHelper.DEFAULT_EXEC_TIMEOUT_MS);
+        }
+        Map<String,Object> exec(String command, int timeoutMs);
+        Map<String,Object> inputReload();
+        Map<String,Object> stageEffectiveProfile(Context context, JSONObject profile) throws Exception;
+    }
+
+    private static final Ops DEFAULT_OPS = new Ops() {
+        @Override public Map<String,Object> exec(String command, int timeoutMs) {
+            return RootHelper.exec(command, timeoutMs);
+        }
+        @Override public Map<String,Object> inputReload() {
+            return RootHelper.inputReload();
+        }
+        @Override public Map<String,Object> stageEffectiveProfile(Context context, JSONObject profile)
+                throws Exception {
+            return DeviceProfileManager.stageEffectiveProfile(context, profile);
+        }
+    };
 
     static Map<String,Object> apply(Context context, String rawJson, boolean regenerateUnique) {
+        return apply(context, rawJson, regenerateUnique, false, DEFAULT_OPS);
+    }
+
+    static Map<String,Object> apply(
+            Context context, String rawJson, boolean regenerateUnique, boolean validateOnly) {
+        return apply(context, rawJson, regenerateUnique, validateOnly, DEFAULT_OPS);
+    }
+
+    static Map<String,Object> apply(
+            Context context,
+            String rawJson,
+            boolean regenerateUnique,
+            boolean validateOnly,
+            Ops ops) {
+        Ops effectiveOps = ops != null ? ops : DEFAULT_OPS;
+        boolean effectiveRegenerate = !validateOnly && regenerateUnique;
         Map<String,Object> out = new LinkedHashMap<>();
         List<Object> actions = new ArrayList<>();
-        Map<String,String> generated = regenerateUnique ? generatedUnique() : new LinkedHashMap<String,String>();
         try {
             JSONObject req = new JSONObject(rawJson == null || rawJson.length() == 0 ? "{}" : rawJson);
             JSONObject supplied = req.optJSONObject("profile");
@@ -34,172 +103,146 @@ final class DeviceProfileManager {
             if (!"dev.xenoid.fingerprint/v1".equals(profile.optString("schema", ""))) {
                 throw new IllegalArgumentException("device_profile_schema_invalid");
             }
-            JSONObject battery = profile.optJSONObject("battery");
-            validateBatteryProfile(battery);
-            Map<String,String> hardwareProfileFields = prepareHardwareProfile(profile);
-            JSONObject ids = profile.optJSONObject("ids");
-            if (ids == null) ids = new JSONObject();
-            for (Map.Entry<String,String> entry : generated.entrySet()) {
-                ids.put(entry.getKey(), entry.getValue());
-            }
-            profile.put("ids", ids);
-            JSONObject effectiveUsb = profile.optJSONObject("usb");
-            if (effectiveUsb != null && generated.containsKey("serial")) {
-                effectiveUsb.put("serial", generated.get("serial"));
-            }
-            String androidId = generated.containsKey("android_id") ? generated.get("android_id") : (ids == null ? null : ids.optString("android_id", null));
-            String bootId = generated.containsKey("boot_id") ? generated.get("boot_id") : (ids == null ? null : ids.optString("boot_id", null));
-            if (androidId != null && androidId.length() > 0 && !"REGENERATE".equals(androidId)) {
-                actions.add(applyField("android_id", androidId));
-            } else if (generated.containsKey("android_id")) {
-                actions.add(applyField("android_id", generated.get("android_id")));
-            }
-            if (bootId != null && bootId.length() > 0 && !"REGENERATE".equals(bootId)) {
-                actions.add(applyField("boot_id", bootId));
-            } else if (generated.containsKey("boot_id")) {
-                actions.add(applyField("boot_id", generated.get("boot_id")));
-            }
-            String serial = generated.containsKey("serial") ? generated.get("serial") : (ids == null ? null : ids.optString("serial", null));
-            if (serial != null && serial.length() > 0 && !"REGENERATE".equals(serial)) actions.add(applyField("serial", serial));
-            else if (generated.containsKey("serial")) actions.add(applyField("serial", generated.get("serial")));
-            String imei = generated.containsKey("imei") ? generated.get("imei") : (ids == null ? null : ids.optString("imei", null));
-            if (imei != null && imei.length() > 0 && !"REGENERATE".equals(imei)) actions.add(applyField("imei", imei));
-            else if (generated.containsKey("imei")) actions.add(applyField("imei", generated.get("imei")));
-            String imeisv = generated.containsKey("imeisv") ? generated.get("imeisv") : (ids == null ? null : ids.optString("imeisv", null));
-            if (imeisv != null && imeisv.length() > 0 && !"REGENERATE".equals(imeisv)) actions.add(applyField("imeisv", imeisv));
-            else if (generated.containsKey("imeisv")) actions.add(applyField("imeisv", generated.get("imeisv")));
 
-            JSONObject build = profile.optJSONObject("build");
-            if (build == null) throw new IllegalArgumentException("build_profile_required");
-            String brand = requiredString(build, "brand");
-            String manufacturer = requiredString(build, "manufacturer");
-            String model = requiredString(build, "model");
-            String device = requiredString(build, "device");
-            String product = requiredString(build, "product");
-            String fingerprint = requiredString(build, "fingerprint");
-            String hardwareName = requiredString(build, "hardware");
-            String board = requiredString(build, "board");
-            String platform = requiredString(build, "platform");
-            String socManufacturer = requiredString(build, "soc_manufacturer");
-            String socModel = requiredString(build, "soc_model");
-            String bootloader = requiredString(build, "bootloader");
-            String securityPatch = requiredString(build, "security_patch");
-            String firstApiLevel = requiredString(build, "first_api_level");
-            String sku = requiredString(build, "sku");
-            String buildId = requiredString(build, "id");
-            String incremental = requiredString(build, "incremental");
-            String release = requiredString(build, "release");
-            String sdk = requiredString(build, "sdk");
-            String description = requiredString(build, "description");
-            String tags = requiredString(build, "tags");
-            String type = requiredString(build, "type");
-            String abi = requiredString(build, "abi");
-            String abilist = requiredString(build, "abilist");
-            String abilist32 = build.optString("abilist32", null);
-            String abilist64 = requiredString(build, "abilist64");
-            String bionicArch = requiredString(build, "bionic_arch");
-            String dalvikArm64 = requiredString(build, "dalvik_isa_arm64");
-            String dalvikArm = build.optString("dalvik_isa_arm", null);
-            if (abilist32 == null || dalvikArm == null) {
-                throw new IllegalArgumentException("build_profile_required");
-            }
-
-            Map<String,String> exactProps = new LinkedHashMap<>();
-            exactProps.put("ro.build.fingerprint", fingerprint);
-            exactProps.put("ro.build.id", buildId);
-            exactProps.put("ro.build.display.id", buildId);
-            exactProps.put("ro.build.version.incremental", incremental);
-            exactProps.put("ro.build.version.release", release);
-            exactProps.put("ro.build.version.release_or_codename", release);
-            exactProps.put("ro.build.version.sdk", sdk);
-            exactProps.put("ro.build.version.security_patch", securityPatch);
-            exactProps.put("ro.build.description", description);
-            exactProps.put("ro.build.product", product);
-            exactProps.put("ro.hardware", hardwareName);
-            exactProps.put("ro.boot.hardware", hardwareName);
-            exactProps.put("ro.product.board", board);
-            exactProps.put("ro.board.platform", platform);
-            exactProps.put("ro.soc.manufacturer", socManufacturer);
-            exactProps.put("ro.soc.model", socModel);
-            exactProps.put("ro.bootloader", bootloader);
-            exactProps.put("ro.product.first_api_level", firstApiLevel);
-            exactProps.put("ro.boot.hardware.sku", sku);
-            exactProps.put("ro.hardware.sku", sku);
-            exactProps.put("ro.product.cpu.abi", abi);
-            exactProps.put("ro.bionic.arch", bionicArch);
-            exactProps.put("ro.dalvik.vm.isa.arm64", dalvikArm64);
-            exactProps.put("ro.dalvik.vm.isa.arm", dalvikArm);
-            for (Map.Entry<String,String> entry : exactProps.entrySet()) {
-                actions.add(applyField(entry.getKey(), entry.getValue()));
-            }
-
-            String[] partitions = new String[]{
-                "", "product", "system", "system_ext", "vendor", "odm",
-                "vendor_dlkm", "odm_dlkm", "system_dlkm"
-            };
-            for (String part : partitions) {
-                String productPrefix = part.length() == 0 ? "ro.product" : "ro.product." + part;
-                actions.add(applyField(productPrefix + ".brand", brand));
-                actions.add(applyField(productPrefix + ".manufacturer", manufacturer));
-                actions.add(applyField(productPrefix + ".model", model));
-                actions.add(applyField(productPrefix + ".device", device));
-                actions.add(applyField(productPrefix + ".name", product));
-                String buildPrefix = part.length() == 0 ? "ro.build" : "ro." + part + ".build";
-                actions.add(applyField(buildPrefix + ".fingerprint", fingerprint));
-                actions.add(applyField(buildPrefix + ".id", buildId));
-                actions.add(applyField(buildPrefix + ".version.incremental", incremental));
-                actions.add(applyField(buildPrefix + ".version.release", release));
-                actions.add(applyField(buildPrefix + ".version.release_or_codename", release));
-                actions.add(applyField(buildPrefix + ".version.sdk", sdk));
-                actions.add(applyField(buildPrefix + ".tags", tags));
-                actions.add(applyField(buildPrefix + ".type", type));
-            }
-            for (String prefix : new String[]{
-                    "ro.product.cpu", "ro.product.product.cpu", "ro.system.product.cpu",
-                    "ro.system_ext.product.cpu", "ro.vendor.product.cpu", "ro.odm.product.cpu",
-                    "ro.vendor_dlkm.product.cpu", "ro.odm_dlkm.product.cpu",
-                    "ro.system_dlkm.product.cpu"}) {
-                actions.add(applyField(prefix + ".abilist", abilist));
-                actions.add(applyField(prefix + ".abilist32", abilist32));
-                actions.add(applyField(prefix + ".abilist64", abilist64));
-            }
-            actions.add(applyField("ro.vendor.build.security_patch", securityPatch));
-            actions.add(applyField("dalvik.vm.isa.x86.variant", ""));
-            actions.add(applyField("dalvik.vm.isa.x86_64.variant", ""));
-
-            JSONObject network = profile.optJSONObject("network");
+            /* Stage A: Validate every section completely before mutating any state. */
             JSONObject hardware = profile.optJSONObject("hardware_profile");
-            if (network != null || profile.has("locale") || profile.has("timezone")
+            if (profile.has("network") || profile.has("locale") || profile.has("timezone")
                     || (hardware != null && (hardware.has("mac") || hardware.has("wifi_mac")))) {
                 throw new IllegalArgumentException("location_identity_owned");
             }
+            JSONObject battery = profile.optJSONObject("battery");
+            validateBatteryProfile(battery);
+            Map<String,String> stagedFiles = new LinkedHashMap<>(prepareHardwareProfile(profile));
 
-            JSONObject usb = profile.optJSONObject("usb");
-            if (usb != null) {
-                if (usb.has("serial")) {
-                    String usbSerial = String.valueOf(usb.opt("serial"));
-                    if ("REGENERATE".equals(usbSerial) && generated.containsKey("serial")) usbSerial = generated.get("serial");
-                    if (!"REGENERATE".equals(usbSerial)) actions.add(applyField("serial", usbSerial));
+            JSONObject build = profile.optJSONObject("build");
+            if (build == null) throw new IllegalArgumentException("build_profile_required");
+            requiredString(build, "brand");
+            requiredString(build, "manufacturer");
+            String expectedModel = requiredString(build, "model");
+            requiredString(build, "device");
+            requiredString(build, "product");
+            String expectedFingerprint = requiredString(build, "fingerprint");
+            requiredString(build, "hardware");
+            requiredString(build, "board");
+            requiredString(build, "platform");
+            requiredString(build, "soc_manufacturer");
+            requiredString(build, "soc_model");
+            requiredString(build, "bootloader");
+            requiredString(build, "security_patch");
+            requiredString(build, "first_api_level");
+            requiredString(build, "sku");
+            String expectedBuildId = requiredString(build, "id");
+            requiredString(build, "incremental");
+            requiredString(build, "release");
+            requiredString(build, "sdk");
+            requiredString(build, "description");
+            requiredString(build, "tags");
+            requiredString(build, "type");
+            requiredString(build, "abi");
+            requiredString(build, "abilist");
+            requiredNullableEmptyString(build, "abilist32");
+            requiredString(build, "abilist64");
+            requiredString(build, "bionic_arch");
+            requiredString(build, "dalvik_isa_arm64");
+            requiredNullableEmptyString(build, "dalvik_isa_arm");
+
+            if (!profile.has("display") || profile.isNull("display")) {
+                throw new IllegalArgumentException("display_profile_required");
+            }
+            JSONObject display = profile.optJSONObject("display");
+            if (display == null) {
+                throw new IllegalArgumentException("display_profile_invalid");
+            }
+            long widthVal = requiredLong(display, "width", MIN_DISPLAY_WIDTH, MAX_DISPLAY_WIDTH);
+            long heightVal = requiredLong(display, "height", MIN_DISPLAY_HEIGHT, MAX_DISPLAY_HEIGHT);
+            long densityDpiVal = requiredLong(display, "densityDpi", 72, 2000);
+            long physicalPpiVal = requiredLong(display, "physicalPpi", 1, 2000);
+            long defaultRefreshVal = requiredLong(display, "defaultRefreshRateHz", 60, 120);
+            long peakRefreshVal = requiredLong(display, "peakRefreshRateHz", defaultRefreshVal, 120);
+            if ((defaultRefreshVal != 60 && defaultRefreshVal != 120)
+                    || (peakRefreshVal != 60 && peakRefreshVal != 120)) {
+                throw new IllegalArgumentException("display_refresh_rate_unsupported");
+            }
+            validateDisplayExtras(display);
+            String displayWidth = String.valueOf(widthVal);
+            String displayHeight = String.valueOf(heightVal);
+            String displayDensityDpi = String.valueOf(densityDpiVal);
+            stagedFiles.put("display_width", displayWidth);
+            stagedFiles.put("display_height", displayHeight);
+            stagedFiles.put("display_density_dpi", displayDensityDpi);
+            stagedFiles.put("display_physicalPpi", String.valueOf(physicalPpiVal));
+            stagedFiles.put("display_defaultRefreshRateHz", String.valueOf(defaultRefreshVal));
+            stagedFiles.put("display_peakRefreshRateHz", String.valueOf(peakRefreshVal));
+            stagedFiles.put("input_width", displayWidth);
+            stagedFiles.put("input_height", displayHeight);
+
+            if (!profile.has("input") || profile.isNull("input")) {
+                throw new IllegalArgumentException("input_profile_required");
+            }
+            JSONObject input = profile.optJSONObject("input");
+            if (input == null) throw new IllegalArgumentException("input_profile_invalid");
+            stagedFiles.put("input_name", requiredString(input, "name"));
+            stagedFiles.put("input_busType", String.valueOf(requiredLong(input, "busType", 0, 65535)));
+            stagedFiles.put("input_vendorId", String.valueOf(requiredLong(input, "vendorId", 0, 65535)));
+            stagedFiles.put("input_productId", String.valueOf(requiredLong(input, "productId", 0, 65535)));
+            stagedFiles.put("input_version", String.valueOf(requiredLong(input, "version", 0, 65535)));
+            for (String axis : new String[]{"x", "y", "pressure", "trackingId"}) {
+                JSONObject values = input.optJSONObject(axis);
+                if (values == null) {
+                    throw new IllegalArgumentException("input_axis_required:" + axis);
                 }
-                if (usb.has("manufacturer")) actions.add(applyField("usb.manufacturer", String.valueOf(usb.opt("manufacturer"))));
-                if (usb.has("product")) actions.add(applyField("usb.product", String.valueOf(usb.opt("product"))));
-                if (usb.has("vendor_id")) actions.add(applyField("usb.vendor_id", String.valueOf(usb.opt("vendor_id"))));
-                if (usb.has("product_id")) actions.add(applyField("usb.product_id", String.valueOf(usb.opt("product_id"))));
+                int maximum = "pressure".equals(axis) ? 65535 : 1000000;
+                long axisMin = requiredLong(values, "minimum", 0, maximum - 1);
+                long axisMax = requiredLong(values, "maximum", axisMin + 1, maximum);
+                stagedFiles.put("input_" + axis + "_minimum", String.valueOf(axisMin));
+                stagedFiles.put("input_" + axis + "_maximum", String.valueOf(axisMax));
             }
 
-            battery = profile.optJSONObject("battery");
-            if (battery != null) {
-                Iterator<String> keys = battery.keys();
-                while (keys.hasNext()) {
-                    String key = keys.next();
-                    Map<String,Object> batteryAction = applyField(
-                            "battery." + key, String.valueOf(battery.opt(key)), false);
-                    actions.add(batteryAction);
-                    if (!Boolean.TRUE.equals(batteryAction.get("ok"))) {
-                        throw new IllegalStateException(
-                                "battery_profile_apply_failed:" + key);
+            if (profile.has("ids") && !profile.isNull("ids") && profile.optJSONObject("ids") == null) {
+                throw new IllegalArgumentException("ids_profile_invalid");
+            }
+            JSONObject ids = profile.optJSONObject("ids");
+            if (ids == null) ids = new JSONObject();
+            validateSuppliedIds(ids);
+
+            if (profile.has("usb") && !profile.isNull("usb") && profile.optJSONObject("usb") == null) {
+                throw new IllegalArgumentException("usb_profile_invalid");
+            }
+            JSONObject usb = profile.optJSONObject("usb");
+            if (usb != null) {
+                if (usb.has("serial") && !usb.isNull("serial")) {
+                    String usbSerial = requiredNullableEmptyString(usb, "serial").trim();
+                    if (usbSerial.length() > 0 && !"REGENERATE".equals(usbSerial)
+                            && !usbSerial.matches("[A-Za-z0-9][A-Za-z0-9._-]{5,31}")) {
+                        throw new IllegalArgumentException("serial_invalid");
                     }
                 }
+                for (String usbKey : new String[]{"manufacturer", "product", "vendor_id", "product_id"}) {
+                    if (usb.has(usbKey) && !usb.isNull(usbKey)) {
+                        stagedFiles.put("usb_" + usbKey, requiredNullableEmptyString(usb, usbKey));
+                    }
+                }
+            }
+
+            Map<String,String> persistProps = new LinkedHashMap<>();
+            Map<String,String> batteryKernelParams = new LinkedHashMap<>();
+            Iterator<String> batteryKeys = battery.keys();
+            while (batteryKeys.hasNext()) {
+                String key = batteryKeys.next();
+                String stageKey = "battery_" + key.replace('/', '_').replace('.', '_');
+                if (!stageKey.matches("[A-Za-z0-9._-]+")) {
+                    throw new IllegalArgumentException("profile_stage_key_invalid:" + stageKey);
+                }
+                String value = requiredNullableEmptyString(battery, key);
+                stagedFiles.put(stageKey, value);
+                persistProps.put("persist.xenoid.battery_" + key.replace('.', '_'), value);
+                String param = batteryKernelParameter(key);
+                if (param != null) batteryKernelParams.put(param, value);
+            }
+
+            if (profile.has("thermal") && !profile.isNull("thermal")
+                    && profile.optJSONObject("thermal") == null) {
+                throw new IllegalArgumentException("thermal_profile_invalid");
             }
             JSONObject thermal = profile.optJSONObject("thermal");
             if (thermal != null) {
@@ -207,76 +250,476 @@ final class DeviceProfileManager {
                 while (keys.hasNext()) {
                     String k = keys.next();
                     Object v = thermal.opt(k);
+                    String zone = k.replace("zone", "").replace("thermal_zone", "")
+                            .replaceAll("[^0-9]", "");
+                    if (zone.length() == 0) zone = "0";
                     if (v instanceof JSONObject) {
                         JSONObject z = (JSONObject) v;
-                        if (z.has("temp")) actions.add(applyField("thermal." + k + ".temp", String.valueOf(z.opt("temp"))));
-                        if (z.has("type")) actions.add(applyField("thermal." + k + ".type", String.valueOf(z.opt("type"))));
-                    } else {
-                        actions.add(applyField("thermal." + k, String.valueOf(v)));
+                        if (z.has("temp") && !z.isNull("temp")) {
+                            long tempVal = requiredLong(z, "temp", -100000, 200000);
+                            stagedFiles.put("thermal_zone" + zone + "_temp", String.valueOf(tempVal));
+                        }
+                        if (z.has("type") && !z.isNull("type")) {
+                            stagedFiles.put("thermal_zone" + zone + "_type", requiredString(z, "type"));
+                        }
+                    } else if (v != null && v != JSONObject.NULL) {
+                        long tempVal = requiredLong(thermal, k, -100000, 200000);
+                        stagedFiles.put("thermal_zone" + zone + "_temp", String.valueOf(tempVal));
                     }
                 }
             }
-            JSONObject display = profile.optJSONObject("display");
-            if (display != null) {
-                String width = requiredString(display, "width");
-                String height = requiredString(display, "height");
-                actions.add(applyDisplayMetrics(
-                        width, height, requiredString(display, "densityDpi")));
-                actions.add(applyField("display.physicalPpi", requiredString(display, "physicalPpi")));
-                actions.add(applyField("display.defaultRefreshRateHz",
-                        requiredString(display, "defaultRefreshRateHz")));
-                actions.add(applyField("display.peakRefreshRateHz",
-                        requiredString(display, "peakRefreshRateHz")));
-                actions.add(applyField("input.width", width));
-                actions.add(applyField("input.height", height));
-            }
-            JSONObject input = profile.optJSONObject("input");
-            if (input == null) throw new IllegalArgumentException("input_profile_required");
-            actions.add(applyField("input.name", requiredString(input, "name")));
-            actions.add(applyField("input.busType", requiredString(input, "busType")));
-            actions.add(applyField("input.vendorId", requiredString(input, "vendorId")));
-            actions.add(applyField("input.productId", requiredString(input, "productId")));
-            actions.add(applyField("input.version", requiredString(input, "version")));
-            for (String axis : new String[]{"x", "y", "pressure", "trackingId"}) {
-                JSONObject values = input.optJSONObject(axis);
-                if (values == null) {
-                    throw new IllegalArgumentException("input_axis_required:" + axis);
+
+            for (String stageKey : stagedFiles.keySet()) {
+                if (!stageKey.matches("[A-Za-z0-9._-]+")) {
+                    throw new IllegalArgumentException("profile_stage_key_invalid:" + stageKey);
                 }
-                actions.add(applyField(
-                        "input." + axis + "_minimum", requiredString(values, "minimum")));
-                actions.add(applyField(
-                        "input." + axis + "_maximum", requiredString(values, "maximum")));
+            }
+            int candidateBytes = profile.toString().getBytes(StandardCharsets.UTF_8).length;
+            if (candidateBytes == 0 || candidateBytes > 256 * 1024) {
+                throw new IllegalArgumentException("effective_profile_size_invalid");
             }
 
-            actions.add(stageHardwareProfile(hardwareProfileFields));
+            if (validateOnly) {
+                out.put("ok", true);
+                out.put("validated", true);
+                out.put("valid", true);
+                out.put("validateOnly", true);
+                out.put("regenerateUnique", false);
+                out.put("actions", actions);
+                return out;
+            }
 
-            actions.add(stageEffectiveProfile(context, profile));
-            Map<String,Object> inputReload = RootHelper.inputReload();
+            /* Stage B: Resolve concrete unique IDs into the exact candidate before
+             * any mutation so effective.json captures the exact target state. */
+            Map<String,String> generated = effectiveRegenerate ? generatedUnique() : Collections.emptyMap();
+            for (Map.Entry<String,String> entry : generated.entrySet()) {
+                ids.put(entry.getKey(), entry.getValue());
+            }
+            if (usb != null && generated.containsKey("serial")) {
+                usb.put("serial", generated.get("serial"));
+            }
+            String[] uniqueKeys = new String[]{"android_id", "boot_id", "serial", "imei", "imeisv"};
+            for (String key : uniqueKeys) {
+                String value = ids.optString(key, null);
+                if (value == null || value.length() == 0 || "REGENERATE".equals(value)) {
+                    String existing = readExistingStagedValue(key, effectiveOps);
+                    if (existing != null && existing.length() > 0
+                            && !"REGENERATE".equals(existing)) {
+                        ids.put(key, existing);
+                    }
+                }
+            }
+            profile.put("ids", ids);
+            if (usb != null) {
+                String resolvedSerial = ids.optString("serial", null);
+                if (usb.has("serial") && !usb.isNull("serial")) {
+                    String usbSerial = String.valueOf(usb.opt("serial")).trim();
+                    if (("REGENERATE".equals(usbSerial) || usbSerial.length() == 0)
+                            && resolvedSerial != null && resolvedSerial.length() > 0
+                            && !"REGENERATE".equals(resolvedSerial)) {
+                        usb.put("serial", resolvedSerial);
+                    } else if (!"REGENERATE".equals(usbSerial) && usbSerial.length() > 0) {
+                        ids.put("serial", usbSerial);
+                    }
+                }
+            }
+
+            String androidId = concreteUniqueValue(ids, "android_id");
+            String bootId = concreteUniqueValue(ids, "boot_id");
+            String serial = concreteUniqueValue(ids, "serial");
+            String imei = concreteUniqueValue(ids, "imei");
+            String imeisv = concreteUniqueValue(ids, "imeisv");
+            if (androidId != null) stagedFiles.put("android_id", androidId);
+            if (bootId != null) stagedFiles.put("boot_id", bootId);
+            if (serial != null) stagedFiles.put("serial", serial);
+            if (imei != null) stagedFiles.put("imei", imei);
+            if (imeisv != null) stagedFiles.put("imeisv", imeisv);
+            if (bootId != null) persistProps.put("persist.xenoid.boot_id", bootId);
+            if (imei != null) persistProps.put("persist.xenoid.radio.imei", imei);
+            if (imeisv != null) persistProps.put("persist.xenoid.radio.imeisv", imeisv);
+
+            int finalBytes = profile.toString().getBytes(StandardCharsets.UTF_8).length;
+            if (finalBytes == 0 || finalBytes > 256 * 1024) {
+                throw new IllegalArgumentException("effective_profile_size_invalid");
+            }
+
+            /* Stage C: Durably persist the exact concrete candidate to effective.json
+             * FIRST before any leaf-file, SettingsProvider, prop, kmod, wm, or consumer
+             * mutations so pre-publish failures perform zero partial writes and
+             * post-publish failures resume deterministically via `up`. */
+            Map<String,Object> effectiveStage = effectiveOps.stageEffectiveProfile(context, profile);
+            actions.add(effectiveStage);
+            if (effectiveStage == null || !Boolean.TRUE.equals(effectiveStage.get("ok"))) {
+                throw new IllegalStateException("effective_profile_publish_failed");
+            }
+            actions.add(stageProfileFiles(stagedFiles, effectiveOps));
+            if (androidId != null) {
+                Map<String,Object> aidAction = applySecureAndroidId(androidId, effectiveOps);
+                actions.add(aidAction);
+                if (aidAction == null || !Boolean.TRUE.equals(aidAction.get("ok"))) {
+                    throw new IllegalStateException("android_id_apply_failed");
+                }
+            }
+            actions.add(applyRuntimePropsAndParams(persistProps, batteryKernelParams, effectiveOps));
+            Map<String,Object> wm = applyDisplayWmMetrics(
+                    displayWidth, displayHeight, displayDensityDpi, effectiveOps);
+            actions.add(wm);
+            if (wm == null || !Boolean.TRUE.equals(wm.get("ok"))) {
+                throw new IllegalStateException("display_metrics_apply_failed");
+            }
+
+            StringBuilder propAreaCmd = new StringBuilder("set -eu; ");
+            if (serial != null) {
+                String quotedSerial = RootHelper.shellQuote(serial);
+                propAreaCmd.append("[ -n \"$(getprop ro.serialno)\" ] || setprop ro.serialno ")
+                        .append(quotedSerial).append("; ")
+                        .append("[ -n \"$(getprop ro.boot.serialno)\" ] || setprop ro.boot.serialno ")
+                        .append(quotedSerial).append("; ");
+            }
+            propAreaCmd.append("test -x /system/bin/xenoid-prop-area"
+                    + " && /system/bin/xenoid-prop-area --identity"
+                    + " >/data/local/tmp/xenoid-prop-area.log 2>&1");
+            Map<String,Object> propArea = effectiveOps.exec(propAreaCmd.toString());
+            actions.add(propArea);
+            if (propArea == null || !Boolean.TRUE.equals(propArea.get("ok"))) {
+                throw new IllegalStateException("profile_prop_area_apply_failed");
+            }
+            Map<String,Object> propAreaReadback = verifyPropAreaReadback(
+                    expectedModel, expectedFingerprint, expectedBuildId, serial, effectiveOps);
+            actions.add(propAreaReadback);
+            if (propAreaReadback == null || !Boolean.TRUE.equals(propAreaReadback.get("ok"))) {
+                throw new IllegalStateException("profile_prop_area_readback_failed");
+            }
+
+            Map<String,Object> inputReload = effectiveOps.inputReload();
             actions.add(inputReload);
-            if (!Boolean.TRUE.equals(inputReload.get("ok"))) {
+            if (inputReload == null || !Boolean.TRUE.equals(inputReload.get("ok"))) {
                 throw new IllegalStateException("input_driver_reload_failed");
             }
-            Map<String,Object> overlay = RootHelper.exec(
+
+            Map<String,Object> overlay = effectiveOps.exec(
                     "test -x /system/bin/xenoid-overlay-helper"
                     + " && /system/bin/xenoid-overlay-helper apply"
                     + " >/data/local/tmp/xenoid-overlay.log 2>&1");
             actions.add(overlay);
-            if (!Boolean.TRUE.equals(overlay.get("ok"))) {
+            if (overlay == null || !Boolean.TRUE.equals(overlay.get("ok"))) {
                 throw new IllegalStateException("profile_overlay_apply_failed");
             }
-            actions.add(RootHelper.exec(BATTERY_HEALTH_REFRESH));
+            Map<String,Object> overlayStatus = effectiveOps.exec(
+                    "test -x /system/bin/xenoid-overlay-helper"
+                    + " && /system/bin/xenoid-overlay-helper status-json");
+            actions.add(overlayStatus);
+            if (!isOverlayStatusJsonOk(overlayStatus)) {
+                throw new IllegalStateException("profile_overlay_status_failed");
+            }
+
+            Map<String,Object> batteryHealth = effectiveOps.exec(BATTERY_HEALTH_REFRESH, 1000);
+            actions.add(batteryHealth);
+            if (batteryHealth == null || !Boolean.TRUE.equals(batteryHealth.get("ok"))) {
+                throw new IllegalStateException("battery_health_refresh_failed");
+            }
+            boolean batteryVerified = verifyBatteryHealthReadback(battery, effectiveOps);
+            Map<String,Object> batteryProof = new LinkedHashMap<>();
+            batteryProof.put("operation", "verifyBatteryHealthReadback");
+            batteryProof.put("ok", batteryVerified);
+            actions.add(batteryProof);
+            if (!batteryVerified) {
+                throw new IllegalStateException("battery_health_readback_failed");
+            }
+
             out.put("ok", true);
             out.put("accepted", true);
-            out.put("regenerateUnique", regenerateUnique);
+            out.put("regenerateUnique", effectiveRegenerate);
             out.put("generated", generated);
             out.put("actions", actions);
-            out.put("note", "Applied mutable settings/properties immediately and staged full profile for native property/sensor/battery overlay modules.");
+            out.put("note", "Validated profile, staged atomically, converged canonical prop-area, reloaded uinput, refreshed overlay and Health telemetry, and verified readback.");
         } catch (Exception e) {
             out.put("ok", false);
-            out.put("error", e.toString());
+            out.put("accepted", false);
+            if (validateOnly) {
+                out.put("validated", false);
+                out.put("regenerateUnique", false);
+            }
+            out.put("error", "profile_field_apply_failed");
+            String detail = safeErrorDetail(e);
+            out.put("errorCode", detail);
+            out.put("detail", detail);
             out.put("actions", actions);
         }
         return out;
+    }
+
+    private static String safeErrorDetail(Exception e) {
+        String message = e != null ? e.getMessage() : null;
+        if (message != null && message.matches("[A-Za-z0-9_.:-]{1,80}")) {
+            return message;
+        }
+        return "profile_field_apply_failed";
+    }
+
+    private static Map<String,Object> verifyPropAreaReadback(
+            String model, String fingerprint, String buildId, String serial, Ops ops) {
+        StringBuilder cmd = new StringBuilder("set -eu; ");
+        cmd.append("[ \"$(getprop ro.product.model)\" = ")
+                .append(RootHelper.shellQuote(model)).append(" ]; ");
+        cmd.append("[ \"$(getprop ro.build.fingerprint)\" = ")
+                .append(RootHelper.shellQuote(fingerprint)).append(" ]; ");
+        cmd.append("[ \"$(getprop ro.build.id)\" = ")
+                .append(RootHelper.shellQuote(buildId)).append(" ]");
+        if (serial != null) {
+            String quotedSerial = RootHelper.shellQuote(serial);
+            cmd.append("; [ \"$(getprop ro.serialno)\" = ")
+                    .append(quotedSerial).append(" ]")
+                    .append("; [ \"$(getprop ro.boot.serialno)\" = ")
+                    .append(quotedSerial).append(" ]");
+        }
+        return ops.exec(cmd.toString());
+    }
+
+    private static boolean verifyBatteryHealthReadback(JSONObject battery, Ops ops)
+            throws JSONException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(BATTERY_READBACK_TIMEOUT_MS);
+        while (true) {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (remainingMs < RootHelper.MIN_TIMEOUT_MS) return false;
+            Map<String,Object> read = ops.exec(BATTERY_READBACK, (int) remainingMs);
+            if (read == null || !Boolean.TRUE.equals(read.get("ok"))
+                    || !(read.get("stdout") instanceof String)
+                    || System.nanoTime() >= deadline) return false;
+            String[] sections = BATTERY_SECTION.split((String) read.get("stdout"), -1);
+            if (sections.length != 7) return false;
+            try {
+                // The telemetry ticker can publish between the Health reads.
+                // Wait for the asynchronous BatteryService callback and compare
+                // both consumers only with a stable kernel sample.
+                if (sections[0].trim().equals(sections[6].trim())
+                        && batteryHealthMatches(battery, sections)) return true;
+            } catch (IllegalArgumentException malformed) {
+                return false;
+            }
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+    }
+
+    private static boolean batteryHealthMatches(JSONObject battery, String[] sections)
+            throws JSONException {
+        Map<String,String> kernel = batteryFields(sections[0], "=");
+        long healthLevel = batteryPropertyValue(sections[1]);
+        long healthStatus = batteryPropertyValue(sections[2]);
+        long healthCounter = batteryPropertyValue(sections[3]);
+        long healthCurrent = batteryPropertyValue(sections[4]);
+        String header = "Current Battery Service state:\n";
+        String dump = sections[5].trim();
+        if (!dump.startsWith(header)) throw new IllegalArgumentException();
+        // BatteryService dumps (UPDATES STOPPED ...) as a separate, non-field
+        // line when a test override is set. Such a dump cannot prove convergence.
+        Map<String,String> consumer = batteryFields(dump.substring(header.length()), ": ");
+
+        int level = Integer.parseInt(kernel.get("POWER_SUPPLY_CAPACITY"));
+        int status = BATTERY_STATUS_TEXT.indexOf(kernel.get("POWER_SUPPLY_STATUS")) + 1;
+        int voltageUv = Integer.parseInt(kernel.get("POWER_SUPPLY_VOLTAGE_NOW"));
+        int temperature = Integer.parseInt(kernel.get("POWER_SUPPLY_TEMP"));
+        int scale = battery.getInt("scale");
+        boolean present = battery.getInt("present") == 1;
+        int health = battery.getInt("health");
+        String technology = battery.getString("technology");
+        long fullUah = battery.getLong("chargeFullUah");
+        boolean ac = batteryOnline(kernel.get("ac"));
+        boolean usb = batteryOnline(kernel.get("usb"));
+        boolean wireless = batteryOnline(kernel.get("wireless"));
+        int plugged = (ac ? BatteryManager.BATTERY_PLUGGED_AC : 0)
+                | (usb ? BatteryManager.BATTERY_PLUGGED_USB : 0)
+                | (wireless ? BatteryManager.BATTERY_PLUGGED_WIRELESS : 0);
+        if (level < 0 || level > scale || status == 0 || voltageUv % 1000 != 0
+                || !"battery".equals(kernel.get("POWER_SUPPLY_NAME"))
+                || !BATTERY_HEALTH_TEXT.get(health - 1).equals(kernel.get("POWER_SUPPLY_HEALTH"))
+                || !(present ? "1" : "0").equals(kernel.get("POWER_SUPPLY_PRESENT"))
+                || !technology.equals(kernel.get("POWER_SUPPLY_TECHNOLOGY"))
+                || !batteryFieldEquals(kernel, "POWER_SUPPLY_CHARGE_FULL", fullUah)
+                || !batteryFieldEquals(kernel, "POWER_SUPPLY_CHARGE_FULL_DESIGN",
+                        battery.getLong("chargeFullDesignUah"))) return false;
+
+        // The overlay's BOOTTIME model changes level, status, charger,
+        // voltage and temperature for active batteries. The profile's values
+        // seed that model; exact equality applies only when it is inactive.
+        int seedStatus = battery.getInt("status");
+        boolean dynamic = present && (seedStatus == BatteryManager.BATTERY_STATUS_CHARGING
+                || seedStatus == BatteryManager.BATTERY_STATUS_DISCHARGING);
+        if (!dynamic && (level != battery.getInt("level") || status != seedStatus
+                || plugged != battery.getInt("plugged") || voltageUv / 1000 != battery.getInt("voltage")
+                || temperature != battery.getInt("temperature"))) return false;
+
+        long counter = fullUah * level / scale;
+        return healthLevel == level && healthStatus == status && healthCounter == counter
+                && batteryFieldEquals(kernel, "POWER_SUPPLY_CHARGE_COUNTER", counter)
+                && batteryFieldEquals(kernel, "POWER_SUPPLY_CURRENT_NOW", healthCurrent)
+                && batteryFieldEquals(consumer, "level", level)
+                && batteryFieldEquals(consumer, "scale", scale)
+                && batteryFieldEquals(consumer, "status", status)
+                && batteryFieldEquals(consumer, "health", health)
+                && batteryFieldEquals(consumer, "voltage", voltageUv / 1000)
+                && batteryFieldEquals(consumer, "temperature", temperature)
+                && batteryFieldEquals(consumer, "Charge counter", counter)
+                && technology.equals(consumer.get("technology"))
+                && Boolean.toString(present).equals(consumer.get("present"))
+                && Boolean.toString(ac).equals(consumer.get("AC powered"))
+                && Boolean.toString(usb).equals(consumer.get("USB powered"))
+                && Boolean.toString(wireless).equals(consumer.get("Wireless powered"));
+    }
+
+    private static Map<String,String> batteryFields(String text, String delimiter) {
+        Map<String,String> fields = new HashMap<>();
+        for (String line : text.trim().split("\n")) {
+            int separator = line.indexOf(delimiter);
+            if (separator <= 0 || fields.put(line.substring(0, separator).trim(),
+                    line.substring(separator + delimiter.length()).trim()) != null) {
+                throw new IllegalArgumentException();
+            }
+        }
+        return fields;
+    }
+
+    private static boolean batteryFieldEquals(Map<String,String> fields, String key, long value) {
+        return Long.toString(value).equals(fields.get(key));
+    }
+
+    private static boolean batteryOnline(String value) {
+        if ("1".equals(value)) return true;
+        if ("0".equals(value)) return false;
+        throw new IllegalArgumentException();
+    }
+
+    private static long batteryPropertyValue(String reply) {
+        Matcher words = BATTERY_PROPERTY_REPLY.matcher(reply.trim());
+        if (!words.matches()) throw new IllegalArgumentException();
+        return Long.parseLong(words.group(1), 16) | (Long.parseLong(words.group(2), 16) << 32);
+    }
+
+    private static boolean isOverlayStatusJsonOk(Map<String,Object> status) {
+        if (status == null || !Boolean.TRUE.equals(status.get("ok"))) {
+            return false;
+        }
+        Object rawStdout = status.get("stdout");
+        if (rawStdout == null) return false;
+        String text = String.valueOf(rawStdout).trim();
+        if (text.isEmpty()) return false;
+        try {
+            JSONObject parsed = new JSONObject(text);
+            return parsed.optBoolean("ok", false)
+                    && parsed.optInt("expectedCount", 0) > 0
+                    && parsed.optInt("missingCount", 1) == 0
+                    && parsed.optInt("duplicateCount", 1) == 0;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static Map<String,Object> applyDisplayWmMetrics(
+            String width, String height, String densityDpi, Ops ops) {
+        Map<String,Object> out = new LinkedHashMap<>();
+        out.put("field", "display.metrics");
+        out.put("value", width + "x" + height + "@" + densityDpi);
+        Map<String,Object> execRes = ops.exec(displayWmCommand(width, height, densityDpi));
+        List<Object> wmActions = new ArrayList<>();
+        wmActions.add(execRes);
+        out.put("actions", wmActions);
+        boolean ok = execRes != null && Boolean.TRUE.equals(execRes.get("ok"));
+        out.put("ok", ok);
+        out.put("applied", ok);
+        return out;
+    }
+
+    private static String displayWmCommand(String width, String height, String densityDpi) {
+        String size = RootHelper.shellQuote(width + "x" + height);
+        String density = RootHelper.shellQuote(densityDpi);
+        return "wm size " + size + " && wm density " + density
+                + " && actual_size=$(wm size | tail -n 1) && [ \"${actual_size##* }\" = " + size + " ]"
+                + " && actual_density=$(wm density | tail -n 1) && [ \"${actual_density##* }\" = " + density + " ]";
+    }
+
+    private static String concreteUniqueValue(JSONObject ids, String key) {
+        String value = ids.optString(key, null);
+        if (value == null || value.length() == 0 || "REGENERATE".equals(value)) {
+            return null;
+        }
+        return value;
+    }
+
+    private static String readExistingStagedValue(String key, Ops ops) {
+        Map<String,Object> read = ops.exec(
+                "cat /data/local/tmp/xenoid-profile/" + key + " 2>/dev/null || true");
+        if (read == null || !Boolean.TRUE.equals(read.get("ok"))) return null;
+        Object stdout = read.get("stdout");
+        if (stdout == null) return null;
+        String value = String.valueOf(stdout).trim();
+        return value.isEmpty() ? null : value;
+    }
+
+    private static Map<String,Object> applySecureAndroidId(String value, Ops ops) {
+        return ops.exec(
+                "v=" + RootHelper.shellQuote(value) + "; i=0; "
+                + "while [ $i -lt 3 ]; do settings put secure android_id \"$v\"; "
+                + "cur=$(settings get secure android_id 2>/dev/null); "
+                + "[ \"$cur\" = \"$v\" ] && exit 0; i=$((i+1)); sleep 1; done; "
+                + "echo android_id_readback_mismatch >&2; exit 1");
+    }
+
+    private static Map<String,Object> applyRuntimePropsAndParams(
+            Map<String,String> persistProps,
+            Map<String,String> batteryKernelParams,
+            Ops ops) throws Exception {
+        List<Object> writes = new ArrayList<>();
+        String base = "set -eu;";
+        StringBuilder command = new StringBuilder(base);
+        for (Map.Entry<String,String> entry : persistProps.entrySet()) {
+            String fragment = " setprop " + RootHelper.shellQuote(entry.getKey())
+                    + " " + RootHelper.shellQuote(entry.getValue()) + ";";
+            if (command.length() + fragment.length() > 700) {
+                Map<String,Object> write = ops.exec(command.toString());
+                writes.add(write);
+                if (write == null || !Boolean.TRUE.equals(write.get("ok"))) {
+                    throw new IllegalStateException("profile_persist_prop_apply_failed");
+                }
+                command.setLength(0);
+                command.append(base);
+            }
+            command.append(fragment);
+        }
+        for (Map.Entry<String,String> entry : batteryKernelParams.entrySet()) {
+            String path = "/sys/module/xenoid_kmod/parameters/" + entry.getKey();
+            String fragment = " (test ! -e " + RootHelper.shellQuote(path)
+                    + " || printf %s " + RootHelper.shellQuote(entry.getValue() + "\n")
+                    + " > " + RootHelper.shellQuote(path) + ");";
+            if (command.length() + fragment.length() > 700) {
+                Map<String,Object> write = ops.exec(command.toString());
+                writes.add(write);
+                if (write == null || !Boolean.TRUE.equals(write.get("ok"))) {
+                    throw new IllegalStateException("battery_profile_apply_failed");
+                }
+                command.setLength(0);
+                command.append(base);
+            }
+            command.append(fragment);
+        }
+        if (command.length() > base.length()) {
+            Map<String,Object> write = ops.exec(command.toString());
+            writes.add(write);
+            if (write == null || !Boolean.TRUE.equals(write.get("ok"))) {
+                throw new IllegalStateException("profile_runtime_params_apply_failed");
+            }
+        }
+        Map<String,Object> action = new LinkedHashMap<>();
+        action.put("ok", true);
+        action.put("operation", "applyRuntimePropsAndParams");
+        action.put("propCount", persistProps.size());
+        action.put("kernelParamCount", batteryKernelParams.size());
+        action.put("writes", writes);
+        return action;
     }
 
     private static Map<String,String> prepareHardwareProfile(JSONObject profile) throws Exception {
@@ -381,19 +824,24 @@ final class DeviceProfileManager {
         return fields;
     }
 
-    private static Map<String,Object> stageHardwareProfile(
-            Map<String,String> fields) throws Exception {
+    private static Map<String,Object> stageProfileFiles(
+            Map<String,String> fields, Ops ops) throws Exception {
         List<Object> writes = new ArrayList<>();
         String base = "set -eu;d=/data/local/tmp/xenoid-profile;mkdir -p \"$d\";";
         StringBuilder command = new StringBuilder(base);
         for (Map.Entry<String,String> entry : fields.entrySet()) {
+            String name = entry.getKey();
+            if (!name.matches("[A-Za-z0-9._-]+")) {
+                throw new IllegalArgumentException("profile_stage_key_invalid:" + name);
+            }
             String fragment = "printf %s " + RootHelper.shellQuote(entry.getValue() + "\n")
-                    + " > \"$d/" + entry.getKey() + "\";";
+                    + " > \"$d/." + name + ".tmp\" && mv -f \"$d/." + name + ".tmp\" \"$d/"
+                    + name + "\";";
             if (command.length() + fragment.length() > 700) {
-                Map<String,Object> write = RootHelper.exec(command.toString());
+                Map<String,Object> write = ops.exec(command.toString());
                 writes.add(write);
-                if (!Boolean.TRUE.equals(write.get("ok"))) {
-                    throw new IllegalStateException("hardware_profile_stage_failed");
+                if (write == null || !Boolean.TRUE.equals(write.get("ok"))) {
+                    throw new IllegalStateException("profile_files_stage_failed");
                 }
                 command.setLength(0);
                 command.append(base);
@@ -401,15 +849,15 @@ final class DeviceProfileManager {
             command.append(fragment);
         }
         if (command.length() > base.length()) {
-            Map<String,Object> write = RootHelper.exec(command.toString());
+            Map<String,Object> write = ops.exec(command.toString());
             writes.add(write);
-            if (!Boolean.TRUE.equals(write.get("ok"))) {
-                throw new IllegalStateException("hardware_profile_stage_failed");
+            if (write == null || !Boolean.TRUE.equals(write.get("ok"))) {
+                throw new IllegalStateException("profile_files_stage_failed");
             }
         }
         Map<String,Object> action = new LinkedHashMap<>();
         action.put("ok", true);
-        action.put("operation", "stageHardwareProfile");
+        action.put("operation", "stageProfileFiles");
         action.put("fieldCount", fields.size());
         action.put("writes", writes);
         return action;
@@ -469,11 +917,112 @@ final class DeviceProfileManager {
         if (raw == null || raw == JSONObject.NULL) {
             throw new IllegalArgumentException("profile_field_required:" + key);
         }
+        if (raw instanceof JSONObject || raw instanceof JSONArray) {
+            throw new IllegalArgumentException("profile_field_invalid:" + key);
+        }
         String value = String.valueOf(raw);
         if (value.length() == 0) {
             throw new IllegalArgumentException("profile_field_required:" + key);
         }
+        if (value.indexOf('\0') >= 0 || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
+            throw new IllegalArgumentException("profile_field_invalid:" + key);
+        }
         return value;
+    }
+
+    private static String requiredNullableEmptyString(JSONObject object, String key) {
+        if (!object.has(key) || object.isNull(key)) {
+            throw new IllegalArgumentException("profile_field_required:" + key);
+        }
+        Object raw = object.opt(key);
+        if (raw == null || raw == JSONObject.NULL || raw instanceof JSONObject || raw instanceof JSONArray) {
+            throw new IllegalArgumentException("profile_field_invalid:" + key);
+        }
+        String value = String.valueOf(raw);
+        if (value.indexOf('\0') >= 0 || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
+            throw new IllegalArgumentException("profile_field_invalid:" + key);
+        }
+        return value;
+    }
+
+    private static void validateDisplayExtras(JSONObject display) {
+        if (display.has("supportedRefreshRatesHz") && !display.isNull("supportedRefreshRatesHz")) {
+            JSONArray rates = display.optJSONArray("supportedRefreshRatesHz");
+            if (rates == null || rates.length() == 0) {
+                throw new IllegalArgumentException("display_profile_invalid");
+            }
+            for (int i = 0; i < rates.length(); i++) {
+                Object item = rates.opt(i);
+                if (!(item instanceof Number)) {
+                    throw new IllegalArgumentException("display_profile_invalid");
+                }
+                double rate = ((Number) item).doubleValue();
+                if (!Double.isFinite(rate) || rate < 1.0 || rate > 1000.0) {
+                    throw new IllegalArgumentException("display_profile_invalid");
+                }
+            }
+        }
+        if (display.has("modes") && !display.isNull("modes")) {
+            JSONArray modes = display.optJSONArray("modes");
+            if (modes == null || modes.length() == 0) {
+                throw new IllegalArgumentException("display_profile_invalid");
+            }
+            for (int i = 0; i < modes.length(); i++) {
+                JSONObject mode = modes.optJSONObject(i);
+                if (mode == null) {
+                    throw new IllegalArgumentException("display_profile_invalid");
+                }
+                requiredLong(mode, "id", 1, 10000);
+                requiredLong(mode, "width", 64, 16384);
+                requiredLong(mode, "height", 64, 16384);
+                Object rr = mode.opt("refreshRateHz");
+                if (!(rr instanceof Number)) {
+                    throw new IllegalArgumentException("display_profile_invalid");
+                }
+                double rate = ((Number) rr).doubleValue();
+                if (!Double.isFinite(rate) || rate < 1.0 || rate > 1000.0) {
+                    throw new IllegalArgumentException("display_profile_invalid");
+                }
+            }
+        }
+    }
+
+    private static void validateSuppliedIds(JSONObject ids) {
+        if (ids.has("serial") && !ids.isNull("serial")) {
+            String candidateSerial = requiredNullableEmptyString(ids, "serial").trim();
+            if (candidateSerial.length() > 0 && !"REGENERATE".equals(candidateSerial)
+                    && !candidateSerial.matches("[A-Za-z0-9][A-Za-z0-9._-]{5,31}")) {
+                throw new IllegalArgumentException("serial_invalid");
+            }
+        }
+        if (ids.has("android_id") && !ids.isNull("android_id")) {
+            String value = requiredNullableEmptyString(ids, "android_id").trim();
+            if (value.length() > 0 && !"REGENERATE".equals(value)
+                    && !value.matches("[0-9a-fA-F]{16}")) {
+                throw new IllegalArgumentException("android_id_invalid");
+            }
+        }
+        if (ids.has("boot_id") && !ids.isNull("boot_id")) {
+            String value = requiredNullableEmptyString(ids, "boot_id").trim();
+            if (value.length() > 0 && !"REGENERATE".equals(value)
+                    && !value.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}")) {
+                throw new IllegalArgumentException("boot_id_invalid");
+            }
+        }
+        if (ids.has("imei") && !ids.isNull("imei")) {
+            String value = requiredNullableEmptyString(ids, "imei").trim();
+            if (value.length() > 0 && !"REGENERATE".equals(value)
+                    && !value.matches("[0-9]{15}")) {
+                throw new IllegalArgumentException("imei_invalid");
+            }
+        }
+        if (ids.has("imeisv") && !ids.isNull("imeisv")) {
+            String value = requiredNullableEmptyString(ids, "imeisv").trim();
+            if (value.length() > 0 && !"REGENERATE".equals(value)
+                    && !value.matches("[0-9]{2}")) {
+                throw new IllegalArgumentException("imeisv_invalid");
+            }
+        }
     }
 
     private static boolean requiredBoolean(JSONObject object, String key) {
@@ -489,8 +1038,11 @@ final class DeviceProfileManager {
         if (raw == null || raw == JSONObject.NULL) {
             throw new IllegalArgumentException("profile_field_required:" + key);
         }
+        if (raw instanceof Boolean || raw instanceof JSONObject || raw instanceof JSONArray) {
+            throw new IllegalArgumentException("profile_field_invalid:" + key);
+        }
         String text = String.valueOf(raw);
-        if (!text.matches("-?[0-9]+")) {
+        if (!text.matches("-?(?:0|[1-9][0-9]*)")) {
             throw new IllegalArgumentException("profile_field_invalid:" + key);
         }
         try {
@@ -569,8 +1121,7 @@ final class DeviceProfileManager {
                 + " > /data/local/tmp/xenoid-profile/display_height && "
                 + "printf %s " + RootHelper.shellQuote(densityDpi + "\n")
                 + " > /data/local/tmp/xenoid-profile/display_density_dpi && "
-                + "wm size " + RootHelper.shellQuote(width + "x" + height)
-                + " && wm density " + RootHelper.shellQuote(densityDpi)));
+                + displayWmCommand(width, height, densityDpi)));
         out.put("actions", actions);
         boolean ok = true;
         for (Object action : actions) {
@@ -624,9 +1175,9 @@ final class DeviceProfileManager {
             return out;
         }
         try {
-            String width = requiredString(display, "width");
-            String height = requiredString(display, "height");
-            String densityDpi = requiredString(display, "densityDpi");
+            String width = String.valueOf(requiredLong(display, "width", MIN_DISPLAY_WIDTH, MAX_DISPLAY_WIDTH));
+            String height = String.valueOf(requiredLong(display, "height", MIN_DISPLAY_HEIGHT, MAX_DISPLAY_HEIGHT));
+            String densityDpi = String.valueOf(requiredLong(display, "densityDpi", 72, 2000));
             Map<String,Object> applied = applyDisplayMetrics(width, height, densityDpi);
             out.put("ok", applied.get("ok"));
             out.put("applied", applied.get("ok"));
@@ -730,7 +1281,9 @@ final class DeviceProfileManager {
             actions.add(RootHelper.exec(
                     "settings --user 0 put secure bluetooth_address "
                     + RootHelper.shellQuote(address)
-                    + " && settings --user 0 put secure bluetooth_addr_valid 1"));
+                    + " && settings --user 0 put secure bluetooth_addr_valid 1"
+                    + " && settings --user 0 put global bluetooth_on 0"
+                    + " && settings --user 0 put global ble_scan_always_enabled 0"));
         } else if ("boot_id".equals(field)) {
             actions.add(RootHelper.exec("setprop persist.xenoid.boot_id " + RootHelper.shellQuote(value)));
             actions.add(RootHelper.exec("mkdir -p /data/local/tmp/xenoid-profile && printf %s " + RootHelper.shellQuote(value + "\n") + " > /data/local/tmp/xenoid-profile/boot_id"));
@@ -746,12 +1299,13 @@ final class DeviceProfileManager {
             if (!serial.matches("[A-Za-z0-9][A-Za-z0-9._-]{5,31}")) {
                 throw new IllegalArgumentException("serial_invalid");
             }
-            actions.add(RootHelper.exec("mkdir -p /data/local/tmp/xenoid-profile && printf %s " + RootHelper.shellQuote(serial + "\n") + " > /data/local/tmp/xenoid-profile/serial"));
-            actions.add(RootHelper.exec("resetprop ro.serialno " + RootHelper.shellQuote(serial) + " 2>/dev/null || setprop ro.serialno " + RootHelper.shellQuote(serial) + " 2>/dev/null || true"));
-            actions.add(RootHelper.exec("resetprop ro.boot.serialno " + RootHelper.shellQuote(serial) + " 2>/dev/null || setprop ro.boot.serialno " + RootHelper.shellQuote(serial) + " 2>/dev/null || true"));
+            actions.add(RootHelper.exec("mkdir -p /data/local/tmp/xenoid-profile && printf %s " + RootHelper.shellQuote(serial + "\n") + " > /data/local/tmp/xenoid-profile/.serial.tmp && mv -f /data/local/tmp/xenoid-profile/.serial.tmp /data/local/tmp/xenoid-profile/serial"));
+            actions.add(RootHelper.exec("set -eu; [ -n \"$(getprop ro.serialno)\" ] || setprop ro.serialno " + RootHelper.shellQuote(serial) + "; [ -n \"$(getprop ro.boot.serialno)\" ] || setprop ro.boot.serialno " + RootHelper.shellQuote(serial) + "; test -x /system/bin/xenoid-prop-area && /system/bin/xenoid-prop-area --identity >/data/local/tmp/xenoid-prop-area.log 2>&1 || true"));
             actions.add(RootHelper.exec("test -x /system/bin/xenoid-overlay-helper && /system/bin/xenoid-overlay-helper apply >/data/local/tmp/xenoid-overlay.log 2>&1 || true"));
-        } else if (field.startsWith("ro.") || field.startsWith("persist.")) {
-            actions.add(RootHelper.exec("resetprop " + RootHelper.shellQuote(field) + " " + RootHelper.shellQuote(value) + " 2>/dev/null || setprop " + RootHelper.shellQuote(field) + " " + RootHelper.shellQuote(value) + " || true"));
+        } else if (field.startsWith("persist.")) {
+            actions.add(RootHelper.exec("setprop " + RootHelper.shellQuote(field) + " " + RootHelper.shellQuote(value)));
+        } else if (field.startsWith("ro.")) {
+            actions.add(RootHelper.exec("test -x /system/bin/xenoid-prop-area && /system/bin/xenoid-prop-area --identity >/data/local/tmp/xenoid-prop-area.log 2>&1"));
         } else if (field.startsWith("usb.")) {
             String key = field.substring("usb.".length()).replace('-', '_');
             String outName = "usb_" + key;

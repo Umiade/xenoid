@@ -101,6 +101,7 @@ def generated_partition_lines(build: dict[str, Any]) -> dict[str, list[str]]:
         f"ro.build.tags={build['tags']}",
         f"ro.build.type={build['type']}",
         f"ro.build.product={build['product']}",
+        f"ro.build.flavor={build['device']}-{build['type']}",
         f"ro.build.description={build['description']}",
         f"ro.bootloader={build['bootloader']}",
         f"ro.product.first_api_level={build['first_api_level']}",

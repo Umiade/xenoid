@@ -1444,7 +1444,8 @@ class ConvergenceExecutor:
             if project_root is not None:
                 from .artifacts import ArtifactBuilder
 
-                artifact_builder = ArtifactBuilder(Path(project_root))
+                docker_env = manager.docker_env() if callable(getattr(manager, "docker_env", None)) else None
+                artifact_builder = ArtifactBuilder(Path(project_root), environment=docker_env)
         self.live_acceptance = live_acceptance
         self.artifact_builder = artifact_builder
         self.planner = ConvergencePlanner(manager, artifact_builder=artifact_builder)

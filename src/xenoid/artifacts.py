@@ -236,7 +236,7 @@ _BASE_ENV = (
     "CARGO_HOME",
     *_ANDROID_ENV,
 )
-_DOCKER_ENV = ("DOCKER_HOST", "DOCKER_CONTEXT", "COLIMA_PROFILE")
+_DOCKER_ENV = ("DOCKER_HOST", "DOCKER_CONTEXT", "COLIMA_PROFILE", "SSH_AUTH_SOCK")
 # scripts/platform-libs.sh pins extracted bytes by SHA-256, so the Docker engine
 # is not a tool identity input; its selection environment is still forwarded for
 # the cold-cache extraction path.
