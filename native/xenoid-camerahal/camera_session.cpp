@@ -862,7 +862,10 @@ ScopedAStatus CameraSession::processCaptureRequest(
     struct SubmissionGuard {
         Impl* impl;
         ~SubmissionGuard() {
-            impl->activeSubmissions.fetch_sub(1, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> drainLock(impl->mutex);
+                impl->activeSubmissions.fetch_sub(1, std::memory_order_release);
+            }
             impl->condition.notify_all();
         }
     };

@@ -52,6 +52,7 @@ public class XenoidDaemonService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) { enterForeground(); startServer(); return START_STICKY; }
     private final Object runtimeReplayLock = new Object();
     private volatile boolean runtimeProfileReplayed;
+    private volatile Thread replayThread;
 
     private boolean replayRuntimeProfileOnce() {
         if (runtimeProfileReplayed) return true;
@@ -79,7 +80,7 @@ public class XenoidDaemonService extends Service {
         // wm overrides and net.hostname are runtime state lost on container
         // restart. Replay each instance's staged values after rootd returns.
         Thread reapply = new Thread(() -> {
-            for (int attempt = 0; attempt < 30; attempt++) {
+            for (int attempt = 0; attempt < 30 && !destroyed; attempt++) {
                 try {
                     if (replayRuntimeProfileOnce()) {
                         android.util.Log.i(
@@ -95,22 +96,29 @@ public class XenoidDaemonService extends Service {
                     return;
                 }
             }
-            android.util.Log.w(
-                    "XenoidRuntime", "runtime profile replay gave up: rootd unavailable");
+            if (!destroyed) {
+                android.util.Log.w(
+                        "XenoidRuntime", "runtime profile replay gave up: rootd unavailable");
+            }
         }, "xenoid-runtime-reapply");
         reapply.setDaemon(true);
+        replayThread = reapply;
         reapply.start();
     }
     public void onDestroy() {
         DaemonHttpServer listener;
+        Thread initializer;
         synchronized (this) {
             destroyed = true;
             listener = server;
+            initializer = initializerThread;
         }
+        Thread replay = replayThread;
+        if (replay != null) replay.interrupt();
         telemetryConnection.cancel();
         telemetryTicker.shutdownNow();
-        NativeInputChannel.close();
         if (listener != null) listener.close();
+        NativeInputChannel.close();
         StreamerBridge streamer = streamerBridge;
         if (streamer != null) streamer.close();
         BootstrapCoordinator coordinator = bootstrapCoordinator;
@@ -121,7 +129,6 @@ public class XenoidDaemonService extends Service {
         GoogleIdentityManager googleIdentity = googleIdentityManager;
         if (googleIdentity != null) googleIdentity.close();
         if (manager != null) manager.close();
-        Thread initializer = initializerThread;
         if (initializer != null) initializer.interrupt();
         super.onDestroy();
     }
@@ -258,6 +265,7 @@ public class XenoidDaemonService extends Service {
                 cameraError = "camera_unavailable";
                 android.util.Log.e("xenoid-daemon", "camera manager initialization failed");
             }
+            if (destroyed) return;
             coordinator.installComponents(
                     keyboxManager, keyboxError,
                     locationIdentityManager, locationError,
@@ -269,6 +277,11 @@ public class XenoidDaemonService extends Service {
             if (streamer != null) streamer.close();
             try { if (listener != null) listener.close(); } catch (Exception closeIgnored) { }
             if (coordinator != null) coordinator.close();
+            synchronized (this) {
+                if (initializerThread == Thread.currentThread()) {
+                    initializerThread = null;
+                }
+            }
             android.util.Log.e("xenoid-daemon", "control listener initialization failed");
         }
     }
@@ -319,18 +332,23 @@ public class XenoidDaemonService extends Service {
                     | OsConstants.O_CREAT | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW, 0600);
             Os.fchmod(descriptor, 0600);
             try (FileOutputStream output = new FileOutputStream(descriptor)) {
-                descriptor = null;
                 output.write(encoded);
                 output.flush();
                 output.getFD().sync();
             }
+            if (descriptor != null && descriptor.valid()) {
+                try { Os.close(descriptor); } catch (Throwable ignored) { }
+            }
+            descriptor = null;
             Os.rename(temporary.getAbsolutePath(), file.getAbsolutePath());
             syncDirectory(file.getParentFile());
             return readStrictToken(file);
         } finally {
             Arrays.fill(random, (byte) 0);
             Arrays.fill(encoded, (byte) 0);
-            if (descriptor != null) try { Os.close(descriptor); } catch (Throwable ignored) { }
+            if (descriptor != null && descriptor.valid()) {
+                try { Os.close(descriptor); } catch (Throwable ignored) { }
+            }
             try { Os.remove(temporary.getAbsolutePath()); } catch (Throwable ignored) { }
         }
     }
@@ -342,7 +360,6 @@ public class XenoidDaemonService extends Service {
                 OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW, 0);
         byte[] bytes = new byte[32];
         try (FileInputStream input = new FileInputStream(descriptor)) {
-            descriptor = null;
             StructStat opened = Os.fstat(input.getFD());
             if (!validTokenStat(opened)
                     || opened.st_dev != initial.st_dev || opened.st_ino != initial.st_ino) {
@@ -363,7 +380,9 @@ public class XenoidDaemonService extends Service {
             return new String(bytes, StandardCharsets.US_ASCII);
         } finally {
             Arrays.fill(bytes, (byte) 0);
-            if (descriptor != null) try { Os.close(descriptor); } catch (Throwable ignored) { }
+            if (descriptor != null && descriptor.valid()) {
+                try { Os.close(descriptor); } catch (Throwable ignored) { }
+            }
         }
     }
 

@@ -34,7 +34,30 @@ extern void *__loader_dlsym(void *, const char *, const void *);
 #endif
 
 static pthread_once_t graphics_once = PTHREAD_ONCE_INIT;
+static pthread_key_t graphics_tls_key;
+static int graphics_tls_key_ready;
 static const GLubyte *(*real_gl_string)(GLenum);
+
+struct graphics_ext_tls {
+  char gl_extensions[4][8192];
+  unsigned gl_extension_slot;
+  char egl_extensions[4][4096];
+  unsigned egl_extension_slot;
+};
+
+static struct graphics_ext_tls *get_ext_tls(void) {
+  if (!graphics_tls_key_ready) return NULL;
+  struct graphics_ext_tls *tls = (struct graphics_ext_tls *)pthread_getspecific(graphics_tls_key);
+  if (!tls) {
+    tls = (struct graphics_ext_tls *)calloc(1, sizeof(*tls));
+    if (!tls) return NULL;
+    if (pthread_setspecific(graphics_tls_key, tls) != 0) {
+      free(tls);
+      return NULL;
+    }
+  }
+  return tls;
+}
 static const GLubyte *(*real_gl_stringi)(GLenum, GLuint);
 static void (*real_gl_int)(GLenum, GLint *);
 static void (*real_gl_float)(GLenum, GLfloat *);
@@ -113,6 +136,8 @@ static void resolve_graphics(void) {
   }
   if (real_vk_instance_proc)
     real_vk_global_proc = real_vk_instance_proc(VK_NULL_HANDLE, "vkGetInstanceProcAddr");
+  if (pthread_key_create(&graphics_tls_key, free) == 0)
+    graphics_tls_key_ready = 1;
 }
 
 static void prepare(void) { pthread_once(&graphics_once, resolve_graphics); }
@@ -162,13 +187,15 @@ static int software_banner(const char *actual) {
       || strcasestr(actual, "llvmpipe") || strcasestr(actual, "lavapipe"));
 }
 
-static _Thread_local char gl_extensions[4][8192];
-static _Thread_local unsigned gl_extension_slot;
 const GLubyte *glGetString(GLenum name) {
   const void *caller = __builtin_return_address(0);
   prepare();
   const GLubyte *actual = real_gl_string ? real_gl_string(name) : NULL;
-  if (!spoof_for_caller(caller) || !actual) return actual;
+  if (!actual) return actual;
+  if (name != GL_VENDOR && name != GL_RENDERER && name != GL_VERSION &&
+      name != GL_SHADING_LANGUAGE_VERSION && name != GL_EXTENSIONS)
+    return actual;
+  if (!spoof_for_caller(caller)) return actual;
   if (name == GL_VENDOR) return (const GLubyte *)kVendor;
   if (name == GL_RENDERER) return (const GLubyte *)kRenderer;
   if (name == GL_VERSION) {
@@ -183,23 +210,51 @@ const GLubyte *glGetString(GLenum name) {
     if (!strncmp((const char *)actual, "OpenGL ES GLSL ES 3.10", 22) && software_banner((const char *)actual))
       return (const GLubyte *)kGlslVersion31;
   }
-  if (name == GL_EXTENSIONS)
+  if (name == GL_EXTENSIONS) {
+    struct graphics_ext_tls *tls = get_ext_tls();
+    if (!tls) return (const GLubyte *)"";
     return (const GLubyte *)filtered_extensions((const char *)actual,
-        gl_extensions[gl_extension_slot++ & 3], sizeof(gl_extensions[0]));
+        tls->gl_extensions[tls->gl_extension_slot++ & 3], sizeof(tls->gl_extensions[0]));
+  }
   return actual;
 }
+
+struct stringi_cursor {
+  EGLContext ctx;
+  GLuint next_visible;
+  GLuint next_actual;
+};
+static _Thread_local struct stringi_cursor gl_ext_cursor;
 
 const GLubyte *glGetStringi(GLenum name, GLuint index) {
   const void *caller = __builtin_return_address(0);
   prepare();
-  if (!spoof_for_caller(caller) || name != GL_EXTENSIONS) return real_gl_stringi ? real_gl_stringi(name, index) : NULL;
+  if (name != GL_EXTENSIONS || !spoof_for_caller(caller))
+    return real_gl_stringi ? real_gl_stringi(name, index) : NULL;
+  if (!real_gl_stringi) return NULL;
+  EGLContext ctx = real_egl_current ? real_egl_current() : EGL_NO_CONTEXT;
   GLuint visible = 0;
-  for (GLuint actual = 0; actual < 4096; actual++) {
-    const GLubyte *extension = real_gl_stringi ? real_gl_stringi(name, actual) : NULL;
-    if (!extension) return NULL;
-    if (hidden_graphics_token((const char *)extension)) continue;
-    if (visible++ == index) return extension;
+  GLuint actual = 0;
+  if (index > 0 && ctx != EGL_NO_CONTEXT &&
+      ctx == gl_ext_cursor.ctx && index == gl_ext_cursor.next_visible) {
+    visible = gl_ext_cursor.next_visible;
+    actual = gl_ext_cursor.next_actual;
   }
+  for (; actual < 4096; actual++) {
+    const GLubyte *extension = real_gl_stringi(name, actual);
+    if (!extension) {
+      gl_ext_cursor.ctx = EGL_NO_CONTEXT;
+      return NULL;
+    }
+    if (hidden_graphics_token((const char *)extension)) continue;
+    if (visible++ == index) {
+      gl_ext_cursor.ctx = ctx;
+      gl_ext_cursor.next_visible = visible;
+      gl_ext_cursor.next_actual = actual + 1;
+      return extension;
+    }
+  }
+  gl_ext_cursor.ctx = EGL_NO_CONTEXT;
   return NULL;
 }
 
@@ -208,7 +263,7 @@ void glGetIntegerv(GLenum name, GLint *value) {
   prepare();
   if (!real_gl_int) return;
   real_gl_int(name, value);
-  if (spoof_for_caller(caller) && name == GL_NUM_EXTENSIONS && value) {
+  if (name == GL_NUM_EXTENSIONS && value && spoof_for_caller(caller)) {
     int filtered = filtered_count_if_available(*value);
     if (filtered >= 0) *value = filtered;
   }
@@ -218,7 +273,7 @@ void glGetFloatv(GLenum name, GLfloat *value) {
   prepare();
   if (!real_gl_float) return;
   real_gl_float(name, value);
-  if (spoof_for_caller(caller) && name == GL_NUM_EXTENSIONS && value) {
+  if (name == GL_NUM_EXTENSIONS && value && spoof_for_caller(caller)) {
     int filtered = filtered_count_if_available((int)*value);
     if (filtered >= 0) *value = (GLfloat)filtered;
   }
@@ -228,7 +283,7 @@ void glGetBooleanv(GLenum name, GLboolean *value) {
   prepare();
   if (!real_gl_bool) return;
   real_gl_bool(name, value);
-  if (spoof_for_caller(caller) && name == GL_NUM_EXTENSIONS && value && *value && real_gl_int) {
+  if (name == GL_NUM_EXTENSIONS && value && *value && real_gl_int && spoof_for_caller(caller)) {
     GLint actual = 0;
     real_gl_int(GL_NUM_EXTENSIONS, &actual);
     int filtered = filtered_count_if_available((int)actual);
@@ -240,22 +295,26 @@ void glGetInteger64v(GLenum name, GLint64 *value) {
   prepare();
   if (!real_gl_int64) return;
   real_gl_int64(name, value);
-  if (spoof_for_caller(caller) && name == GL_NUM_EXTENSIONS && value) {
+  if (name == GL_NUM_EXTENSIONS && value && spoof_for_caller(caller)) {
     int filtered = filtered_count_if_available((int)*value);
     if (filtered >= 0) *value = (GLint64)filtered;
   }
 }
 
-static _Thread_local char egl_extensions[4][4096];
-static _Thread_local unsigned egl_extension_slot;
 const char *eglQueryString(EGLDisplay display, EGLint name) {
   const void *caller = __builtin_return_address(0);
   prepare();
   const char *actual = real_egl_string ? real_egl_string(display, name) : NULL;
-  if (!spoof_for_caller(caller) || !actual) return actual;
+  if (!actual) return actual;
+  if (name != EGL_VENDOR && name != EGL_EXTENSIONS) return actual;
+  if (!spoof_for_caller(caller)) return actual;
   if (name == EGL_VENDOR) return kVendor;
-  if (name == EGL_EXTENSIONS) return filtered_extensions(actual,
-      egl_extensions[egl_extension_slot++ & 3], sizeof(egl_extensions[0]));
+  if (name == EGL_EXTENSIONS) {
+    struct graphics_ext_tls *tls = get_ext_tls();
+    if (!tls) return "";
+    return filtered_extensions(actual,
+        tls->egl_extensions[tls->egl_extension_slot++ & 3], sizeof(tls->egl_extensions[0]));
+  }
   return actual;
 }
 

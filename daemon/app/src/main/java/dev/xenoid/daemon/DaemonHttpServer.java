@@ -66,6 +66,7 @@ final class DaemonHttpServer implements Closeable {
     private final ServerSocket listener;
     private final Router router;
     private final ThreadPoolExecutor fastPool = pool(16, 64, "xenoid-http");
+    private final ThreadPoolExecutor probePool = pool(6, 16, "xenoid-http-probe");
     private final ThreadPoolExecutor longOpPool = pool(4, 8, "xenoid-http-long");
     private final ThreadPoolExecutor streamPool = pool(2, 4, "xenoid-http-stream");
     private final ThreadPoolExecutor inputPool = pool(4, 16, "xenoid-http-input");
@@ -97,6 +98,7 @@ final class DaemonHttpServer implements Closeable {
     @Override public void close() {
         try { listener.close(); } catch (IOException ignored) { }
         fastPool.shutdownNow();
+        probePool.shutdownNow();
         longOpPool.shutdownNow();
         streamPool.shutdownNow();
         inputPool.shutdownNow();
@@ -126,6 +128,12 @@ final class DaemonHttpServer implements Closeable {
                 || "/app/install".equals(path) || "/root/exec".equals(path)
                 || "/ota/apply".equals(path)
                 || "/google-identity/online-checkin".equals(path);
+    }
+
+    private static boolean probeOperation(String path) {
+        return "/inspect/status".equals(path) || "/screen/screenshot".equals(path)
+                || "/ui/hierarchy".equals(path) || "/location/verify".equals(path)
+                || "/proxy/agent".equals(path);
     }
 
     private static boolean streamOperation(String path) {
@@ -262,24 +270,28 @@ final class DaemonHttpServer implements Closeable {
         timed.deadline = System.nanoTime() + ("/proxy/source".equals(path)
                 ? SOURCE_READ_TIMEOUT_NS : HEADER_READ_TIMEOUT_NS);
         if (client.rootDeadline != 0) timed.deadline = Math.min(timed.deadline, client.rootDeadline);
-        byte[] bytes = new byte[contentLength];
         String body;
-        try {
-            int offset = 0;
-            while (offset < contentLength) {
-                timed.checkDeadline();
-                int read = input.read(bytes, offset, contentLength - offset);
-                if (read < 0) throw new HttpFailure();
-                offset += read;
+        if (contentLength == 0) {
+            body = "";
+        } else {
+            byte[] bytes = new byte[contentLength];
+            try {
+                int offset = 0;
+                while (offset < contentLength) {
+                    timed.checkDeadline();
+                    int read = input.read(bytes, offset, contentLength - offset);
+                    if (read < 0) throw new HttpFailure();
+                    offset += read;
+                }
+                body = StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(bytes)).toString();
+            } catch (CharacterCodingException invalid) {
+                throw new HttpFailure();
+            } finally {
+                Arrays.fill(bytes, (byte) 0);
             }
-            body = StandardCharsets.UTF_8.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(bytes)).toString();
-        } catch (CharacterCodingException invalid) {
-            throw new HttpFailure();
-        } finally {
-            Arrays.fill(bytes, (byte) 0);
         }
         client.method = method;
         client.path = path;
@@ -313,6 +325,15 @@ final class DaemonHttpServer implements Closeable {
         if (keyboxCheck || longOperation(path)) {
             try {
                 longOpPool.execute(client);
+                return true;
+            } catch (RejectedExecutionException rejected) {
+                client.busy();
+                return false;
+            }
+        }
+        if (probeOperation(path)) {
+            try {
+                probePool.execute(client);
                 return true;
             } catch (RejectedExecutionException rejected) {
                 client.busy();

@@ -125,83 +125,85 @@ public final class ProxyAgentChannel {
      * Opens one c2s request, performs the operation, and seals a direction-bound s2c response.
      * Envelope/authentication failures intentionally collapse to AgentRejected.
      */
-    public synchronized Map<String, Object> handle(Map<String, Object> envelope)
+    public Map<String, Object> handle(Map<String, Object> envelope)
             throws AgentRejected {
-        if (c2sKey == null || s2cKey == null) throw new AgentRejected();
-
         String requestInstance;
         String requestEpoch;
         String session;
         String requestId;
-        String encodedCiphertext;
         long sequence;
-        try {
-            ProxyManager.requireKeys(envelope, "version", "instanceId", "runtimeEpoch",
-                    "session", "seq", "requestId", "ciphertext");
-            if (ProxyManager.requireLong(envelope, "version", 1, 1) != 1) {
-                throw new AgentRejected();
-            }
-            requestInstance = ProxyManager.requireString(envelope, "instanceId", 36, false);
-            requestEpoch = ProxyManager.requireString(envelope, "runtimeEpoch", 128, false);
-            session = ProxyManager.requireString(envelope, "session", 32, false);
-            sequence = ProxyManager.requireLong(envelope, "seq", 1, Long.MAX_VALUE);
-            requestId = ProxyManager.requireString(envelope, "requestId", 32, false);
-            encodedCiphertext = ProxyManager.requireString(
-                    envelope, "ciphertext", encodedCiphertextLimit(), false);
-            if (!instanceId.equals(requestInstance) || !runtimeEpoch.equals(requestEpoch)
-                    || !HEX_128.matcher(session).matches()
-                    || !HEX_128.matcher(requestId).matches()
-                    || !STANDARD_BASE64.matcher(encodedCiphertext).matches()) {
-                throw new AgentRejected();
-            }
-        } catch (ProxyManager.ProxyException ignored) {
-            throw new AgentRejected();
-        }
-
-        Long previous = highWater.get(session);
-        if (previous != null && sequence <= previous) throw new AgentRejected();
-        if (previous == null && highWater.size() >= MAX_SESSIONS) throw new AgentRejected();
-
-        byte[] ciphertext;
-        try {
-            ciphertext = java.util.Base64.getDecoder().decode(encodedCiphertext);
-        } catch (IllegalArgumentException ignored) {
-            throw new AgentRejected();
-        }
-        if (!encodedCiphertext.equals(
-                java.util.Base64.getEncoder().encodeToString(ciphertext))) {
-            wipe(ciphertext);
-            throw new AgentRejected();
-        }
-        if (ciphertext.length < GCM_TAG_BYTES || ciphertext.length > MAX_CIPHERTEXT_BYTES) {
-            wipe(ciphertext);
-            throw new AgentRejected();
-        }
-
-        byte[] plaintext = null;
-        try {
-            plaintext = open(
-                    c2sKey, "c2s", requestInstance, requestEpoch, session, sequence,
-                    requestId, 0, ciphertext);
-        } catch (GeneralSecurityException ignored) {
-            throw new AgentRejected();
-        } finally {
-            wipe(ciphertext);
-        }
-        // Authentication succeeded. Consume this sequence even if the operation is malformed.
-        highWater.put(session, sequence);
-
         Map<String, Object> inner;
-        try {
-            if (plaintext.length > ProxyManager.MAX_AGENT_PLAINTEXT_BYTES) {
+        synchronized (this) {
+            if (c2sKey == null || s2cKey == null) throw new AgentRejected();
+
+            String encodedCiphertext;
+            try {
+                ProxyManager.requireKeys(envelope, "version", "instanceId", "runtimeEpoch",
+                        "session", "seq", "requestId", "ciphertext");
+                if (ProxyManager.requireLong(envelope, "version", 1, 1) != 1) {
+                    throw new AgentRejected();
+                }
+                requestInstance = ProxyManager.requireString(envelope, "instanceId", 36, false);
+                requestEpoch = ProxyManager.requireString(envelope, "runtimeEpoch", 128, false);
+                session = ProxyManager.requireString(envelope, "session", 32, false);
+                sequence = ProxyManager.requireLong(envelope, "seq", 1, Long.MAX_VALUE);
+                requestId = ProxyManager.requireString(envelope, "requestId", 32, false);
+                encodedCiphertext = ProxyManager.requireString(
+                        envelope, "ciphertext", encodedCiphertextLimit(), false);
+                if (!instanceId.equals(requestInstance) || !runtimeEpoch.equals(requestEpoch)
+                        || !HEX_128.matcher(session).matches()
+                        || !HEX_128.matcher(requestId).matches()
+                        || !STANDARD_BASE64.matcher(encodedCiphertext).matches()) {
+                    throw new AgentRejected();
+                }
+            } catch (ProxyManager.ProxyException ignored) {
                 throw new AgentRejected();
             }
-            inner = ProxyManager.parseObject(
-                    decodeUtf8(plaintext), ProxyManager.MAX_AGENT_PLAINTEXT_BYTES);
-        } catch (ProxyManager.ProxyException | CharacterCodingException ignored) {
-            throw new AgentRejected();
-        } finally {
-            wipe(plaintext);
+
+            Long previous = highWater.get(session);
+            if (previous != null && sequence <= previous) throw new AgentRejected();
+            if (previous == null && highWater.size() >= MAX_SESSIONS) throw new AgentRejected();
+
+            byte[] ciphertext;
+            try {
+                ciphertext = java.util.Base64.getDecoder().decode(encodedCiphertext);
+            } catch (IllegalArgumentException ignored) {
+                throw new AgentRejected();
+            }
+            if (!encodedCiphertext.equals(
+                    java.util.Base64.getEncoder().encodeToString(ciphertext))) {
+                wipe(ciphertext);
+                throw new AgentRejected();
+            }
+            if (ciphertext.length < GCM_TAG_BYTES || ciphertext.length > MAX_CIPHERTEXT_BYTES) {
+                wipe(ciphertext);
+                throw new AgentRejected();
+            }
+
+            byte[] plaintext = null;
+            try {
+                plaintext = open(
+                        c2sKey, "c2s", requestInstance, requestEpoch, session, sequence,
+                        requestId, 0, ciphertext);
+            } catch (GeneralSecurityException ignored) {
+                throw new AgentRejected();
+            } finally {
+                wipe(ciphertext);
+            }
+            // Authentication succeeded. Consume this sequence even if the operation is malformed.
+            highWater.put(session, sequence);
+
+            try {
+                if (plaintext.length > ProxyManager.MAX_AGENT_PLAINTEXT_BYTES) {
+                    throw new AgentRejected();
+                }
+                inner = ProxyManager.parseObject(
+                        decodeUtf8(plaintext), ProxyManager.MAX_AGENT_PLAINTEXT_BYTES);
+            } catch (ProxyManager.ProxyException | CharacterCodingException ignored) {
+                throw new AgentRejected();
+            } finally {
+                wipe(plaintext);
+            }
         }
 
         try {
@@ -244,17 +246,29 @@ public final class ProxyAgentChannel {
             } else if ("probe".equals(operation)) {
                 result = manager.runAndroidProbe(requestInstance, requestEpoch, body);
             } else {
-                return sealError(requestInstance, requestEpoch, session, sequence, requestId);
+                synchronized (this) {
+                    if (s2cKey == null) throw new AgentRejected();
+                    return sealError(requestInstance, requestEpoch, session, sequence, requestId);
+                }
             }
             response = map("body", result, "ok", true);
-            return sealResponse(
-                    requestInstance, requestEpoch, session, sequence, requestId, 200, response);
+            synchronized (this) {
+                if (s2cKey == null || !instanceId.equals(requestInstance)
+                        || !runtimeEpoch.equals(requestEpoch)) {
+                    throw new AgentRejected();
+                }
+                return sealResponse(
+                        requestInstance, requestEpoch, session, sequence, requestId, 200, response);
+            }
         } catch (ProxyManager.ProxyException failure) {
             if ("agent_rejected".equals(failure.code)
                     || "instance_identity_mismatch".equals(failure.code)) {
                 throw new AgentRejected();
             }
-            return sealError(requestInstance, requestEpoch, session, sequence, requestId);
+            synchronized (this) {
+                if (s2cKey == null) throw new AgentRejected();
+                return sealError(requestInstance, requestEpoch, session, sequence, requestId);
+            }
         } finally {
             if (response != null) response.clear();
             dropMutable(result);

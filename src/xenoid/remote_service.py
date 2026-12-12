@@ -671,6 +671,56 @@ class AccessStore:
                 return True
         return bool(self.list_public())
 
+    def _cached_file_entries(self) -> list[dict[str, Any]]:
+        try:
+            info = os.lstat(self.path)
+        except FileNotFoundError:
+            with self._ephemeral_lock:
+                self._cached_entries_stat = None
+                self._cached_entries = []
+            return []
+        except OSError:
+            with self._locked():
+                return self._read_unlocked()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            with self._locked():
+                return self._read_unlocked()
+        fp = (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mode,
+            info.st_uid,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+        with self._ephemeral_lock:
+            if getattr(self, "_cached_entries_stat", None) == fp:
+                return list(getattr(self, "_cached_entries", []))
+        with self._locked():
+            entries = self._read_unlocked()
+            try:
+                post = os.lstat(self.path)
+                post_fp = (
+                    post.st_dev,
+                    post.st_ino,
+                    post.st_size,
+                    post.st_mode,
+                    post.st_uid,
+                    post.st_mtime_ns,
+                    post.st_ctime_ns,
+                )
+            except OSError:
+                post_fp = None
+        with self._ephemeral_lock:
+            if post_fp is not None:
+                self._cached_entries_stat = post_fp
+                self._cached_entries = list(entries)
+            else:
+                self._cached_entries_stat = None
+                self._cached_entries = []
+        return entries
+
     def authenticate_digest(self, candidate: Optional[str]) -> Optional[AccessGrant]:
         if (
             not isinstance(candidate, str)
@@ -678,10 +728,7 @@ class AccessStore:
             or any(ch not in "0123456789abcdef" for ch in candidate)
         ):
             return None
-        entries: list[dict[str, Any]] = []
-        if os.path.lexists(self.path):
-            with self._locked():
-                entries = self._read_unlocked()
+        entries = self._cached_file_entries()
         with self._ephemeral_lock:
             ephemeral = list(self._ephemeral_entries)
         matched: Optional[AccessGrant] = None
@@ -4245,16 +4292,30 @@ class XenoidRequestHandler(BaseHTTPRequestHandler):
                 active_grant = revalidate_grant(required_scope="control", force=True)
 
                 try:
-                    with self.xserver.application.locked_authorized_runtime(
-                        active_grant,
-                        instance,
-                        required_scope="control",
-                        migrate_legacy=False,
-                    ) as current:
-                        if current.context.instance_id != runtime.context.instance_id:
-                            raise _WSClose(1008, "instance_not_available")
-                        input_bridge.send(msg_type, data)
+                    if not active_grant.permits_instance(runtime.context):
+                        raise _WSClose(1008, "instance_not_available")
+                    if not runtime.context.config_path.exists():
+                        raise _WSClose(1008, "instance_not_available")
+                    try:
+                        SnapshotStore.assert_runtime_mutation_allowed(runtime.manager)
+                    except SnapshotError as exc:
+                        raise ServiceError(exc.code, http_status=409) from exc
+                    try:
+                        regeneration = RegenerationJournal(runtime.context).load()
+                    except IdentityError as exc:
+                        raise ServiceError(exc.code, http_status=409) from exc
+                    if regeneration is not None:
+                        raise ServiceError(
+                            "device_regeneration_pending",
+                            http_status=409,
+                            data={"phase": regeneration["phase"]},
+                        )
+                    input_bridge.send(msg_type, data)
                 except ServiceError as exc:
+                    if exc.http_status == 409:
+                        # Lifecycle mutation (snapshot/regeneration) temporarily
+                        # blocks input; ignore the frame without tearing down video.
+                        continue
                     raise _WSClose(
                         1008 if exc.http_status < 500 else 1011, exc.code
                     ) from exc

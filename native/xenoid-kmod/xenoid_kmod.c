@@ -276,7 +276,7 @@ static int sysinfo_post(struct kretprobe_instance *ri, struct pt_regs *regs)
 #define SYSINFO_PROBE(symbol) { \
 	.handler = sysinfo_post, .entry_handler = sysinfo_pre, \
 	.data_size = sizeof(struct sysinfo_ctx), .kp = { .symbol_name = symbol }, \
-	.maxactive = 64, \
+	.maxactive = 256, \
 }
 static struct kretprobe sysinfo_kprobes[] = {
 	SYSINFO_PROBE("do_sysinfo"),
@@ -632,7 +632,7 @@ static struct kretprobe user_statfs_kp = {
 	.entry_handler = statfs_wrap_pre,
 	.data_size = sizeof(struct statfs_wrap_ctx),
 	.kp = { .symbol_name = "user_statfs" },
-	.maxactive = 64,
+	.maxactive = 256,
 };
 
 static struct kretprobe fd_statfs_kp = {
@@ -640,17 +640,20 @@ static struct kretprobe fd_statfs_kp = {
 	.entry_handler = statfs_wrap_pre,
 	.data_size = sizeof(struct statfs_wrap_ctx),
 	.kp = { .symbol_name = "fd_statfs" },
-	.maxactive = 64,
+	.maxactive = 256,
 };
 
 static int statfs_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct statfs_ctx *ctx = (void *)ri->data;
 	const struct dentry *dentry;
+	struct kstatfs *buf;
+
 	if (!current_is_xenoid_android_app())
 		return 1;
-
-	ctx->buf = (struct kstatfs *)regs->regs[1];
+	buf = (struct kstatfs *)regs->regs[1];
+	if (!buf)
+		return 1;
 	if (statfs_dentry_wrapper) {
 		dentry = (const struct dentry *)regs->regs[0];
 	} else if (statfs_cloned_abi) {
@@ -660,7 +663,10 @@ static int statfs_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 		const struct path *path = (const struct path *)regs->regs[0];
 		dentry = path ? path->dentry : NULL;
 	}
-	ctx->shape = dentry_is_android_data(dentry);
+	if (!dentry_is_android_data(dentry))
+		return 1;
+	ctx->buf = buf;
+	ctx->shape = true;
 	return 0;
 }
 
@@ -726,7 +732,7 @@ static struct kretprobe statfs_kp = {
 	.entry_handler = statfs_pre,
 	.data_size = sizeof(struct statfs_ctx),
 	.kp = { .symbol_name = statfs_symbol },
-	.maxactive = 32,
+	.maxactive = 256,
 };
 
 /* Wrap directory production, never the filled user buffer. The callback is
@@ -870,7 +876,7 @@ static int softirqs_seq_post(struct kretprobe_instance *ri, struct pt_regs *regs
 static struct kretprobe name = { \
 	.handler = post, .entry_handler = telemetry_seq_pre, \
 	.data_size = sizeof(struct maps_seq_ctx), .kp = { .symbol_name = symbol }, \
-	.maxactive = 64, \
+	.maxactive = 256, \
 }
 TELEMETRY_SEQ_PROBE(meminfo_seq_kp, "meminfo_proc_show", meminfo_seq_post);
 TELEMETRY_SEQ_PROBE(interrupts_seq_kp, "show_interrupts", interrupts_seq_post);
@@ -882,7 +888,7 @@ static struct kretprobe interrupts_next_kp = {
 	.entry_handler = interrupts_next_pre,
 	.data_size = sizeof(struct irq_iter_ctx),
 	.kp = { .symbol_name = "int_seq_next" },
-	.maxactive = 64,
+	.maxactive = 256,
 };
 
 static bool bounded_has(const char *buf, size_t len, const char *needle)
@@ -980,7 +986,7 @@ static struct kretprobe maps_seq_kp = {
     .entry_handler = maps_seq_pre,
     .data_size = sizeof(struct maps_seq_ctx),
     .kp = { .symbol_name = "show_map" },
-    .maxactive = 64,
+    .maxactive = 256,
 };
 
 static struct kretprobe smaps_seq_kp = {
@@ -988,7 +994,7 @@ static struct kretprobe smaps_seq_kp = {
     .entry_handler = maps_seq_pre,
     .data_size = sizeof(struct maps_seq_ctx),
     .kp = { .symbol_name = "show_smap" },
-    .maxactive = 64,
+    .maxactive = 256,
 };
 /* Protection files are mounted from a daemon-owned private staging tree.
  * Keep those implementation mounts out of application procfs views while
@@ -1212,7 +1218,7 @@ static struct kretprobe mountinfo_seq_kp = {
     .entry_handler = mount_seq_pre,
     .data_size = sizeof(struct mount_seq_ctx),
     .kp = { .symbol_name = "show_mountinfo" },
-    .maxactive = 64,
+    .maxactive = 256,
 };
 
 static struct kretprobe mounts_seq_kp = {
@@ -1220,7 +1226,7 @@ static struct kretprobe mounts_seq_kp = {
     .entry_handler = mount_seq_pre,
     .data_size = sizeof(struct mount_seq_ctx),
     .kp = { .symbol_name = "show_vfsmnt" },
-    .maxactive = 64,
+    .maxactive = 256,
 };
 
 static struct kretprobe mountstats_seq_kp = {
@@ -1228,7 +1234,7 @@ static struct kretprobe mountstats_seq_kp = {
     .entry_handler = mount_seq_pre,
     .data_size = sizeof(struct mount_seq_ctx),
     .kp = { .symbol_name = "show_vfsstat" },
-    .maxactive = 64,
+    .maxactive = 256,
 };
 
 /* Live /proc/diskstats scoping: expose only this runtime's backing /data block
@@ -1295,7 +1301,7 @@ static struct kretprobe diskstats_seq_kp = {
     .entry_handler = telemetry_seq_pre,
     .data_size = sizeof(struct maps_seq_ctx),
     .kp = { .symbol_name = "diskstats_show" },
-    .maxactive = 64,
+    .maxactive = 256,
 };
 
 
@@ -1450,11 +1456,17 @@ struct igs_ctx {
 static int igs_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct igs_ctx *c = (void *)ri->data;
+	const char *name = (const char *)regs->regs[2];
+	void **buffer = (void **)regs->regs[3];
+
+	if (!current_net_is_xenoid_android_runtime() || !name || !buffer ||
+	    strcmp(name, "selinux") != 0)
+		return 1;
 	c->inode = (struct inode *)regs->regs[1];
-	c->name = (const char *)regs->regs[2];
-	c->buffer = (void **)regs->regs[3];
+	c->name = name;
+	c->buffer = buffer;
 	c->alloc = regs->regs[4] != 0;
-	c->android_runtime = current_net_is_xenoid_android_runtime();
+	c->android_runtime = true;
 	return 0;
 }
 static int igs_post(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -1497,7 +1509,7 @@ static struct kretprobe igs_kp = {
 	.entry_handler = igs_pre,
 	.data_size = sizeof(struct igs_ctx),
 	.kp = { .symbol_name = "security_inode_getsecurity" },
-	.maxactive = 32,
+	.maxactive = 256,
 };
 
 /* inner LSM getprocattr hook: <lsm>_getprocattr(task, name, &value) */
@@ -1510,10 +1522,19 @@ struct gpa_ctx {
 static int gpa_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct gpa_ctx *c = (void *)ri->data;
-	c->task = (struct task_struct *)regs->regs[0];
-	c->name = (const char *)regs->regs[1];
-	c->value = (char **)regs->regs[2];
-	c->android_runtime = current_net_is_xenoid_android_runtime();
+	struct task_struct *task = (struct task_struct *)regs->regs[0];
+	const char *name = (const char *)regs->regs[1];
+	char **value = (char **)regs->regs[2];
+
+	if (!current_net_is_xenoid_android_runtime() || !task || !name || !value)
+		return 1;
+	if (strcmp(name, "current") != 0 && strcmp(name, "prev") != 0 &&
+	    strcmp(name, "exec") != 0)
+		return 1;
+	c->task = task;
+	c->name = name;
+	c->value = value;
+	c->android_runtime = true;
 	return 0;
 }
 
@@ -1571,12 +1592,17 @@ struct vfs_xattr_ctx {
 static int vfs_xattr_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct vfs_xattr_ctx *c = (void *)ri->data;
+	struct dentry *dentry = (struct dentry *)regs->regs[1];
+	const char *name = (const char *)regs->regs[2];
 
-	c->dentry = (struct dentry *)regs->regs[1];
-	c->name = (const char *)regs->regs[2];
+	if (!current_net_is_xenoid_android_runtime() || !dentry || !name ||
+	    strcmp(name, "security.selinux") != 0)
+		return 1;
+	c->dentry = dentry;
+	c->name = name;
 	c->value = (void *)regs->regs[3];
 	c->size = (size_t)regs->regs[4];
-	c->android_runtime = current_net_is_xenoid_android_runtime();
+	c->android_runtime = true;
 	return 0;
 }
 
@@ -1718,7 +1744,7 @@ static struct kretprobe vfs_xattr_kp = {
 	.entry_handler = vfs_xattr_pre,
 	.data_size = sizeof(struct vfs_xattr_ctx),
 	.kp = { .symbol_name = "vfs_getxattr" },
-	.maxactive = 32,
+	.maxactive = 256,
 };
 
 static int gpa_post(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -1800,7 +1826,7 @@ static struct kretprobe aa_gpa_kp = {
 	.entry_handler = gpa_pre,
 	.data_size = sizeof(struct gpa_ctx),
 	.kp = { .symbol_name = "apparmor_getprocattr" },
-	.maxactive = 32,
+	.maxactive = 256,
 };
 
 /* A real Android SELinux policy denies TIOCSTI with EACCES. Ubuntu's
@@ -1810,9 +1836,12 @@ struct tiocsti_ctx { unsigned int command; bool android_app; };
 static int tiocsti_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct tiocsti_ctx *c = (void *)ri->data;
+	unsigned int command = (unsigned int)regs->regs[1];
 
-	c->command = (unsigned int)regs->regs[1];
-	c->android_app = current_is_xenoid_android_app();
+	if (command != 0x5412 || !current_is_xenoid_android_app())
+		return 1;
+	c->command = command;
+	c->android_app = true;
 	return 0;
 }
 static int tiocsti_post(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -1830,7 +1859,7 @@ static struct kretprobe tiocsti_kp = {
 	.entry_handler = tiocsti_pre,
 	.data_size = sizeof(struct tiocsti_ctx),
 	.kp = { .symbol_name = "tty_ioctl" },
-	.maxactive = 32,
+	.maxactive = 256,
 };
 
 /* Ordinary apps may create route-netlink sockets, but privileged RTM_GETLINK
@@ -1869,13 +1898,12 @@ static int netlink_send_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 	struct sock *sk = (struct sock *)regs->regs[0];
 	struct sk_buff *skb = (struct sk_buff *)regs->regs[1];
 
-	c->deny = false;
-	if (!sk || !current_is_android_app() ||
-	    sk->sk_family != AF_NETLINK || sk->sk_protocol != NETLINK_ROUTE)
-		return 0;
-	if (!net_is_xenoid_android_runtime(sock_net(sk)))
-		return 0;
-	c->deny = skb_requests_rtm_getlink(skb);
+	if (!sk || sk->sk_family != AF_NETLINK ||
+	    sk->sk_protocol != NETLINK_ROUTE || !current_is_android_app() ||
+	    !net_is_xenoid_android_runtime(sock_net(sk)) ||
+	    !skb_requests_rtm_getlink(skb))
+		return 1;
+	c->deny = true;
 	return 0;
 }
 static int netlink_send_post(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -1891,7 +1919,7 @@ static struct kretprobe netlink_send_kp = {
 	.entry_handler = netlink_send_pre,
 	.data_size = sizeof(struct netlink_send_ctx),
 	.kp = { .symbol_name = "security_netlink_send" },
-	.maxactive = 32,
+	.maxactive = 256,
 };
 
 /* Binder's default onShellCommand permits only root/shell. redroid's host

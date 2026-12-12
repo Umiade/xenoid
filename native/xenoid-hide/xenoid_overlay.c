@@ -148,8 +148,8 @@ static char *first_or_default(const char *path, const char *fallback) {
 static char *read_mountinfo(void) {
   int fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return NULL;
-  size_t cap = 1 << 20, n = 0;
-  char *b = calloc(1, cap + 1);
+  size_t cap = 32768, n = 0;
+  char *b = malloc(cap + 1);
   if (!b) { close(fd); return NULL; }
   for (;;) {
     if (n == cap) {

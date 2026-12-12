@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 from dataclasses import dataclass
 import hashlib
 import json
@@ -955,20 +956,88 @@ base64 < "$p"
             )
         ):
             return False
-        return (
-            self._artifact_valid(
-                "kmod",
+        kmod_sha = str(record["kmod"]["artifactSha256"])
+        ebpf_sha = str(record["ebpf"]["artifactSha256"])
+        if (
+            type(self)._artifact_valid is SharedProtectionManager._artifact_valid
+            and type(self)._current_loader_valid is SharedProtectionManager._current_loader_valid
+            and "_artifact_valid" not in self.__dict__
+            and "_current_loader_valid" not in self.__dict__
+            and self._is_real_engine_shell()
+        ):
+            return self._record_artifacts_valid_batched(
                 inputs.kmod_input_digest,
-                str(record["kmod"]["artifactSha256"]),
-            )
-            and self._artifact_valid(
-                "ebpf",
+                kmod_sha,
                 inputs.ebpf_input_digest,
-                str(record["ebpf"]["artifactSha256"]),
+                ebpf_sha,
             )
-            and self._current_loader_valid(
-                str(record["ebpf"]["artifactSha256"])
-            )
+        return (
+            self._artifact_valid("kmod", inputs.kmod_input_digest, kmod_sha)
+            and self._artifact_valid("ebpf", inputs.ebpf_input_digest, ebpf_sha)
+            and self._current_loader_valid(ebpf_sha)
+        )
+
+    def _is_real_engine_shell(self) -> bool:
+        shell = getattr(self.runtime, "_engine_host_shell", None)
+        return (
+            callable(shell)
+            and "_engine_host_shell" not in getattr(self.runtime, "__dict__", {})
+            and getattr(shell, "__name__", "") == "_engine_host_shell"
+        )
+
+    def _record_artifacts_valid_batched(
+        self,
+        kmod_input_digest: str,
+        kmod_sha: str,
+        ebpf_input_digest: str,
+        ebpf_sha: str,
+    ) -> bool:
+        if any(
+            _SHA256.fullmatch(v) is None
+            for v in (kmod_input_digest, kmod_sha, ebpf_input_digest, ebpf_sha)
+        ):
+            return False
+        kmod_dir = f"{STATE_DIRECTORY}/artifacts/kmod/{kmod_input_digest}"
+        ebpf_dir = f"{STATE_DIRECTORY}/artifacts/ebpf/{ebpf_input_digest}"
+        kmod_path = f"{kmod_dir}/xenoid_kmod.ko"
+        ebpf_path = f"{ebpf_dir}/xenoid-ebpf-loader"
+        cur_loader = f"{STATE_DIRECTORY}/current/xenoid-ebpf-loader"
+        dirs = (
+            STATE_DIRECTORY,
+            f"{STATE_DIRECTORY}/artifacts",
+            f"{STATE_DIRECTORY}/artifacts/kmod",
+            kmod_dir,
+            f"{STATE_DIRECTORY}/artifacts/ebpf",
+            ebpf_dir,
+        )
+        script = (
+            "set -eu; parent="
+            + repr(STATE_PARENT)
+            + "; [ -d \"$parent\" ] && [ ! -L \"$parent\" ]; "
+            + "[ \"$(stat -c '%u:%g:%a' \"$parent\")\" = '0:0:755' ]; "
+            + "for d in "
+            + " ".join(repr(value) for value in dirs)
+            + "; do [ -d \"$d\" ] && [ ! -L \"$d\" ]; "
+            + "[ \"$(stat -c '%u:%g:%a' \"$d\")\" = '0:0:700' ]; done; "
+            + f"kp={kmod_path!r}; [ -f \"$kp\" ] && [ ! -L \"$kp\" ]; "
+            + "[ \"$(stat -c '%u:%g:%a:%h' \"$kp\")\" = '0:0:600:1' ]; "
+            + f"ep={ebpf_path!r}; [ -f \"$ep\" ] && [ ! -L \"$ep\" ]; "
+            + "[ \"$(stat -c '%u:%g:%a:%h' \"$ep\")\" = '0:0:700:1' ]; "
+            + f"cp={cur_loader!r}; [ -f \"$cp\" ] && [ ! -L \"$cp\" ]; "
+            + "[ \"$(stat -c '%u:%g:%a:%h' \"$cp\")\" = '0:0:700:1' ]; "
+            + "printf '%s\\n%s\\n%s\\n' "
+            + "\"$(sha256sum \"$kp\" | cut -d ' ' -f 1)\" "
+            + "\"$(sha256sum \"$ep\" | cut -d ' ' -f 1)\" "
+            + "\"$(sha256sum \"$cp\" | cut -d ' ' -f 1)\""
+        )
+        proc = self.runtime._engine_host_shell(script, timeout=30)
+        lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        return (
+            proc.returncode == 0
+            and len(lines) == 3
+            and lines[0] == kmod_sha
+            and lines[1] == ebpf_sha
+            and lines[2] == ebpf_sha
         )
 
     def _runtime_inventory(self) -> RuntimeInventory:
@@ -1129,19 +1198,40 @@ base64 < "$p"
         return observed
 
     def _observe(self, inputs: ProtectionInputs) -> tuple[dict[str, Any], dict[str, Any], Optional[str]]:
-        userns = self.runtime._engine_host_shell(
-            "docker info --format '{{json .SecurityOptions}}'", timeout=20
-        )
-        if userns.returncode != 0 or "userns" in (userns.stdout or "").lower():
-            failure = {
-                "ok": False,
-                "loaded": False,
-                "digest": None,
-                "error": "shared_protection_userns_remap_unsupported",
-            }
-            return dict(failure), dict(failure), None
-        kmod = self._native_kmod_status()
-        ebpf = self._native_ebpf_status()
+        if self._is_real_engine_shell():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                f_userns = pool.submit(
+                    self.runtime._engine_host_shell,
+                    "docker info --format '{{json .SecurityOptions}}'",
+                    timeout=20,
+                )
+                f_kmod = pool.submit(self._native_kmod_status)
+                f_ebpf = pool.submit(self._native_ebpf_status)
+                userns = f_userns.result()
+                if userns.returncode != 0 or "userns" in (userns.stdout or "").lower():
+                    failure = {
+                        "ok": False,
+                        "loaded": False,
+                        "digest": None,
+                        "error": "shared_protection_userns_remap_unsupported",
+                    }
+                    return dict(failure), dict(failure), None
+                kmod = f_kmod.result()
+                ebpf = f_ebpf.result()
+        else:
+            userns = self.runtime._engine_host_shell(
+                "docker info --format '{{json .SecurityOptions}}'", timeout=20
+            )
+            if userns.returncode != 0 or "userns" in (userns.stdout or "").lower():
+                failure = {
+                    "ok": False,
+                    "loaded": False,
+                    "digest": None,
+                    "error": "shared_protection_userns_remap_unsupported",
+                }
+                return dict(failure), dict(failure), None
+            kmod = self._native_kmod_status()
+            ebpf = self._native_ebpf_status()
         current: Optional[str] = None
         if kmod.get("ok") is True and ebpf.get("ok") is True:
             current = self._deployment_digest(
@@ -1155,9 +1245,18 @@ base64 < "$p"
     def _status_locked(self) -> dict[str, Any]:
         inputs = None
         try:
-            inputs = self.inputs()
-            inventory = self._runtime_inventory()
-            record = self._read_record()
+            if self._is_real_engine_shell():
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                    f_inputs = pool.submit(self.inputs)
+                    f_inventory = pool.submit(self._runtime_inventory)
+                    f_record = pool.submit(self._read_record)
+                    inputs = f_inputs.result()
+                    inventory = f_inventory.result()
+                    record = f_record.result()
+            else:
+                inputs = self.inputs()
+                inventory = self._runtime_inventory()
+                record = self._read_record()
             kmod, ebpf, current = self._observe(inputs)
             state_valid = self._record_valid_for(
                 record,

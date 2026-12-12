@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import contextlib
 import dataclasses
 import fcntl
@@ -1173,11 +1174,25 @@ class RuntimeImageBuilder:
         if not isinstance(layers, list) or not layers or any(_IMAGE_ID_RE.fullmatch(str(layer)) is None for layer in layers):
             raise RuntimeImageError(code)
 
+    def _hash_context_file(self, path: Path) -> str:
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise RuntimeImageError("runtime_image_input_unavailable") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise RuntimeImageError("runtime_image_input_unavailable")
+        if type(self.artifact_builder) is ArtifactBuilder:
+            try:
+                return self.artifact_builder._cached_file_digest(path)
+            except ArtifactError as exc:
+                raise RuntimeImageError("runtime_image_input_unavailable") from exc
+        return _hash_regular_file(path)
+
     def _context_inputs(self) -> dict[str, Any]:
         files: list[dict[str, Any]] = []
         for relative in _CONTEXT_INPUT_PATHS:
             path = self.project_root / relative
-            files.append({"path": relative, "sha256": _hash_regular_file(path)})
+            files.append({"path": relative, "sha256": self._hash_context_file(path)})
         runtime_root = self.project_root / "runtime" / "redroid"
         try:
             root_info = runtime_root.lstat()
@@ -1196,7 +1211,7 @@ class RuntimeImageBuilder:
             for filename in filenames:
                 path = base / filename
                 relative = path.relative_to(self.project_root).as_posix()
-                files.append({"path": relative, "sha256": _hash_regular_file(path)})
+                files.append({"path": relative, "sha256": self._hash_context_file(path)})
         files.sort(key=lambda item: item["path"].encode("utf-8"))
         return {"files": files}
 
@@ -1316,17 +1331,29 @@ class RuntimeImageBuilder:
         java_command = shutil.which("java")
         if java_command is None:
             raise RuntimeImageError("runtime_image_java_unavailable")
-        java = self._run((java_command, "-version"), env=self._command_env(), cwd=self.project_root)
+        cmd_env = self._command_env()
+        docker_cmd = self.docker_argv + ("version", "--format", "{{json .}}")
+        buildx_cmd = self.docker_argv + ("buildx", "version")
+        if self._is_real_runner():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                f_java = pool.submit(self._run, (java_command, "-version"), env=cmd_env, cwd=self.project_root)
+                f_docker = pool.submit(self._run, docker_cmd, env=cmd_env, cwd=self.project_root)
+                f_buildx = pool.submit(self._run, buildx_cmd, env=cmd_env, cwd=self.project_root)
+                java = f_java.result()
+                docker = f_docker.result()
+                buildx = f_buildx.result()
+        else:
+            java = self._run((java_command, "-version"), env=cmd_env, cwd=self.project_root)
+            if java.returncode != 0:
+                raise RuntimeImageError("runtime_image_java_unavailable")
+            docker = self._run(docker_cmd, env=cmd_env, cwd=self.project_root)
+            if docker.returncode != 0:
+                raise RuntimeImageError("runtime_image_builder_unavailable")
+            buildx = self._run(buildx_cmd, env=cmd_env, cwd=self.project_root)
         if java.returncode != 0:
             raise RuntimeImageError("runtime_image_java_unavailable")
-        docker = self._run(
-            self.docker_argv + ("version", "--format", "{{json .}}"),
-            env=self._command_env(),
-            cwd=self.project_root,
-        )
         if docker.returncode != 0:
             raise RuntimeImageError("runtime_image_builder_unavailable")
-        buildx = self._run(self.docker_argv + ("buildx", "version"), env=self._command_env(), cwd=self.project_root)
         if buildx.returncode != 0:
             raise RuntimeImageError("runtime_image_builder_unavailable")
         buildx_text = (buildx.stdout + b"\n" + buildx.stderr).decode("utf-8", "replace")
@@ -1386,17 +1413,46 @@ class RuntimeImageBuilder:
         apk_outputs = [item for item in daemon_tuple["outputs"] if str(item["path"]).endswith(".apk")]
         if len(apk_outputs) != 1:
             raise RuntimeImageError("runtime_image_daemon_seed_invalid")
-        stage_root = Path(tempfile.mkdtemp(prefix="seed-", dir=self._cache_root))
-        os.chmod(stage_root, 0o700)
-        try:
+        apk_sha256 = str(apk_outputs[0]["sha256"])
+        cached_identity = self._load_cached_apk_identity(apk_sha256)
+        if cached_identity is not None:
+            lineage, package_name, shared_user, version_code = cached_identity
+        else:
+            stage_root = Path(tempfile.mkdtemp(prefix="seed-", dir=self._cache_root))
+            os.chmod(stage_root, 0o700)
             try:
-                self.artifact_builder.stage(snapshot, stage_root)
-            except ArtifactError as exc:
-                raise RuntimeImageError("runtime_image_artifact_snapshot_invalid") from exc
-            apk_path = stage_root / apk_outputs[0]["path"]
-            lineage, package_name, shared_user, version_code = self._verified_apk_identity(apk_path)
-        finally:
-            self._remove_tree_if_owned(stage_root)
+                apk_object = (
+                    self.project_root
+                    / ".xenoid"
+                    / "cache"
+                    / "artifacts"
+                    / "objects"
+                    / "sha256"
+                    / apk_sha256
+                )
+                if (
+                    self._is_real_runner()
+                    and type(self.artifact_builder) is ArtifactBuilder
+                    and apk_object.is_file()
+                    and not apk_object.is_symlink()
+                ):
+                    apk_path = stage_root / "app-debug.apk"
+                    shutil.copyfile(apk_object, apk_path)
+                    os.chmod(apk_path, 0o600)
+                    if _hash_regular_file(apk_path) != apk_sha256:
+                        raise RuntimeImageError("runtime_image_artifact_snapshot_invalid")
+                else:
+                    try:
+                        self.artifact_builder.stage(snapshot, stage_root)
+                    except ArtifactError as exc:
+                        raise RuntimeImageError("runtime_image_artifact_snapshot_invalid") from exc
+                    apk_path = stage_root / apk_outputs[0]["path"]
+                lineage, package_name, shared_user, version_code = self._verified_apk_identity(apk_path)
+                self._save_cached_apk_identity(
+                    apk_sha256, lineage, package_name, shared_user, version_code
+                )
+            finally:
+                self._remove_tree_if_owned(stage_root)
 
         allowlist_path = (
             self.project_root
@@ -1433,6 +1489,117 @@ class RuntimeImageBuilder:
                 "versionCode": version_code,
             }
         )
+
+    def _is_real_runner(self) -> bool:
+        return (
+            self._runner is None
+            or getattr(self._runner, "__name__", "") == "_run_runtime_image_command"
+        )
+
+    def _apk_identity_cache_key(self, apk_sha256: str) -> str | None:
+        if not self._is_real_runner() or type(self.artifact_builder) is not ArtifactBuilder:
+            return None
+        try:
+            tool_directory = self._android_build_tool_directory()
+            apksigner = tool_directory / "apksigner"
+            aapt2 = tool_directory / "aapt2"
+            java_command = shutil.which("java")
+            if java_command is None:
+                return None
+            fps = [
+                list(self.artifact_builder._file_fingerprint(apksigner)),
+                list(self.artifact_builder._file_fingerprint(aapt2)),
+                list(self.artifact_builder._file_fingerprint(Path(java_command))),
+            ]
+        except (OSError, RuntimeImageError):
+            return None
+        return _digest({"apkSha256": apk_sha256, "tools": fps})
+
+    def _load_cached_apk_identity(
+        self, apk_sha256: str
+    ) -> tuple[list[str], str, str | None, int] | None:
+        cache_key = self._apk_identity_cache_key(apk_sha256)
+        if cache_key is None:
+            return None
+        path = self._cache_root / "seed-identity-v1.json"
+        try:
+            info = path.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size > 256 * 1024
+            ):
+                return None
+            data = json.loads(path.read_text(encoding="ascii"))
+            if not isinstance(data, dict) or data.get("schema") != 1:
+                return None
+            entry = (data.get("entries") or {}).get(cache_key)
+            if not isinstance(entry, dict):
+                return None
+            lineage = entry.get("lineage")
+            package_name = entry.get("packageName")
+            shared_user = entry.get("sharedUserId")
+            version_code = entry.get("versionCode")
+            if (
+                not isinstance(lineage, list)
+                or not lineage
+                or not all(isinstance(x, str) and _SHA256_RE.fullmatch(x) for x in lineage)
+                or not isinstance(package_name, str)
+                or not package_name
+                or (shared_user is not None and not isinstance(shared_user, str))
+                or not isinstance(version_code, int)
+                or isinstance(version_code, bool)
+                or version_code < 0
+            ):
+                return None
+            return list(lineage), package_name, shared_user, version_code
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _save_cached_apk_identity(
+        self,
+        apk_sha256: str,
+        lineage: list[str],
+        package_name: str,
+        shared_user: str | None,
+        version_code: int,
+    ) -> None:
+        cache_key = self._apk_identity_cache_key(apk_sha256)
+        if cache_key is None:
+            return
+        path = self._cache_root / "seed-identity-v1.json"
+        try:
+            if not self._cache_root.is_dir():
+                return
+            entries: dict[str, Any] = {}
+            try:
+                existing = json.loads(path.read_text(encoding="ascii"))
+                if isinstance(existing, dict) and existing.get("schema") == 1 and isinstance(existing.get("entries"), dict):
+                    entries = dict(existing["entries"])
+            except (OSError, ValueError):
+                entries = {}
+            if len(entries) >= 32:
+                entries = dict(list(entries.items())[-16:])
+            entries[cache_key] = {
+                "lineage": list(lineage),
+                "packageName": package_name,
+                "sharedUserId": shared_user,
+                "versionCode": version_code,
+            }
+            payload = json.dumps({"schema": 1, "entries": entries}, sort_keys=True, separators=(",", ":")).encode("ascii")
+            tmp = self._cache_root / f".seed-identity-{secrets.token_hex(6)}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.write(fd, payload)
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except OSError:
+            return
 
     def _verified_apk_identity(self, apk_path: Path) -> tuple[list[str], str, str | None, int]:
         tool_directory = self._android_build_tool_directory()

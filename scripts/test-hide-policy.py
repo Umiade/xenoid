@@ -145,6 +145,7 @@ struct dentry;
 struct super_block {
     struct file_system_type *s_type;
     unsigned long s_flags;
+    unsigned long s_magic;
     struct dentry *s_root;
 };
 struct kernfs_node {
@@ -368,9 +369,26 @@ static struct file_system_type g_selinux_type = { .name = "selinuxfs" };
 static struct file_system_type g_pipe_type = { .name = "pipefs" };
 static struct file_system_type g_shmem_type = { .name = "tmpfs" };
 
+static void populate_sb_magic(struct super_block *sb)
+{
+    const char *n;
+    if (!sb || sb->s_magic || !sb->s_type || !sb->s_type->name)
+        return;
+    n = sb->s_type->name;
+    if (!strcmp(n, "proc")) sb->s_magic = 0x9fa0UL;
+    else if (!strcmp(n, "sysfs")) sb->s_magic = 0x62656572UL;
+    else if (!strcmp(n, "selinuxfs")) sb->s_magic = 0xf97cff8cUL;
+    else if (!strcmp(n, "cgroup")) sb->s_magic = 0x27e0ebUL;
+    else if (!strcmp(n, "cgroup2")) sb->s_magic = 0x63677270UL;
+    else if (!strcmp(n, "bpf")) sb->s_magic = 0xcafe4a11UL;
+    else if (!strcmp(n, "tmpfs")) sb->s_magic = 0x01021994UL;
+    else if (!strcmp(n, "ext4")) sb->s_magic = 0xef53UL;
+}
+
 static void init_dentry(struct dentry *d, struct dentry *parent, struct super_block *sb,
                         const char *name, struct inode *ino)
 {
+    populate_sb_magic(sb);
     memset(d, 0, sizeof(*d));
     d->d_parent = parent ? parent : d;
     d->d_sb = sb;
@@ -386,6 +404,7 @@ static void init_dentry(struct dentry *d, struct dentry *parent, struct super_bl
 static void init_mount(struct mount *m, struct mount *parent, struct dentry *mp,
                        struct dentry *root, struct super_block *sb)
 {
+    populate_sb_magic(sb);
     memset(m, 0, sizeof(*m));
     m->mnt_parent = parent ? parent : m;
     m->mnt_mountpoint = mp ? mp : root;

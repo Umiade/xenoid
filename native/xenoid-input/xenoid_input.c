@@ -1374,6 +1374,7 @@ static int reload_input_device(int *input_fd, FILE *out) {
         return status(out);
     }
 
+    reset_slots();
     unpublish_event_node();
     destroy_device(*input_fd);
     *input_fd = -1;
@@ -1402,7 +1403,6 @@ static int handle_command(int *input_fd, int *key_fd, FILE *out, char *line) {
 
     if (count == 1 && !strcmp(tokens[0], "status")) return status(out);
     if (count == 1 && !strcmp(tokens[0], "reload")) {
-        reset_slots();
         return reload_input_device(input_fd, out);
     }
     if (*input_fd < 0) {

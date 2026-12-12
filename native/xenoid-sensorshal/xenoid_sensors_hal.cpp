@@ -12,6 +12,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -167,7 +168,7 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
                                              : std::max<int64_t>(info->minDelayUs * 1000LL, defaultPeriod);
       // Decoded reporting mode: (flags & 0xE) >> 1; ON_CHANGE(1) must not stream.
       if (mode == 1) period = std::max<int64_t>(period, 1000000000LL);
-      active_[handle] = {period, 0};
+      active_[handle] = {period, 0, info};
       if (mode == 2) {
         Event event = makeEvent(*info, bootTimeNs());
         writeEventLocked(event);
@@ -176,6 +177,7 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
     } else {
       active_.erase(handle);
     }
+    cv_.notify_one();
     return ScopedAStatus::ok();
   }
 
@@ -194,11 +196,16 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
     }
     std::lock_guard<std::mutex> lock(mu_);
     const int64_t displayPeriod = display_synchronized_period_ns(static_cast<int32_t>(info->type));
-    const int64_t effectivePeriod = displayPeriod > 0
+    const int mode = (info->flags & 0xE) >> 1;
+    int64_t effectivePeriod = displayPeriod > 0
         ? std::max(samplingPeriodNs, displayPeriod) : samplingPeriodNs;
+    if (mode == 1) effectivePeriod = std::max<int64_t>(effectivePeriod, 1000000000LL);
     periods_[handle] = effectivePeriod;
     auto it = active_.find(handle);
-    if (it != active_.end()) it->second.periodNs = effectivePeriod;
+    if (it != active_.end()) {
+      it->second.periodNs = effectivePeriod;
+      cv_.notify_one();
+    }
     return ScopedAStatus::ok();
   }
 
@@ -267,6 +274,7 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
   struct ActiveSensor {
     int64_t periodNs;
     int64_t nextNs;
+    const SensorInfo* info;
   };
 
   static bool callerIsPrivileged() {
@@ -485,30 +493,50 @@ class XenoidSensorsHal : public aidl::android::hardware::sensors::BnSensors {
   }
 
   void workerLoop() {
+    std::unique_lock<std::mutex> lock(mu_);
     while (running_.load(std::memory_order_acquire)) {
+      if (active_.empty()) {
+        cv_.wait(lock, [&] {
+          return !running_.load(std::memory_order_acquire) || !active_.empty();
+        });
+        continue;
+      }
       const int64_t now = bootTimeNs();
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        for (auto& entry : active_) {
-          ActiveSensor& state = entry.second;
-          if (state.nextNs == 0 || now >= state.nextNs) {
-            const SensorInfo* sensor = findSensor(entry.first);
-            if (sensor != nullptr) writeEventLocked(makeEvent(*sensor, now));
+      int64_t earliestNextNs = INT64_MAX;
+      for (auto& entry : active_) {
+        ActiveSensor& state = entry.second;
+        if (state.nextNs == 0 || now >= state.nextNs) {
+          const SensorInfo* sensor = state.info ? state.info : findSensor(entry.first);
+          if (sensor != nullptr) writeEventLocked(makeEvent(*sensor, now));
+          if (state.nextNs == 0 || state.nextNs + state.periodNs <= now) {
             state.nextNs = now + state.periodNs;
+          } else {
+            state.nextNs += state.periodNs;
           }
         }
+        if (state.nextNs < earliestNextNs) earliestNextNs = state.nextNs;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      if (!running_.load(std::memory_order_acquire)) break;
+      const int64_t after = bootTimeNs();
+      const int64_t waitNs = earliestNextNs - after;
+      if (waitNs > 0) {
+        cv_.wait_for(lock, std::chrono::nanoseconds(waitNs));
+      }
     }
   }
 
   void stopWorker() {
-    running_.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      running_.store(false, std::memory_order_release);
+    }
+    cv_.notify_all();
     if (worker_.joinable()) worker_.join();
   }
 
   std::mutex lifecycle_mu_;
   std::mutex mu_;
+  std::condition_variable cv_;
   std::vector<Mapping> mappings_;
   std::unordered_map<int32_t, ActiveSensor> active_;
   std::unordered_map<int32_t, int64_t> periods_;

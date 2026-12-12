@@ -76,8 +76,156 @@ host() {
 host_root() { host sudo -n "$@"; }
 CAP="${XENOID_SHARED_PROTECTION_CAPABILITY:-}"
 CAP_PATH="/run/xenoid/shared-protection-capabilities/$CAP"
-[[ "$CAP" =~ ^[0-9a-f]{64}$ ]] &&
-  host_root test -f "$CAP_PATH" &&
+[[ "$CAP" =~ ^[0-9a-f]{64}$ ]] || { echo '{"ok":false,"error":"shared_protection_lock_lost"}'; exit 1; }
+CURRENT_DIR=/var/lib/xenoid/shared-protection/current
+CURRENT_LOADER="$CURRENT_DIR/xenoid-ebpf-loader"
+ARTIFACT="$CURRENT_LOADER"
+case "$ACTION" in
+  stage|prove|discard|activate|load)
+    if [[ -n "$INPUT_DIGEST" ]]; then
+      ARTIFACT="/var/lib/xenoid/shared-protection/artifacts/ebpf/$INPUT_DIGEST/xenoid-ebpf-loader"
+    fi
+    ;;
+esac
+if [[ "$MODE" == colima || "$MODE" == ssh ]]; then
+  if [[ "$ACTION" == unload && "$DRY" != 1 && "$MAINTENANCE" != 1 ]]; then
+    echo '{"ok":false,"error":"shared_protection_maintenance_required"}'
+    exit 2
+  fi
+  # Execute capability validation, pin/artifact checks, and the action inside one
+  # engine-host shell invocation so colima/ssh transports pay one round trip.
+  REMOTE_SCRIPT='
+set -eu
+cap_path=$1
+action=$2
+artifact=$3
+artifact_sha=$4
+current_dir=$5
+current_loader=$6
+tx=$7
+input_digest=$8
+netns_inum=$9
+container_id=${10}
+dry=${11}
+
+if [ ! -f "$cap_path" ] || [ -L "$cap_path" ] || [ "$(stat -c "%u:%g:%a:%h" "$cap_path" 2>/dev/null || true)" != "0:0:600:1" ]; then
+  echo "{\"ok\":false,\"error\":\"shared_protection_lock_lost\"}"
+  exit 1
+fi
+
+if [ "$dry" = "1" ]; then
+  printf "{\"ok\":true,\"schema\":\"dev.xenoid.ebpf-deployment/v2\",\"action\":\"%s\",\"dryRun\":true}\n" "$action"
+  exit 0
+fi
+
+pin_state() {
+  root=/sys/fs/bpf
+  [ -d "$root" ] && [ ! -L "$root" ] || return 1
+  for base in "$root/xenoid-shared" "$root/xenoid"; do
+    if [ ! -e "$base" ] && [ ! -L "$base" ]; then continue; fi
+    if [ ! -d "$base" ] || [ -L "$base" ]; then printf "present\n"; return 0; fi
+    for entry in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+      if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then continue; fi
+      if [ "$entry" = "$root/xenoid-shared/transactions" ] && [ -d "$entry" ] && [ ! -L "$entry" ]; then
+        contents=$(ls -A -- "$entry")
+        if [ -z "$contents" ]; then continue; fi
+      fi
+      printf "present\n"
+      return 0
+    done
+  done
+  printf "absent\n"
+}
+
+if [ "$action" = "unload" ]; then
+  if ! active=$(docker ps -q --filter label=dev.xenoid.owner=xenoid); then
+    echo "{\"ok\":false,\"error\":\"shared_protection_ownership_ambiguous\"}"
+    exit 1
+  fi
+  if [ -n "$active" ]; then
+    echo "{\"ok\":false,\"error\":\"shared_protection_in_use\"}"
+    exit 1
+  fi
+fi
+
+if [ "$action" = "status" ] || [ "$action" = "unload" ]; then
+  if ! pins=$(pin_state) || { [ "$pins" != "absent" ] && [ "$pins" != "present" ]; }; then
+    echo "{\"ok\":false,\"error\":\"shared_protection_pins_unobservable\"}"
+    exit 1
+  fi
+  if [ "$pins" = "absent" ]; then
+    if [ "$action" = "status" ]; then
+      echo "{\"schema\":\"dev.xenoid.ebpf-deployment/v2\",\"ok\":false,\"loaded\":false,\"pinsAbsent\":true,\"digest\":null,\"attach\":null,\"scopeCount\":0,\"links\":[],\"maps\":[],\"probes\":[],\"replacementRequiresMaintenance\":false,\"error\":\"ebpf_not_loaded\"}"
+      exit 1
+    fi
+    echo "{\"schema\":\"dev.xenoid.ebpf-deployment/v2\",\"ok\":true,\"loaded\":false}"
+    exit 0
+  fi
+fi
+
+if [ ! -f "$artifact" ] || [ ! -x "$artifact" ] || [ -L "$artifact" ] || [ "$(stat -c "%u:%g:%a:%h" "$artifact" 2>/dev/null || true)" != "0:0:700:1" ]; then
+  echo "{\"ok\":false,\"error\":\"shared_protection_artifact_invalid\"}"
+  exit 1
+fi
+if [ -n "$artifact_sha" ]; then
+  if [ "$(sha256sum "$artifact" | cut -d " " -f 1)" != "$artifact_sha" ]; then
+    echo "{\"ok\":false,\"error\":\"shared_protection_artifact_invalid\"}"
+    exit 1
+  fi
+fi
+
+case "$action" in
+  status)
+    exec "$current_loader" status
+    ;;
+  stage)
+    exec "$artifact" stage "$tx" "$input_digest" "$artifact_sha"
+    ;;
+  prove)
+    exec "$artifact" prove "$tx" "$input_digest" "$artifact_sha"
+    ;;
+  discard)
+    exec "$artifact" discard "$tx"
+    ;;
+  register-scope)
+    exec "$current_loader" register-scope "$netns_inum" "$container_id"
+    ;;
+  unregister-scope)
+    exec "$current_loader" unregister-scope "$container_id"
+    ;;
+  activate)
+    output=$("$artifact" activate "$tx" "$input_digest" "$artifact_sha") || { printf "%s\n" "$output"; exit 1; }
+    install -d -o root -g root -m 0700 /var/lib/xenoid/shared-protection "$current_dir"
+    temp="$current_dir/.loader-$tx.tmp"
+    install -o root -g root -m 0700 "$artifact" "$temp"
+    sync -f "$temp"
+    mv -f "$temp" "$current_loader"
+    sync -f "$current_dir"
+    printf "%s\n" "$output"
+    ;;
+  load)
+    output=$("$artifact" load "$input_digest" "$artifact_sha") || { printf "%s\n" "$output"; exit 1; }
+    install -d -o root -g root -m 0700 /var/lib/xenoid/shared-protection "$current_dir"
+    temp="$current_dir/.loader-load.tmp"
+    install -o root -g root -m 0700 "$artifact" "$temp"
+    sync -f "$temp"
+    mv -f "$temp" "$current_loader"
+    sync -f "$current_dir"
+    printf "%s\n" "$output"
+    ;;
+  unload)
+    output=$("$current_loader" unload) || { printf "%s\n" "$output"; exit 1; }
+    pins=$(pin_state) && [ "$pins" = "absent" ] || { echo "{\"ok\":false,\"error\":\"shared_protection_unload_unverified\"}"; exit 1; }
+    printf "%s\n" "$output"
+    ;;
+esac
+'
+  host_root sh -c "$REMOTE_SCRIPT" xenoid-load-ebpf \
+    "$CAP_PATH" "$ACTION" "$ARTIFACT" "$ARTIFACT_SHA" "$CURRENT_DIR" "$CURRENT_LOADER" \
+    "$TRANSACTION" "$INPUT_DIGEST" "$NETNS_INUM" "$CONTAINER_ID" "$DRY"
+  exit $?
+fi
+host_root test -f "$CAP_PATH" &&
   host_root test ! -L "$CAP_PATH" &&
   [[ "$(host_root stat -c '%u:%g:%a:%h' "$CAP_PATH")" == "0:0:600:1" ]] ||
   { echo '{"ok":false,"error":"shared_protection_lock_lost"}'; exit 1; }
@@ -102,16 +250,6 @@ done
 printf "absent\n"
 ' xenoid-ebpf-pin-state
 }
-CURRENT_DIR=/var/lib/xenoid/shared-protection/current
-CURRENT_LOADER="$CURRENT_DIR/xenoid-ebpf-loader"
-ARTIFACT="$CURRENT_LOADER"
-case "$ACTION" in
-  stage|prove|discard|activate|load)
-    if [[ -n "$INPUT_DIGEST" ]]; then
-      ARTIFACT="/var/lib/xenoid/shared-protection/artifacts/ebpf/$INPUT_DIGEST/xenoid-ebpf-loader"
-    fi
-    ;;
-esac
 if [[ "$DRY" == 1 ]]; then
   printf '{"ok":true,"schema":"dev.xenoid.ebpf-deployment/v2","action":"%s","dryRun":true}\n' "$ACTION"
   exit 0

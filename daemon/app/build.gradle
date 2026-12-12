@@ -10,6 +10,14 @@ android {
         versionCode 903
         versionName '0.9.3'
     }
+    buildTypes {
+        debug {
+            // Production control daemon is never JDWP-debuggable; disabling
+            // debuggable prevents ART's ADB-JDWP connection thread from
+            // spinning at 100% CPU when adbd is hidden from app UIDs.
+            debuggable false
+        }
+    }
     buildFeatures { buildConfig true }
 }
 

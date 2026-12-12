@@ -934,7 +934,6 @@ final class LocationIdentityManager {
         FileDescriptor descriptor = android.system.Os.open(stateFile.getAbsolutePath(),
                 android.system.OsConstants.O_RDONLY | android.system.OsConstants.O_NOFOLLOW, 0);
         try (FileInputStream input = new FileInputStream(descriptor)) {
-            descriptor = null;
             int offset = 0;
             while (offset < bytes.length) {
                 int count = input.read(bytes, offset, bytes.length - offset);
@@ -943,7 +942,7 @@ final class LocationIdentityManager {
             }
             if (input.read() != -1) throw new IllegalStateException("location_state_invalid");
         } finally {
-            if (descriptor != null) {
+            if (descriptor != null && descriptor.valid()) {
                 try { android.system.Os.close(descriptor); } catch (Throwable ignored) { }
             }
         }

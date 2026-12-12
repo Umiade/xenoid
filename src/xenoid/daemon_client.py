@@ -7,6 +7,7 @@ import selectors
 import socket
 import stat
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -788,6 +789,7 @@ class DaemonClient:
         self._context = context
         self._lease = lease
         self._docker_argv = tuple(str(part) for part in docker_argv)
+        self._token_lock = threading.RLock()
         self._token: Optional[bytearray] = None
         self._token_container_id: Optional[str] = None
         self._token_verified_monotonic = 0.0
@@ -796,6 +798,17 @@ class DaemonClient:
         self._clear_token()
 
     def _clear_token(self) -> None:
+        lock = getattr(self, "_token_lock", None)
+        if lock is not None:
+            with lock:
+                token = getattr(self, "_token", None)
+                if token is not None:
+                    for index in range(len(token)):
+                        token[index] = 0
+                self._token = None
+                self._token_container_id = None
+                self._token_verified_monotonic = 0.0
+            return
         token = getattr(self, "_token", None)
         if token is not None:
             for index in range(len(token)):
@@ -967,12 +980,144 @@ class DaemonClient:
                 for index in range(len(secret)):
                     secret[index] = 0
 
+    @staticmethod
+    def _parse_stat_tuple(raw: str) -> Optional[tuple[int, int, int, int, int, int]]:
+        fields = raw.split(":")
+        if len(fields) != 6:
+            return None
+        try:
+            return (
+                int(fields[0]),
+                int(fields[1]),
+                int(fields[2]),
+                int(fields[3], 16),
+                int(fields[4]),
+                int(fields[5]),
+            )
+        except ValueError:
+            return None
+
+    def _read_token_atomic(
+        self,
+        container_id: str,
+        *,
+        timeout: float = 5.0,
+    ) -> Optional[bytearray]:
+        """Batch before-stat, bounded token read, and after-stat into one exec."""
+        script = (
+            "set -e; "
+            f"a1=$(stat -c '%d:%i:%u:%f:%h:%s' {DAEMON_APP_DATA_PATH}); "
+            f"t1=$(stat -c '%d:%i:%u:%f:%h:%s' {DAEMON_TOKEN_PATH}); "
+            "printf '%s\\n%s\\n' \"$a1\" \"$t1\"; "
+            f"cat {DAEMON_TOKEN_PATH}; printf '\\n'; "
+            f"t2=$(stat -c '%d:%i:%u:%f:%h:%s' {DAEMON_TOKEN_PATH}); "
+            f"a2=$(stat -c '%d:%i:%u:%f:%h:%s' {DAEMON_APP_DATA_PATH}); "
+            "printf '%s\\n%s\\n' \"$t2\" \"$a2\""
+        )
+        process: Optional[subprocess.Popen[bytes]] = None
+        selector: Optional[selectors.BaseSelector] = None
+        raw = bytearray()
+        secret = bytearray(32)
+        valid = False
+        try:
+            process = subprocess.Popen(
+                [*self._docker_argv, "exec", container_id, "sh", "-c", script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                bufsize=0,
+            )
+            if process.stdout is None:
+                return None
+            selector = selectors.DefaultSelector()
+            selector.register(process.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + bounded_timeout(timeout)
+            max_bytes = 512
+            while len(raw) < max_bytes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                chunk = process.stdout.read(max_bytes - len(raw))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+            if len(raw) >= max_bytes:
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            process.wait(timeout=remaining)
+            if process.returncode != 0:
+                return None
+            lines = bytes(raw).split(b"\n")
+            if len(lines) != 6 or lines[5] != b"":
+                return None
+            app_before = self._parse_stat_tuple(lines[0].decode("ascii"))
+            tok_before = self._parse_stat_tuple(lines[1].decode("ascii"))
+            tok_bytes = lines[2]
+            tok_after = self._parse_stat_tuple(lines[3].decode("ascii"))
+            app_after = self._parse_stat_tuple(lines[4].decode("ascii"))
+            if (
+                app_before is None
+                or tok_before is None
+                or tok_after != tok_before
+                or app_after != app_before
+                or len(tok_bytes) != 32
+                or re.fullmatch(rb"[0-9a-f]{32}", tok_bytes) is None
+            ):
+                return None
+            _, _, app_uid, app_mode, _, _ = app_before
+            _, _, token_uid, token_mode, token_links, token_size = tok_before
+            if (
+                not stat.S_ISDIR(app_mode)
+                or not stat.S_ISREG(token_mode)
+                or token_uid != app_uid
+                or stat.S_IMODE(token_mode) != 0o600
+                or token_links != 1
+                or token_size != 32
+            ):
+                return None
+            secret[:] = tok_bytes
+            valid = True
+            return secret
+        except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+            if process is not None:
+                try:
+                    process.kill()
+                    process.wait(timeout=1)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return None
+        finally:
+            if selector is not None:
+                selector.close()
+            if process is not None and process.stdout is not None:
+                process.stdout.close()
+            for index in range(len(raw)):
+                raw[index] = 0
+            if not valid:
+                for index in range(len(secret)):
+                    secret[index] = 0
+
     def read_private_token(
         self,
         force: bool = False,
         timeout: float = 5.0,
     ) -> Optional[str]:
         """Read and cache the app-private token only for the observed container."""
+        lock = getattr(self, "_token_lock", None)
+        if lock is None:
+            return self._read_private_token_locked(force=force, timeout=timeout)
+        with lock:
+            return self._read_private_token_locked(force=force, timeout=timeout)
+
+    def _read_private_token_locked(
+        self,
+        *,
+        force: bool = False,
+        timeout: float = 5.0,
+    ) -> Optional[str]:
         now = time.monotonic()
         deadline = now + max(0.0, timeout)
         if timeout <= 0:
@@ -1004,75 +1149,97 @@ class DaemonClient:
             return self._token.decode("ascii")
         self._clear_token()
 
-        metadata_timeout = remaining()
-        if metadata_timeout <= 0:
-            return None
-        app_metadata = self._token_metadata(
-            container_id,
-            DAEMON_APP_DATA_PATH,
-            timeout=metadata_timeout,
+        use_atomic = (
+            type(self)._token_metadata is DaemonClient._token_metadata
+            and type(self)._read_token_secret is DaemonClient._read_token_secret
+            and "_token_metadata" not in self.__dict__
+            and "_read_token_secret" not in self.__dict__
         )
-        metadata_timeout = remaining()
-        if metadata_timeout <= 0:
-            return None
-        before = self._token_metadata(
-            container_id,
-            DAEMON_TOKEN_PATH,
-            timeout=metadata_timeout,
-        )
-        if app_metadata is None or before is None:
-            return None
-        _, _, app_uid, app_mode, _, _ = app_metadata
-        _, _, token_uid, token_mode, token_links, token_size = before
-        if (
-            not stat.S_ISDIR(app_mode)
-            or not stat.S_ISREG(token_mode)
-            or token_uid != app_uid
-            or stat.S_IMODE(token_mode) != 0o600
-            or token_links != 1
-            or token_size != 32
-        ):
-            return None
-
-        secret_timeout = remaining()
-        if secret_timeout <= 0:
-            return None
-        secret = self._read_token_secret(
-            container_id,
-            timeout=secret_timeout,
-        )
-        metadata_timeout = remaining()
-        after = (
-            self._token_metadata(
-                container_id,
-                DAEMON_TOKEN_PATH,
-                timeout=metadata_timeout,
-            )
-            if metadata_timeout > 0
-            else None
-        )
-        metadata_timeout = remaining()
-        app_after = (
-            self._token_metadata(
+        if use_atomic:
+            atomic_timeout = remaining()
+            if atomic_timeout <= 0:
+                return None
+            secret = self._read_token_atomic(container_id, timeout=atomic_timeout)
+            identity_timeout = remaining()
+            if (
+                secret is None
+                or identity_timeout <= 0
+                or self._container_id(identity_timeout) != container_id
+            ):
+                if secret is not None:
+                    for index in range(len(secret)):
+                        secret[index] = 0
+                return None
+        else:
+            metadata_timeout = remaining()
+            if metadata_timeout <= 0:
+                return None
+            app_metadata = self._token_metadata(
                 container_id,
                 DAEMON_APP_DATA_PATH,
                 timeout=metadata_timeout,
             )
-            if metadata_timeout > 0
-            else None
-        )
-        identity_timeout = remaining()
-        if (
-            secret is None
-            or after != before
-            or app_after != app_metadata
-            or identity_timeout <= 0
-            or self._container_id(identity_timeout) != container_id
-        ):
-            if secret is not None:
-                for index in range(len(secret)):
-                    secret[index] = 0
-            return None
+            metadata_timeout = remaining()
+            if metadata_timeout <= 0:
+                return None
+            before = self._token_metadata(
+                container_id,
+                DAEMON_TOKEN_PATH,
+                timeout=metadata_timeout,
+            )
+            if app_metadata is None or before is None:
+                return None
+            _, _, app_uid, app_mode, _, _ = app_metadata
+            _, _, token_uid, token_mode, token_links, token_size = before
+            if (
+                not stat.S_ISDIR(app_mode)
+                or not stat.S_ISREG(token_mode)
+                or token_uid != app_uid
+                or stat.S_IMODE(token_mode) != 0o600
+                or token_links != 1
+                or token_size != 32
+            ):
+                return None
+
+            secret_timeout = remaining()
+            if secret_timeout <= 0:
+                return None
+            secret = self._read_token_secret(
+                container_id,
+                timeout=secret_timeout,
+            )
+            metadata_timeout = remaining()
+            after = (
+                self._token_metadata(
+                    container_id,
+                    DAEMON_TOKEN_PATH,
+                    timeout=metadata_timeout,
+                )
+                if metadata_timeout > 0
+                else None
+            )
+            metadata_timeout = remaining()
+            app_after = (
+                self._token_metadata(
+                    container_id,
+                    DAEMON_APP_DATA_PATH,
+                    timeout=metadata_timeout,
+                )
+                if metadata_timeout > 0
+                else None
+            )
+            identity_timeout = remaining()
+            if (
+                secret is None
+                or after != before
+                or app_after != app_metadata
+                or identity_timeout <= 0
+                or self._container_id(identity_timeout) != container_id
+            ):
+                if secret is not None:
+                    for index in range(len(secret)):
+                        secret[index] = 0
+                return None
         self._token = secret
         self._token_container_id = container_id
         self._token_verified_monotonic = time.monotonic()
@@ -1986,13 +2153,30 @@ class DaemonClient:
                     + payload
                 )
                 header = bytearray()
-                while not header.endswith(b"\r\n\r\n"):
+                while True:
                     if len(header) >= 8192:
                         raise InstanceError("daemon_response_invalid", "raw headers too large")
-                    chunk = connection.recv(1)
-                    if not chunk:
+                    peeked = connection.recv(min(4096, 8192 - len(header)), socket.MSG_PEEK)
+                    if not peeked:
                         raise InstanceError(unavailable, "raw socket closed during handshake")
-                    header.extend(chunk)
+                    marker = (bytes(header[-3:]) + peeked).find(b"\r\n\r\n")
+                    if marker >= 0:
+                        overlap = min(3, len(header))
+                        need = marker + 4 - overlap
+                        while need > 0:
+                            piece = connection.recv(need)
+                            if not piece:
+                                raise InstanceError(unavailable, "raw socket closed during handshake")
+                            header.extend(piece)
+                            need -= len(piece)
+                        break
+                    consume = len(peeked)
+                    while consume > 0:
+                        piece = connection.recv(consume)
+                        if not piece:
+                            raise InstanceError(unavailable, "raw socket closed during handshake")
+                        header.extend(piece)
+                        consume -= len(piece)
                 lines = bytes(header[:-4]).split(b"\r\n")
                 parts = lines[0].split(b" ", 2)
                 if len(parts) < 2 or not parts[1].isdigit():

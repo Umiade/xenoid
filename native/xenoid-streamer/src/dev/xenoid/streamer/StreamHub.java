@@ -7,16 +7,17 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 final class StreamHub {
     private static final int MAX_CLIENTS = 8;
-    private static final int CLIENT_QUEUE_CAPACITY = 96;
+    private static final int CLIENT_QUEUE_CAPACITY = 32;
+    private static final int CLIENT_QUEUE_MAX_BYTES = 8 * 1024 * 1024;
     private static final long HEARTBEAT_MS = 1000;
     private static final long IDLE_TEARDOWN_MS = 1200;
     private static final byte[] STREAM_HEADERS_PREFIX = ("HTTP/1.1 200 OK\r\n"
@@ -190,11 +191,11 @@ final class StreamHub {
         private final Session owner;
         final boolean initialIdr;
         private final byte[] responseProof;
-        private final BlockingQueue<StreamWire.Frame> queue =
-                new LinkedBlockingQueue<>(CLIENT_QUEUE_CAPACITY);
+        private final ArrayDeque<StreamWire.Frame> queue = new ArrayDeque<>(CLIENT_QUEUE_CAPACITY);
+        private int queuedBytes;
         private final AtomicBoolean closed = new AtomicBoolean();
         // Every new subscriber waits for an IDR keyframe before accepting deltas.
-        private volatile boolean dropDeltasUntilKeyframe = true;
+        private boolean dropDeltasUntilKeyframe = true;
         private volatile Thread writerThread;
 
         Client(Socket socket, Session owner, boolean initialIdr, byte[] responseProof) {
@@ -204,30 +205,84 @@ final class StreamHub {
             this.responseProof = responseProof;
         }
 
+        private void evictMediaLocked(boolean evictKeyframes) {
+            Iterator<StreamWire.Frame> it = queue.iterator();
+            while (it.hasNext()) {
+                StreamWire.Frame queued = it.next();
+                if (queued.type == StreamWire.AVC_DELTA
+                        || queued.type == StreamWire.OPUS_AUDIO
+                        || (evictKeyframes && queued.type == StreamWire.AVC_KEYFRAME)) {
+                    queuedBytes -= queued.payload.length;
+                    it.remove();
+                }
+            }
+        }
+
         void enqueue(StreamWire.Frame frame) {
             if (closed.get()) return;
-            if (frame.type == StreamWire.DISPLAY_INFO) {
-                dropDeltasUntilKeyframe = true;
-            } else if (frame.type == StreamWire.AVC_KEYFRAME) {
-                dropDeltasUntilKeyframe = false;
-            } else if (frame.type == StreamWire.AVC_DELTA && dropDeltasUntilKeyframe) {
-                return;
+            synchronized (queue) {
+                if (closed.get()) return;
+                if (frame.type == StreamWire.DISPLAY_INFO) {
+                    evictMediaLocked(true);
+                    dropDeltasUntilKeyframe = true;
+                } else if (frame.type == StreamWire.AVC_KEYFRAME) {
+                    // On backlog, shed stale queued media so the subscriber jumps
+                    // cleanly to the newest IDR without disconnecting.
+                    if (queue.size() >= CLIENT_QUEUE_CAPACITY
+                            || queuedBytes + frame.payload.length > CLIENT_QUEUE_MAX_BYTES) {
+                        evictMediaLocked(true);
+                    }
+                    dropDeltasUntilKeyframe = false;
+                } else if (frame.type == StreamWire.AVC_DELTA && dropDeltasUntilKeyframe) {
+                    return;
+                }
+                if (queue.size() >= CLIENT_QUEUE_CAPACITY
+                        || queuedBytes + frame.payload.length > CLIENT_QUEUE_MAX_BYTES) {
+                    if (frame.type == StreamWire.AVC_DELTA) {
+                        evictMediaLocked(false);
+                        dropDeltasUntilKeyframe = true;
+                        owner.idr.set(true);
+                        return;
+                    }
+                    if (frame.type == StreamWire.OPUS_AUDIO) {
+                        return;
+                    }
+                    evictMediaLocked(true);
+                }
+                if (queue.size() >= CLIENT_QUEUE_CAPACITY * 2) {
+                    stop();
+                    return;
+                }
+                queue.addLast(frame);
+                queuedBytes += frame.payload.length;
+                queue.notifyAll();
             }
-            if (queue.offer(frame)) return;
-            // Drop slow consumer frames rather than blocking live video for peers.
-            if (frame.type == StreamWire.AVC_DELTA) {
-                dropDeltasUntilKeyframe = true;
-                owner.idr.set(true);
-                return;
+        }
+
+        private StreamWire.Frame pollFrame(long timeoutMs) throws InterruptedException {
+            long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            synchronized (queue) {
+                while (queue.isEmpty() && !closed.get()) {
+                    long remainingNs = deadlineNs - System.nanoTime();
+                    if (remainingNs <= 0) return null;
+                    long waitMs = remainingNs / 1_000_000L;
+                    int waitNanos = (int) (remainingNs % 1_000_000L);
+                    queue.wait(waitMs, waitNanos);
+                }
+                if (closed.get() || queue.isEmpty()) return null;
+                StreamWire.Frame next = queue.removeFirst();
+                queuedBytes -= next.payload.length;
+                return next;
             }
-            if (frame.type == StreamWire.OPUS_AUDIO) {
-                return;
-            }
-            stop();
         }
 
         void stop() {
             if (!closed.compareAndSet(false, true)) return;
+            synchronized (queue) {
+                queue.clear();
+                queuedBytes = 0;
+                queue.notifyAll();
+            }
             try { socket.close(); } catch (IOException ignored) { }
             Thread writer = writerThread;
             if (writer != null && writer != Thread.currentThread()) writer.interrupt();
@@ -247,7 +302,7 @@ final class StreamHub {
                 reader.start();
                 ByteBuffer header = ByteBuffer.allocate(StreamWire.HEADER_BYTES);
                 while (!closed.get()) {
-                    StreamWire.Frame frame = queue.poll(heartbeatMs, TimeUnit.MILLISECONDS);
+                    StreamWire.Frame frame = pollFrame(heartbeatMs);
                     if (closed.get()) break;
                     if (frame == null) frame = StreamWire.heartbeat();
                     frame.header(header);

@@ -661,11 +661,14 @@ final class BootstrapCoordinator implements AutoCloseable {
                     | OsConstants.O_CREAT | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW, 0600);
             Os.fchmod(descriptor, 0600);
             try (FileOutputStream output = new FileOutputStream(descriptor)) {
-                descriptor = null;
                 output.write(bytes);
                 output.flush();
                 output.getFD().sync();
             }
+            if (descriptor != null && descriptor.valid()) {
+                try { Os.close(descriptor); } catch (Throwable ignored) { }
+            }
+            descriptor = null;
             Os.rename(temporary.getAbsolutePath(), identityFile.getAbsolutePath());
             syncDirectory(parent);
             String pinned = readPinnedIdentity(identityFile);
@@ -675,7 +678,9 @@ final class BootstrapCoordinator implements AutoCloseable {
             throw new IdentityFailure("bootstrap_identity_invalid");
         } finally {
             Arrays.fill(bytes, (byte) 0);
-            if (descriptor != null) try { Os.close(descriptor); } catch (Throwable ignored) { }
+            if (descriptor != null && descriptor.valid()) {
+                try { Os.close(descriptor); } catch (Throwable ignored) { }
+            }
         }
     }
 
@@ -683,7 +688,6 @@ final class BootstrapCoordinator implements AutoCloseable {
         FileDescriptor descriptor = Os.open(file.getAbsolutePath(),
                 OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK, 0);
         try (FileInputStream input = new FileInputStream(descriptor)) {
-            descriptor = null;
             StructStat opened = Os.fstat(input.getFD());
             if (opened.st_dev != expected.st_dev || opened.st_ino != expected.st_ino
                     || opened.st_uid != expected.st_uid || opened.st_mode != expected.st_mode
@@ -700,7 +704,9 @@ final class BootstrapCoordinator implements AutoCloseable {
             if (input.read() != -1) throw new Exception();
             return bytes;
         } finally {
-            if (descriptor != null) try { Os.close(descriptor); } catch (Throwable ignored) { }
+            if (descriptor != null && descriptor.valid()) {
+                try { Os.close(descriptor); } catch (Throwable ignored) { }
+            }
         }
     }
 

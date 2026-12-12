@@ -21,32 +21,85 @@ struct xenoid_dir_context {
 
 static bool xenoid_dirent_hidden(const char *name, int length)
 {
-    static const char *const markers[] = {
-        "magisk", "zygisk", "frida", "xposed", "lsposed", "riru", "gum-js-loop",
-        "gmain", "gdbus", "vbox", "vmw", "xen",
-        "virtio", "virtio_blk", "virtio_pci", "virtio_net", "virtio_scsi", "virtio_mmio",
-        "xen_blkfront", "xen_netfront", "dmi",
-        "xenoid", "Xenoid", "redroid", ".fs64", ".inputd", "persist_staging",
-    };
-    static const char *const block_prefixes[] = { "vda", "vdb", "vdc" };
-    unsigned int i;
     int offset;
 
     if (!name || length <= 0 || length > 255)
         return false;
-    if ((length == 2 && !memcmp(name, "su", 2)) ||
+    if ((length == 2 && name[0] == 's' && name[1] == 'u') ||
         (length == 4 && !memcmp(name, "adbd", 4)))
         return true;
-    for (i = 0; i < sizeof(markers) / sizeof(markers[0]); i++) {
-        size_t size = strlen(markers[i]);
+    if (length < 3)
+        return false;
+    if (name[0] == 'v' && name[1] == 'd' &&
+        (name[2] == 'a' || name[2] == 'b' || name[2] == 'c'))
+        return true;
 
-        for (offset = 0; offset + size <= (size_t)length; offset++)
-            if (!memcmp(name + offset, markers[i], size))
+    /* Single-pass character-indexed scan semantically identical to the full
+     * substring marker set (note "virtio" covers virtio_* and "xen" covers
+     * xen_blkfront/xen_netfront/xenoid). */
+    for (offset = 0; offset <= length - 3; offset++) {
+        const char *p = name + offset;
+        int rem = length - offset;
+
+        switch (p[0]) {
+        case '.':
+            if ((rem >= 5 && !memcmp(p, ".fs64", 5)) ||
+                (rem >= 7 && !memcmp(p, ".inputd", 7)))
                 return true;
+            break;
+        case 'X':
+            if (rem >= 6 && !memcmp(p, "Xenoid", 6))
+                return true;
+            break;
+        case 'd':
+            if (p[1] == 'm' && p[2] == 'i')
+                return true;
+            break;
+        case 'f':
+            if (rem >= 5 && !memcmp(p, "frida", 5))
+                return true;
+            break;
+        case 'g':
+            if ((rem >= 5 && (!memcmp(p, "gmain", 5) || !memcmp(p, "gdbus", 5))) ||
+                (rem >= 11 && !memcmp(p, "gum-js-loop", 11)))
+                return true;
+            break;
+        case 'l':
+            if (rem >= 7 && !memcmp(p, "lsposed", 7))
+                return true;
+            break;
+        case 'm':
+            if (rem >= 6 && !memcmp(p, "magisk", 6))
+                return true;
+            break;
+        case 'p':
+            if (rem >= 15 && !memcmp(p, "persist_staging", 15))
+                return true;
+            break;
+        case 'r':
+            if ((rem >= 4 && !memcmp(p, "riru", 4)) ||
+                (rem >= 7 && !memcmp(p, "redroid", 7)))
+                return true;
+            break;
+        case 'v':
+            if ((p[1] == 'm' && p[2] == 'w') ||
+                (rem >= 4 && !memcmp(p, "vbox", 4)) ||
+                (rem >= 6 && !memcmp(p, "virtio", 6)))
+                return true;
+            break;
+        case 'x':
+            if ((p[1] == 'e' && p[2] == 'n') ||
+                (rem >= 6 && !memcmp(p, "xposed", 6)))
+                return true;
+            break;
+        case 'z':
+            if (rem >= 6 && !memcmp(p, "zygisk", 6))
+                return true;
+            break;
+        default:
+            break;
+        }
     }
-    for (i = 0; i < sizeof(block_prefixes) / sizeof(block_prefixes[0]); i++)
-        if (length >= 3 && !memcmp(name, block_prefixes[i], 3))
-            return true;
     return false;
 }
 

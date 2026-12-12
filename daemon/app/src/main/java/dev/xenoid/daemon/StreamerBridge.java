@@ -653,10 +653,13 @@ final class StreamerBridge implements Closeable {
                         | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0600);
                 Os.fchmod(fd, 0600);
                 try (FileOutputStream output = new FileOutputStream(fd)) {
-                    fd = null;
                     output.write(token);
                     output.getFD().sync();
                 }
+                if (fd != null && fd.valid()) {
+                    try { Os.close(fd); } catch (ErrnoException ignored) { }
+                }
+                fd = null;
                 String command = "set -eu; umask 077; d=" + RootHelper.shellQuote(RUNTIME)
                         + "; mkdir -p \"$d\";" + DIR_CHECK + "(" + LOCK
                         + "stop ''; rm -f -- \"$d\"/token-*;"

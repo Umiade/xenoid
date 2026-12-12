@@ -356,13 +356,16 @@ static int gralloc_free(alloc_device_t* dev, buffer_handle_t buffer) {
     if ((handle->flags & private_handle_t::PRIV_FLAGS_FRAMEBUFFER) != 0) {
         private_module_t* module =
                 reinterpret_cast<private_module_t*>(dev->common.module);
+        pthread_mutex_lock(&module->lock);
         const size_t bufferSize = module->finfo.line_length * module->info.yres;
-        if (bufferSize != 0 && handle->base >= module->framebuffer->base) {
+        if (bufferSize != 0 && module->framebuffer != nullptr &&
+            handle->base >= module->framebuffer->base) {
             const size_t index = (handle->base - module->framebuffer->base) / bufferSize;
             if (index < module->numBuffers) {
                 module->bufferMask &= ~(UINT32_C(1) << index);
             }
         }
+        pthread_mutex_unlock(&module->lock);
     } else {
         gralloc_module_t* module =
                 reinterpret_cast<gralloc_module_t*>(dev->common.module);

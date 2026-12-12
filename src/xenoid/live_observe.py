@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import inspect
 import json
@@ -122,7 +123,11 @@ class LiveAcceptance:
             resolved_expected.update(expected)
             resolved_expected["_acceptanceMode"] = mode
 
-            snapshot = self._manager_snapshot(manager, budget)
+            preobserved = context_values.get("observation")
+            if isinstance(preobserved, Mapping) and preobserved:
+                snapshot = preobserved
+            else:
+                snapshot = self._manager_snapshot(manager, budget)
             checks.add(
                 "observation",
                 isinstance(snapshot, Mapping) and bool(snapshot),
@@ -640,9 +645,17 @@ class LiveAcceptance:
             return {}
         client = self._call(factory, budget)
         statuses: dict[str, Mapping[str, Any]] = {}
+        # Warm transport and the container-bound token once before parallel
+        # read-only component queries.
         for name, method_name in (
             ("transport", "transport"),
             ("bootstrap", "bootstrap_status"),
+        ):
+            method = getattr(client, method_name, None)
+            value = self._call(method, budget) if callable(method) else {}
+            statuses[name] = value if isinstance(value, Mapping) else {}
+
+        parallel_targets = (
             ("health", "health"),
             ("root", "root_status"),
             ("location", "location_status"),
@@ -650,10 +663,18 @@ class LiveAcceptance:
             ("camera", "camera_status"),
             ("proxy", "proxy_status"),
             ("inspection", "inspection_status"),
-        ):
-            method = getattr(client, method_name, None)
-            value = self._call(method, budget) if callable(method) else {}
-            statuses[name] = value if isinstance(value, Mapping) else {}
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futures: list[tuple[str, concurrent.futures.Future[Any]]] = []
+            for name, method_name in parallel_targets:
+                method = getattr(client, method_name, None)
+                if callable(method):
+                    futures.append((name, pool.submit(self._call, method, budget)))
+                else:
+                    statuses[name] = {}
+            for name, future in futures:
+                value = future.result()
+                statuses[name] = value if isinstance(value, Mapping) else {}
 
         transport = statuses["transport"]
         bootstrap = statuses["bootstrap"]

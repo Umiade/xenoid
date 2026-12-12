@@ -2364,6 +2364,7 @@ class ConvergenceExecutor:
             # A starting runtime legitimately flaps adb/boot/daemon structural
             # checks inside the observation window. Re-observe while the owned
             # container keeps running and the phase deadline has room.
+            backoff = 0.5
             while result.get("observationValid") is not True:
                 current_observation = result.get("observation")
                 container_id = (
@@ -2374,11 +2375,17 @@ class ConvergenceExecutor:
                 remaining = deadline - time.monotonic() if deadline is not None else 0.0
                 if not isinstance(container_id, str) or not container_id or remaining <= 10.0:
                     break
-                time.sleep(min(5.0, remaining - 5.0))
+                time.sleep(min(backoff, remaining - 5.0))
+                backoff = min(2.0, backoff * 2.0)
+                retry_context = (
+                    {k: v for k, v in context.items() if k != "observation"}
+                    if isinstance(context, Mapping)
+                    else context
+                )
                 with reporter.heartbeat(phase, started, mode.replace("convergence-", "")):
                     result = _call_supported(
                         observe,
-                        context=context,
+                        context=retry_context,
                         expected=expected,
                         mode=mode,
                         deadline=deadline,

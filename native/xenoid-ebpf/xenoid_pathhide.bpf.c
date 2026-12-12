@@ -36,6 +36,19 @@ char LICENSE[] SEC("license") = "GPL";
 #define S_IFDIR 0040000
 #endif
 
+/* Canonical Linux VFS superblock magic values used for single-read dispatch. */
+#define XENOID_PROC_SUPER_MAGIC    0x9fa0UL
+#define XENOID_SYSFS_MAGIC         0x62656572UL
+#define XENOID_SELINUX_MAGIC       0xf97cff8cUL
+#define XENOID_CGROUP_SUPER_MAGIC  0x27e0ebUL
+#define XENOID_CGROUP2_SUPER_MAGIC 0x63677270UL
+#define XENOID_BPF_FS_MAGIC        0xcafe4a11UL
+#define XENOID_TMPFS_MAGIC         0x01021994UL
+
+#define SYSFS_CLASS_ALLOW      0
+#define SYSFS_CLASS_SELINUX    1
+#define SYSFS_CLASS_FS_SUBTREE 2
+
 #define PATH_BUF_MAX 4096
 #define PATH_BUF_PAD 32
 #define COMP_BUF_MAX 256
@@ -122,6 +135,7 @@ struct path_scratch_buf {
 	bool selinux;
 	bool prev_slash;
 	char comp[COMP_BUF_MAX + COMP_BUF_PAD];
+	__u32 comp_len;
 	bool comp_hidden;
 };
 
@@ -533,23 +547,35 @@ static __always_inline bool read_dentry_component(struct dentry *cur,
 	if (rlen <= 1 || (__u32)(rlen - 1) != dlen)
 		return false;
 	scratch->comp[COMP_BUF_MAX - 1] = 0;
+	scratch->comp_len = dlen;
 	return true;
 }
 
 static __always_inline int classify_component(struct path_scratch_buf *scratch)
 {
 	struct scratch_loop_ctx wrap = { .scratch = scratch };
+	__u32 dlen = scratch->comp_len;
+	__u32 scan_iters;
 	long loops;
 
-	if (str_eq_len(scratch->comp, "su", 2) ||
-	    str_eq_len(scratch->comp, "adbd", 4) ||
-	    str_eq_len(scratch->comp, "xenoid", 6) ||
-	    str_eq_len(scratch->comp, ".inputd", 7) ||
-	    str_eq_len(scratch->comp, ".xenoid_audio_tap", 17) ||
+	if (dlen == 2 && scratch->comp[0] == 's' && scratch->comp[1] == 'u')
+		return PATH_CLASS_DENY_HIDDEN;
+	if (dlen >= 3 && scratch->comp[0] == 'v' && scratch->comp[1] == 'd' &&
 	    is_virtio_block_dev_comp(scratch->comp))
 		return PATH_CLASS_DENY_HIDDEN;
+	/* Shortest substring in comp_scan_cb is "riru" (4 bytes). */
+	if (dlen < 4)
+		return PATH_CLASS_ALLOW;
+	if ((dlen == 4 && has_prefix(scratch->comp, "adbd", 4)) ||
+	    (dlen == 6 && has_prefix(scratch->comp, "xenoid", 6)) ||
+	    (dlen == 7 && has_prefix(scratch->comp, ".inputd", 7)) ||
+	    (dlen == 17 && has_prefix(scratch->comp, ".xenoid_audio_tap", 17)))
+		return PATH_CLASS_DENY_HIDDEN;
 	scratch->comp_hidden = false;
-	loops = bpf_loop(COMP_BUF_MAX, comp_scan_cb, &wrap, 0);
+	scan_iters = dlen - 3;
+	if (scan_iters > COMP_BUF_MAX)
+		scan_iters = COMP_BUF_MAX;
+	loops = bpf_loop(scan_iters, comp_scan_cb, &wrap, 0);
 	if (loops < 0)
 		return PATH_CLASS_UNRESOLVED;
 	return scratch->comp_hidden ? PATH_CLASS_DENY_HIDDEN : PATH_CLASS_ALLOW;
@@ -813,12 +839,11 @@ static __always_inline bool name_is(const char *address, const char *expected,
 }
 
 /* True for real Android tmpfs staging dir (s_root/vendor/persist_staging/overlay.d)
- * or dedicated tmpfs staging dir (s_root/overlay.d). Rejects /xenoid/overlay.d etc. */
-static __always_inline bool dentry_is_overlay_staging_dir(struct dentry *d)
+ * or dedicated tmpfs staging dir (s_root/overlay.d). Rejects /xenoid/overlay.d etc.
+ * Caller verifies superblock is TMPFS_MAGIC before calling. */
+static __always_inline bool dentry_is_overlay_staging_dir_tmpfs(struct dentry *d)
 {
 	struct super_block *sb;
-	struct file_system_type *fs_type;
-	const char *fs_name;
 	struct dentry *s_root;
 	struct dentry *p1;
 	struct dentry *p2;
@@ -827,16 +852,14 @@ static __always_inline bool dentry_is_overlay_staging_dir(struct dentry *d)
 
 	if (!d)
 		return false;
-	sb = BPF_CORE_READ(d, d_sb);
-	fs_type = sb ? BPF_CORE_READ(sb, s_type) : NULL;
-	fs_name = fs_type ? BPF_CORE_READ(fs_type, name) : NULL;
-	if (!name_is(fs_name, "tmpfs", 5))
-		return false;
-	s_root = BPF_CORE_READ(sb, s_root);
-	if (!s_root)
+	if (BPF_CORE_READ(d, d_name.len) != 9)
 		return false;
 	name_ptr = BPF_CORE_READ(d, d_name.name);
 	if (!name_is((const char *)name_ptr, "overlay.d", 9))
+		return false;
+	sb = BPF_CORE_READ(d, d_sb);
+	s_root = sb ? BPF_CORE_READ(sb, s_root) : NULL;
+	if (!s_root)
 		return false;
 	p1 = BPF_CORE_READ(d, d_parent);
 	if (!p1 || p1 == d)
@@ -860,6 +883,7 @@ struct dentry_walk_ctx {
 	__u8 core_state;
 	__u8 sock_child;
 	__u8 result;
+	bool is_tmpfs;
 	bool completed;
 };
 
@@ -919,7 +943,7 @@ static long dentry_walk_cb(__u32 depth, void *data)
 		w->result = PATH_CLASS_UNRESOLVED;
 		return 1;
 	}
-	if (dentry_is_overlay_staging_dir(cur)) {
+	if (w->is_tmpfs && dentry_is_overlay_staging_dir_tmpfs(cur)) {
 		if (depth == 0) {
 			w->result = PATH_CLASS_DENY_HIDDEN;
 			return 1;
@@ -962,6 +986,10 @@ static __noinline int classify_dentry_chain(struct dentry *dentry)
 	if (!scratch)
 		return PATH_CLASS_UNRESOLVED;
 
+	{
+		struct super_block *sb = BPF_CORE_READ(dentry, d_sb);
+		w.is_tmpfs = sb && BPF_CORE_READ(sb, s_magic) == XENOID_TMPFS_MAGIC;
+	}
 	w.cur = dentry;
 	w.scratch = scratch;
 	w.selinux_state = 0;
@@ -979,87 +1007,28 @@ static __noinline int classify_dentry_chain(struct dentry *dentry)
 		return PATH_CLASS_UNRESOLVED;
 	return PATH_CLASS_ALLOW;
 }
-/* AOSP 13 public.cil + app_neverallows.te: untrusted_app_all and isolated_app
- * receive no allow on cgroup/cgroup_v2 or fs_bpf inodes. With private cgroupns
- * every per-UID directory (including the hidden daemon UID) would otherwise be
- * enumerable by any unprivileged app. Privileged UIDs stay untouched. */
-static __always_inline bool inode_is_restricted_kernel_fs(struct inode *inode)
+static __always_inline unsigned long inode_sb_magic(struct inode *inode)
 {
 	struct super_block *sb;
-	struct file_system_type *type;
-	const char *name;
 
 	if (!inode)
-		return false;
+		return 0;
 	sb = BPF_CORE_READ(inode, i_sb);
-	if (!sb)
-		return false;
-	type = BPF_CORE_READ(sb, s_type);
-	name = type ? BPF_CORE_READ(type, name) : NULL;
-	return name_is(name, "cgroup2", 7) || name_is(name, "cgroup", 6) ||
-	       name_is(name, "bpf", 3);
+	return sb ? BPF_CORE_READ(sb, s_magic) : 0;
 }
 
-/* procfs /proc/fs subtree (ext4/jbd2 leak host loop/vd* devices). */
-static __noinline bool inode_is_proc_fs_subtree(struct inode *inode)
+static __always_inline bool magic_is_restricted_kernel_fs(unsigned long magic)
 {
-	struct super_block *sb;
-	struct file_system_type *type;
-	const char *fsname;
-	struct proc_inode *pi;
-	struct proc_dir_entry *pde;
-	struct proc_dir_entry *cur;
-	struct proc_dir_entry *parent;
-	struct proc_dir_entry *grandparent;
-	const char *name;
-	__u8 namelen;
-	unsigned long vfs_off;
-	int i;
-
-	if (!inode)
-		return false;
-	sb = BPF_CORE_READ(inode, i_sb);
-	if (!sb)
-		return false;
-	type = BPF_CORE_READ(sb, s_type);
-	fsname = type ? BPF_CORE_READ(type, name) : NULL;
-	if (!name_is(fsname, "proc", 4))
-		return false;
-
-	vfs_off = bpf_core_field_offset(struct proc_inode, vfs_inode);
-	pi = (struct proc_inode *)((char *)inode - vfs_off);
-	pde = BPF_CORE_READ(pi, pde);
-	if (!pde)
-		return false;
-	/* pde itself may be the direct /proc/fs child or any descendant. Walk
-	 * from the leaf (inclusive) up to proc_root and accept when the child
-	 * immediately below proc_root is exactly "fs". */
-	cur = pde;
-#pragma unroll
-	for (i = 0; i < 12; i++) {
-		if (!cur)
-			return false;
-		parent = BPF_CORE_READ(cur, parent);
-		if (!parent || parent == cur)
-			return false;
-		grandparent = BPF_CORE_READ(parent, parent);
-		if (grandparent == parent) {
-			/* cur is a direct child of proc_root. */
-			namelen = BPF_CORE_READ(cur, namelen);
-			name = BPF_CORE_READ(cur, name);
-			return namelen == 2 && name_is(name, "fs", 2);
-		}
-		cur = parent;
-	}
-	return false;
+	return magic == XENOID_CGROUP2_SUPER_MAGIC ||
+	       magic == XENOID_CGROUP_SUPER_MAGIC ||
+	       magic == XENOID_BPF_FS_MAGIC;
 }
 
-/* sysfs kernfs /sys/fs subtree (ext4 + cgroup/bpf mounts). */
-static __noinline bool inode_is_sysfs_fs_subtree(struct inode *inode)
+/* Single kernfs walk for sysfs inodes: classifies SELinux control subtree
+ * (depth < 8) with precedence over /sys/fs descendants so getattr/permission
+ * retain metadata visibility on /sys/fs/selinux while denying /sys/fs/ext4 etc. */
+static __noinline int classify_sysfs_inode(struct inode *inode)
 {
-	struct super_block *sb;
-	struct file_system_type *type;
-	const char *fsname;
 	struct kernfs_node *node;
 	struct kernfs_node *parent;
 	struct kernfs_node *grandparent;
@@ -1067,40 +1036,30 @@ static __noinline bool inode_is_sysfs_fs_subtree(struct inode *inode)
 	int i;
 
 	if (!inode)
-		return false;
-	sb = BPF_CORE_READ(inode, i_sb);
-	if (!sb)
-		return false;
-	type = BPF_CORE_READ(sb, s_type);
-	fsname = type ? BPF_CORE_READ(type, name) : NULL;
-	if (!name_is(fsname, "sysfs", 5))
-		return false;
+		return SYSFS_CLASS_ALLOW;
 	node = BPF_CORE_READ(inode, i_private);
 #pragma unroll
 	for (i = 0; i < 12; i++) {
 		if (!node)
-			return false;
+			return SYSFS_CLASS_ALLOW;
+		name = BPF_CORE_READ(node, name);
+		if (i < 8 && name_is(name, "selinux", 7))
+			return SYSFS_CLASS_SELINUX;
 		parent = BPF_CORE_READ(node, parent);
-		if (!parent)
-			return false;
-		if (parent == node) {
-			/* The kernfs root itself is not the fs directory. */
-			return false;
-		}
+		if (!parent || parent == node)
+			return SYSFS_CLASS_ALLOW;
 		grandparent = BPF_CORE_READ(parent, parent);
 		if (!grandparent) {
-			/* A NULL grandparent makes parent the kernfs root and node its
-			 * direct child. Keep the exact /sys/fs root traversable so the
-			 * SELinux compatibility subtree retains metadata/search access;
-			 * all other descendants of /sys/fs remain restricted. */
+			/* Keep exact /sys/fs root traversable (i == 0); deny
+			 * all non-selinux descendants of /sys/fs. */
 			if (i == 0)
-				return false;
-			name = BPF_CORE_READ(node, name);
-			return name_is(name, "fs", 2);
+				return SYSFS_CLASS_ALLOW;
+			return name_is(name, "fs", 2) ? SYSFS_CLASS_FS_SUBTREE
+						      : SYSFS_CLASS_ALLOW;
 		}
 		node = parent;
 	}
-	return false;
+	return SYSFS_CLASS_ALLOW;
 }
 
 static __always_inline struct dentry *inode_first_dentry(struct inode *inode)
@@ -1117,111 +1076,98 @@ static __always_inline struct dentry *inode_first_dentry(struct inode *inode)
 	return (struct dentry *)((char *)first - alias_off);
 }
 
-static __noinline bool inode_is_selinux_control(struct inode *inode)
+/* Match resolved procfs /proc/version (direct proc_dir_entry child of
+ * proc_root named "version"), checking s_magic == PROC_SUPER_MAGIC directly. */
+static __always_inline bool proc_pde_is_version(struct proc_dir_entry *pde)
 {
-	struct super_block *sb;
-	struct file_system_type *type;
-	struct kernfs_node *node;
+	struct proc_dir_entry *parent;
+	struct proc_dir_entry *grandparent;
 	const char *name;
-	int i;
 
-	if (!inode)
+	if (!pde || BPF_CORE_READ(pde, namelen) != 7)
 		return false;
-	sb = BPF_CORE_READ(inode, i_sb);
-	if (!sb)
+	name = BPF_CORE_READ(pde, name);
+	if (!name_is(name, "version", 7))
 		return false;
-	type = BPF_CORE_READ(sb, s_type);
-	if (!type)
+	parent = BPF_CORE_READ(pde, parent);
+	if (!parent || parent == pde)
 		return false;
-	name = BPF_CORE_READ(type, name);
-	if (name_is(name, "selinuxfs", 9))
-		return true;
-	if (!name_is(name, "sysfs", 5))
-		return false;
-	node = BPF_CORE_READ(inode, i_private);
-#pragma unroll
-	for (i = 0; i < 8; i++) {
-		if (!node)
-			return false;
-		name = BPF_CORE_READ(node, name);
-		if (name_is(name, "selinux", 7))
-			return true;
-		node = BPF_CORE_READ(node, parent);
-	}
-	return false;
+	grandparent = BPF_CORE_READ(parent, parent);
+	return grandparent == parent;
 }
 
-static __always_inline bool proc_pde_is_net_subtree(struct proc_dir_entry *leaf_pde)
+static __always_inline bool inode_is_proc_version_fast(struct inode *inode)
 {
+	struct proc_inode *pi;
+	struct proc_dir_entry *pde;
+	unsigned long vfs_off;
+
+	if (inode_sb_magic(inode) != XENOID_PROC_SUPER_MAGIC)
+		return false;
+	vfs_off = bpf_core_field_offset(struct proc_inode, vfs_inode);
+	pi = (struct proc_inode *)((char *)inode - vfs_off);
+	pde = BPF_CORE_READ(pi, pde);
+	return proc_pde_is_version(pde);
+}
+
+/* Single procfs classifier for inodes already known to have PROC_SUPER_MAGIC.
+ * check_net: include /proc/net & /proc/<pid>/net (true for open & rw-perm).
+ * check_version: include /proc/version (true for open, getattr, rw-perm). */
+static __noinline bool classify_proc_inode_denied(struct inode *inode,
+						  struct dentry *dentry,
+						  bool check_net,
+						  bool check_version)
+{
+	struct proc_inode *pi;
+	struct proc_dir_entry *pde;
 	struct proc_dir_entry *cur;
 	struct proc_dir_entry *parent;
 	struct proc_dir_entry *grandparent;
 	const char *name;
 	__u8 namelen;
 	__u16 mode;
-	int i;
-
-	if (!leaf_pde)
-		return false;
-	cur = BPF_CORE_READ(leaf_pde, parent);
-#pragma unroll
-	for (i = 0; i < 12; i++) {
-		if (!cur)
-			return false;
-		parent = BPF_CORE_READ(cur, parent);
-		if (!parent || parent == cur)
-			return false;
-		grandparent = BPF_CORE_READ(parent, parent);
-		if (grandparent == parent) {
-			/* Direct child of proc_root: net->proc_net anchor has
-			 * name="net", namelen=3, mode=0, parent=&proc_root. */
-			namelen = BPF_CORE_READ(cur, namelen);
-			mode = BPF_CORE_READ(cur, mode);
-			name = BPF_CORE_READ(cur, name);
-			if (namelen == 3 && (mode & S_IFMT) == 0 &&
-			    name_is(name, "net", 3))
-				return true;
-			return false;
-		}
-		cur = parent;
-	}
-	return false;
-}
-
-/* Match any resolved object in the proc-network subtree (/proc/net,
- * /proc/self/net, /proc/thread-self/net, /proc/<pid>/net,
- * /proc/<pid>/task/<tid>/net, and all files/subdirectories beneath them)
- * without matching /proc/<pid>/ns/net or other per-PID procfs entries. */
-static __noinline bool inode_is_proc_net_subtree(struct inode *inode,
-						 struct dentry *dentry)
-{
-	struct super_block *sb;
-	struct file_system_type *type;
-	const char *fsname;
-	struct proc_inode *pi;
-	struct proc_dir_entry *pde;
 	unsigned long vfs_off;
-	__u16 mode;
+	int i;
 
 	if (!inode)
 		return false;
-	sb = BPF_CORE_READ(inode, i_sb);
-	if (!sb)
-		return false;
-	type = BPF_CORE_READ(sb, s_type);
-	fsname = type ? BPF_CORE_READ(type, name) : NULL;
-	if (!name_is(fsname, "proc", 4))
-		return false;
-
 	vfs_off = bpf_core_field_offset(struct proc_inode, vfs_inode);
 	pi = (struct proc_inode *)((char *)inode - vfs_off);
 	pde = BPF_CORE_READ(pi, pde);
-	if (pde)
-		return proc_pde_is_net_subtree(pde);
+	if (pde) {
+		if (check_version && proc_pde_is_version(pde))
+			return true;
+		/* Walk leaf -> proc_root once: direct child "fs" (any depth >= 0)
+		 * or ancestor (depth >= 1) "net" with mode S_IFMT==0 (net->proc_net). */
+		cur = pde;
+#pragma unroll
+		for (i = 0; i < 13; i++) {
+			if (!cur)
+				return false;
+			parent = BPF_CORE_READ(cur, parent);
+			if (!parent || parent == cur)
+				return false;
+			grandparent = BPF_CORE_READ(parent, parent);
+			if (grandparent == parent) {
+				namelen = BPF_CORE_READ(cur, namelen);
+				name = BPF_CORE_READ(cur, name);
+				if (i < 12 && namelen == 2 && name_is(name, "fs", 2))
+					return true;
+				if (check_net && i > 0 && namelen == 3) {
+					mode = BPF_CORE_READ(cur, mode);
+					if ((mode & S_IFMT) == 0 && name_is(name, "net", 3))
+						return true;
+				}
+				return false;
+			}
+			cur = parent;
+		}
+		return false;
+	}
 
-	/* /proc/<pid>/net (or /proc/<pid>/task/<tid>/net) directory itself:
-	 * PDE(inode) is NULL; it is a directory with a task pid, no ns_ops,
-	 * d_name == "net", and a numeric PID/TID parent dentry. */
+	if (!check_net)
+		return false;
+	/* /proc/<pid>/net or /proc/<pid>/task/<tid>/net directory itself. */
 	mode = BPF_CORE_READ(inode, i_mode);
 	if ((mode & S_IFMT) != S_IFDIR)
 		return false;
@@ -1233,8 +1179,8 @@ static __noinline bool inode_is_proc_net_subtree(struct inode *inode,
 		return false;
 	{
 		const unsigned char *dname_ptr = BPF_CORE_READ(dentry, d_name.name);
-		struct dentry *parent = BPF_CORE_READ(dentry, d_parent);
-		const unsigned char *pname_ptr = parent ? BPF_CORE_READ(parent, d_name.name) : NULL;
+		struct dentry *parent_d = BPF_CORE_READ(dentry, d_parent);
+		const unsigned char *pname_ptr = parent_d ? BPF_CORE_READ(parent_d, d_name.name) : NULL;
 		char dname[8] = {};
 		char pchar = 0;
 
@@ -1250,63 +1196,14 @@ static __noinline bool inode_is_proc_net_subtree(struct inode *inode,
 	}
 }
 
-/* Match resolved procfs /proc/version (direct proc_dir_entry child of
- * proc_root named "version"), per AOSP 13 app_neverallows.te proc_version
- * restriction for all_untrusted_apps. Does not match nested entries like
- * /proc/asound/version, /proc/meminfo, or per-PID procfs entries. */
-static __always_inline bool inode_is_proc_version(struct inode *inode)
-{
-	struct super_block *sb;
-	struct file_system_type *type;
-	const char *fsname;
-	struct proc_inode *pi;
-	struct proc_dir_entry *pde;
-	struct proc_dir_entry *parent;
-	struct proc_dir_entry *grandparent;
-	const char *name;
-	__u8 namelen;
-	unsigned long vfs_off;
-
-	if (!inode)
-		return false;
-	sb = BPF_CORE_READ(inode, i_sb);
-	if (!sb)
-		return false;
-	type = BPF_CORE_READ(sb, s_type);
-	fsname = type ? BPF_CORE_READ(type, name) : NULL;
-	if (!name_is(fsname, "proc", 4))
-		return false;
-
-	vfs_off = bpf_core_field_offset(struct proc_inode, vfs_inode);
-	pi = (struct proc_inode *)((char *)inode - vfs_off);
-	pde = BPF_CORE_READ(pi, pde);
-	if (!pde)
-		return false;
-	namelen = BPF_CORE_READ(pde, namelen);
-	if (namelen != 7)
-		return false;
-	name = BPF_CORE_READ(pde, name);
-	if (!name_is(name, "version", 7))
-		return false;
-	parent = BPF_CORE_READ(pde, parent);
-	if (!parent || parent == pde)
-		return false;
-	grandparent = BPF_CORE_READ(parent, parent);
-	return grandparent == parent;
-}
-
-/* Match /proc/version whether unoverlaid (raw procfs inode) or bind-mounted
- * from a staging overlay (mnt_root == dentry and mnt_mountpoint->d_inode is
- * the underlying procfs proc_version inode). */
-static __noinline bool path_is_proc_version(struct vfsmount *vfsmnt,
-					    struct dentry *dentry,
-					    struct inode *inode)
+/* Match bind-mounted /proc/version (e.g. tmpfs overlay.d/version mounted over
+ * procfs /proc/version). Fast-exits in 2 loads when dentry != mnt_root. */
+static __noinline bool path_mount_is_proc_version(struct vfsmount *vfsmnt,
+						  struct dentry *dentry)
 {
 	struct mount *mnt;
 	int i;
 
-	if (inode_is_proc_version(inode))
-		return true;
 	if (!vfsmnt || !dentry)
 		return false;
 	mnt = vfsmount_to_mount(vfsmnt);
@@ -1329,7 +1226,7 @@ static __noinline bool path_is_proc_version(struct vfsmount *vfsmnt,
 		if (!mp)
 			return false;
 		mp_inode = BPF_CORE_READ(mp, d_inode);
-		if (inode_is_proc_version(mp_inode))
+		if (inode_is_proc_version_fast(mp_inode))
 			return true;
 		dentry = mp;
 		mnt = parent_mnt;
@@ -1338,18 +1235,19 @@ static __noinline bool path_is_proc_version(struct vfsmount *vfsmnt,
 }
 
 /* Fallback for inode_permission (which has no vfsmount) when /proc/version is
- * served via the staging tmpfs bind mount (overlay.d/version). */
-static __always_inline bool dentry_is_overlay_proc_version(struct dentry *dentry)
+ * served via the staging tmpfs bind mount (overlay.d/version). Caller verified
+ * TMPFS_MAGIC. */
+static __always_inline bool dentry_is_overlay_proc_version_tmpfs(struct dentry *dentry)
 {
 	struct dentry *parent;
 	const unsigned char *name_ptr;
 
-	if (!dentry)
+	if (!dentry || BPF_CORE_READ(dentry, d_name.len) != 7)
 		return false;
 	parent = BPF_CORE_READ(dentry, d_parent);
 	if (!parent || parent == dentry)
 		return false;
-	if (!dentry_is_overlay_staging_dir(parent))
+	if (!dentry_is_overlay_staging_dir_tmpfs(parent))
 		return false;
 	name_ptr = BPF_CORE_READ(dentry, d_name.name);
 	return name_is((const char *)name_ptr, "version", 7);
@@ -1363,6 +1261,7 @@ int BPF_PROG(xenoid_lsm_file_open, struct file *file, int ret)
 	struct vfsmount *vfsmnt;
 	struct inode *inode;
 	struct path_scratch_buf *scratch;
+	unsigned long magic;
 	__u32 key = 0;
 	unsigned int d_flags;
 	long n;
@@ -1390,20 +1289,23 @@ int BPF_PROG(xenoid_lsm_file_open, struct file *file, int ret)
 	inode = BPF_CORE_READ(file, f_inode);
 	if (!inode)
 		inode = BPF_CORE_READ(dentry, d_inode);
-	if (inode_is_selinux_control(inode)) {
+	magic = inode_sb_magic(inode);
+	if (magic == XENOID_SELINUX_MAGIC || magic_is_restricted_kernel_fs(magic)) {
 		bump_deny();
 		return -EACCES;
 	}
-	if (inode_is_restricted_kernel_fs(inode) ||
-	    inode_is_proc_fs_subtree(inode) || inode_is_sysfs_fs_subtree(inode)) {
-		bump_deny();
-		return -EACCES;
-	}
-	if (inode_is_proc_net_subtree(inode, dentry)) {
-		bump_deny();
-		return -EACCES;
-	}
-	if (path_is_proc_version(vfsmnt, dentry, inode)) {
+	if (magic == XENOID_SYSFS_MAGIC) {
+		if (classify_sysfs_inode(inode) != SYSFS_CLASS_ALLOW) {
+			bump_deny();
+			return -EACCES;
+		}
+	} else if (magic == XENOID_PROC_SUPER_MAGIC) {
+		if (classify_proc_inode_denied(inode, dentry, true, true)) {
+			bump_deny();
+			return -EACCES;
+		}
+	} else if (dentry == BPF_CORE_READ(vfsmnt, mnt_root) &&
+		   path_mount_is_proc_version(vfsmnt, dentry)) {
 		bump_deny();
 		return -EACCES;
 	}
@@ -1451,6 +1353,7 @@ int BPF_PROG(xenoid_lsm_inode_getattr, const struct path *path, int ret)
 	struct vfsmount *vfsmnt;
 	struct inode *inode;
 	struct path_scratch_buf *scratch;
+	unsigned long magic;
 	__u32 key = 0;
 	unsigned int d_flags;
 	long n;
@@ -1476,14 +1379,29 @@ int BPF_PROG(xenoid_lsm_inode_getattr, const struct path *path, int ret)
 		return 0;
 
 	inode = BPF_CORE_READ(dentry, d_inode);
-	if (inode_is_selinux_control(inode))
+	magic = inode_sb_magic(inode);
+	if (magic == XENOID_SELINUX_MAGIC)
 		return 0;
-	if (inode_is_restricted_kernel_fs(inode) ||
-	    inode_is_proc_fs_subtree(inode) || inode_is_sysfs_fs_subtree(inode)) {
+	if (magic_is_restricted_kernel_fs(magic)) {
 		bump_deny();
 		return -EACCES;
 	}
-	if (path_is_proc_version(vfsmnt, dentry, inode)) {
+	if (magic == XENOID_SYSFS_MAGIC) {
+		int sc = classify_sysfs_inode(inode);
+
+		if (sc == SYSFS_CLASS_SELINUX)
+			return 0;
+		if (sc == SYSFS_CLASS_FS_SUBTREE) {
+			bump_deny();
+			return -EACCES;
+		}
+	} else if (magic == XENOID_PROC_SUPER_MAGIC) {
+		if (classify_proc_inode_denied(inode, dentry, false, true)) {
+			bump_deny();
+			return -EACCES;
+		}
+	} else if (dentry == BPF_CORE_READ(vfsmnt, mnt_root) &&
+		   path_mount_is_proc_version(vfsmnt, dentry)) {
 		bump_deny();
 		return -EACCES;
 	}
@@ -1526,6 +1444,8 @@ int BPF_PROG(xenoid_lsm_inode_permission, struct inode *inode, int mask, int ret
 {
 	int role;
 	struct dentry *dentry;
+	unsigned long magic;
+	bool rw;
 	int cls;
 
 	if (ret != 0)
@@ -1540,17 +1460,33 @@ int BPF_PROG(xenoid_lsm_inode_permission, struct inode *inode, int mask, int ret
 		return -EACCES;
 	}
 
-	if (inode_is_selinux_control(inode)) {
-		if (mask & (MAY_READ | MAY_WRITE)) {
+	magic = inode_sb_magic(inode);
+	rw = (mask & (MAY_READ | MAY_WRITE)) != 0;
+	if (magic == XENOID_SELINUX_MAGIC) {
+		if (rw) {
 			bump_deny();
 			return -EACCES;
 		}
 		return 0;
 	}
-	if (inode_is_restricted_kernel_fs(inode) ||
-	    inode_is_proc_fs_subtree(inode) || inode_is_sysfs_fs_subtree(inode)) {
+	if (magic_is_restricted_kernel_fs(magic)) {
 		bump_deny();
 		return -EACCES;
+	}
+	if (magic == XENOID_SYSFS_MAGIC) {
+		int sc = classify_sysfs_inode(inode);
+
+		if (sc == SYSFS_CLASS_SELINUX) {
+			if (rw) {
+				bump_deny();
+				return -EACCES;
+			}
+			return 0;
+		}
+		if (sc == SYSFS_CLASS_FS_SUBTREE) {
+			bump_deny();
+			return -EACCES;
+		}
 	}
 
 	dentry = inode_first_dentry(inode);
@@ -1567,14 +1503,13 @@ int BPF_PROG(xenoid_lsm_inode_permission, struct inode *inode, int mask, int ret
 	}
 	if (dentry_is_kernel_memfd(dentry, NULL))
 		return 0;
-	if ((mask & (MAY_READ | MAY_WRITE)) &&
-	    inode_is_proc_net_subtree(inode, dentry)) {
-		bump_deny();
-		return -EACCES;
-	}
-	if ((mask & (MAY_READ | MAY_WRITE)) &&
-	    (inode_is_proc_version(inode) ||
-	     dentry_is_overlay_proc_version(dentry))) {
+	if (magic == XENOID_PROC_SUPER_MAGIC) {
+		if (classify_proc_inode_denied(inode, dentry, rw, rw)) {
+			bump_deny();
+			return -EACCES;
+		}
+	} else if (rw && magic == XENOID_TMPFS_MAGIC &&
+		   dentry_is_overlay_proc_version_tmpfs(dentry)) {
 		bump_deny();
 		return -EACCES;
 	}
@@ -1587,7 +1522,7 @@ int BPF_PROG(xenoid_lsm_inode_permission, struct inode *inode, int mask, int ret
 		return -ENOENT;
 	}
 	if (cls == PATH_CLASS_DENY_SELINUX) {
-		if (mask & (MAY_READ | MAY_WRITE)) {
+		if (rw) {
 			bump_deny();
 			return -EACCES;
 		}

@@ -2347,6 +2347,10 @@ final class ProxyStateStore {
                     throw invalid();
                 }
                 return bytes;
+            } finally {
+                if (descriptor != null && descriptor.valid()) {
+                    try { Os.close(descriptor); } catch (Throwable ignored) { }
+                }
             }
         }
 
@@ -2388,17 +2392,22 @@ final class ProxyStateStore {
                 staged = true;
                 Os.fchmod(descriptor, mode);
                 try (FileOutputStream output = new FileOutputStream(descriptor)) {
-                    descriptor = null;
                     output.write(bytes);
                     output.flush();
                     output.getFD().sync();
                 }
+                if (descriptor != null && descriptor.valid()) {
+                    try { Os.close(descriptor); } catch (Throwable ignored) { }
+                }
+                descriptor = null;
                 if (!replace && lstat(file).exists) throw invalid();
                 Os.rename(temporary.getAbsolutePath(), file.getAbsolutePath());
                 staged = false;
                 syncDirectory(file.getParentFile());
             } finally {
-                if (descriptor != null) try { Os.close(descriptor); } catch (Throwable ignored) { }
+                if (descriptor != null && descriptor.valid()) {
+                    try { Os.close(descriptor); } catch (Throwable ignored) { }
+                }
                 if (staged) try { Os.remove(temporary.getAbsolutePath()); } catch (Throwable ignored) { }
             }
         }

@@ -96,9 +96,9 @@ static spf_t real_find;
 static rcb_t real_rcb;
 static foreach_t real_foreach;
 
-static const char *spoof_value(const char *name){
+static const char *spoof_value_uid(const char *name, int is_app){
   if (!name) return NULL;
-  if (getuid() >= 10000) {
+  if (is_app) {
     const struct xenoid_hide_policy *policy = xenoid_policy_current();
     const char *override = xenoid_policy_property(policy, name);
     if (override) return override;
@@ -110,30 +110,47 @@ static const char *spoof_value(const char *name){
      from baked build.prop + xenoid-prop-area; EGL/Vulkan driver-selection
      properties (ro.hardware.egl, ro.hardware.vulkan) and service.adb.tcp.port
      retain their real working values. */
-  if (!strcmp(name, "ro.hardware")) return "raven";
-  if (!strcmp(name, "ro.boot.hardware")) return "raven";
-  if (!strcmp(name, "ro.hardware.sku")) return "G8V0U";
-  if (!strcmp(name, "ro.boot.hardware.sku")) return "G8V0U";
-  if (!strcmp(name, "ro.board.platform")) return "gs101";
-  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.gralloc")) return "raven";
-  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.graphics")) return "raven";
-  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.audio")) return "raven";
-  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.hwcomposer")) return "raven";
-  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.audio.primary")) return "raven";
-  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.camera")) return "raven";
-  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.sensors")) return "raven";
-  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.gnss")) return "raven";
-  if (getuid() >= 10000 && !strcmp(name, "ro.hardware.biometrics.fingerprint")) return "raven";
-  if (!strcmp(name, "service.adb.tls.port")) return "-1";
-  if (!strcmp(name, "init.svc.adbd")) return "stopped";
-  if (!strcmp(name, "sys.usb.config")) return "mtp";
-  if (!strcmp(name, "sys.usb.state")) return "mtp";
-  if (!strcmp(name, "persist.sys.usb.config")) return "mtp";
-  if (!strcmp(name, "ro.debuggable")) return "0";
-  if (!strcmp(name, "ro.adb.secure")) return "1";
-  if (getuid() >= 10000 && !strcmp(name, "ro.crypto.state")) return "encrypted";
-  if (getuid() >= 10000 && !strcmp(name, "ro.crypto.type")) return "file";
-  return NULL;
+  switch (name[0]) {
+  case 'r':
+    if (name[1] != 'o' || name[2] != '.') return NULL;
+    if (!strncmp(name + 3, "hardware", 8)) {
+      const char *tail = name + 11;
+      if (*tail == '\0') return "raven";
+      if (*tail != '.') return NULL;
+      tail++;
+      if (!strcmp(tail, "sku")) return "G8V0U";
+      if (!is_app) return NULL;
+      if (!strcmp(tail, "gralloc") || !strcmp(tail, "graphics") ||
+          !strcmp(tail, "audio") || !strcmp(tail, "hwcomposer") ||
+          !strcmp(tail, "audio.primary") || !strcmp(tail, "camera") ||
+          !strcmp(tail, "sensors") || !strcmp(tail, "gnss") ||
+          !strcmp(tail, "biometrics.fingerprint"))
+        return "raven";
+      return NULL;
+    }
+    if (!strcmp(name + 3, "boot.hardware")) return "raven";
+    if (!strcmp(name + 3, "boot.hardware.sku")) return "G8V0U";
+    if (!strcmp(name + 3, "board.platform")) return "gs101";
+    if (!strcmp(name + 3, "debuggable")) return "0";
+    if (!strcmp(name + 3, "adb.secure")) return "1";
+    if (is_app && !strncmp(name + 3, "crypto.", 7)) {
+      if (!strcmp(name + 10, "state")) return "encrypted";
+      if (!strcmp(name + 10, "type")) return "file";
+    }
+    return NULL;
+  case 's':
+    if (!strcmp(name, "service.adb.tls.port")) return "-1";
+    if (!strcmp(name, "sys.usb.config") || !strcmp(name, "sys.usb.state")) return "mtp";
+    return NULL;
+  case 'i':
+    if (!strcmp(name, "init.svc.adbd")) return "stopped";
+    return NULL;
+  case 'p':
+    if (!strcmp(name, "persist.sys.usb.config")) return "mtp";
+    return NULL;
+  default:
+    return NULL;
+  }
 }
 
 /* Internal staging, emulator, container, and branded service properties must
@@ -141,30 +158,51 @@ static const char *spoof_value(const char *name){
    path (find, get, read_callback, foreach). Non-app contexts (shell/adbd/root/
    system_server) are unaffected by construction, and xenoid_drm.c reads
    persist.xenoid.drm.id through RTLD_NEXT real symbols directly. */
+static int xenoid_property_hidden_uid(const char *name, int is_app){
+  if (!name || !is_app) return 0;
+  switch (name[0]) {
+  case 'p':
+    return !strncmp(name, "persist.xenoid.", 15) ||
+           !strncmp(name, "persist.redroid.", 16);
+  case 'r':
+    if (name[1] != 'o' || name[2] != '.') return 0;
+    if (!strncmp(name + 3, "boot.", 5)) {
+      const char *tail = name + 8;
+      return !strncmp(tail, "redroid_", 8) ||
+             !strcmp(tail, "use_redroid_c2") ||
+             !strcmp(tail, "use_memfd") ||
+             !strcmp(tail, "qemu");
+    }
+    if (!strncmp(name + 3, "redroid.", 8)) return 1;
+    if (!strncmp(name + 3, "kernel.", 7)) {
+      const char *tail = name + 10;
+      return !strncmp(tail, "redroid.", 8) || !strcmp(tail, "qemu");
+    }
+    if (!strncmp(name + 3, "boottime.", 9)) {
+      const char *tail = name + 12;
+      return !strncmp(tail, "redroid", 7) || !strncmp(tail, "xenoid", 6);
+    }
+    return 0;
+  case 'v':
+    return !strncmp(name, "vendor.redroid.", 15) ||
+           !strcmp(name, "vendor.rild.libpath");
+  case 'i':
+    return !strncmp(name, "init.svc.redroid", 16) ||
+           !strncmp(name, "init.svc.xenoid", 15);
+  default:
+    return 0;
+  }
+}
+
 static int xenoid_property_hidden(const char *name){
-  if (!name || getuid() < 10000) return 0;
-  if (!strncmp(name, "persist.xenoid.", 15)) return 1;
-  if (!strncmp(name, "ro.boot.redroid_", 16)) return 1;
-  if (!strncmp(name, "ro.redroid.", 11)) return 1;
-  if (!strncmp(name, "persist.redroid.", 16)) return 1;
-  if (!strncmp(name, "vendor.redroid.", 15)) return 1;
-  if (!strncmp(name, "ro.kernel.redroid.", 18)) return 1;
-  if (!strcmp(name, "ro.boot.use_redroid_c2")) return 1;
-  if (!strcmp(name, "ro.boot.use_memfd")) return 1;
-  if (!strcmp(name, "ro.kernel.qemu")) return 1;
-  if (!strcmp(name, "ro.boot.qemu")) return 1;
-  if (!strncmp(name, "init.svc.redroid", 16)) return 1;
-  if (!strncmp(name, "ro.boottime.redroid", 19)) return 1;
-  if (!strncmp(name, "init.svc.xenoid", 15)) return 1;
-  if (!strncmp(name, "ro.boottime.xenoid", 18)) return 1;
-  if (!strcmp(name, "vendor.rild.libpath")) return 1;
-  return 0;
+  return xenoid_property_hidden_uid(name, getuid() >= 10000);
 }
 
 int __system_property_get(const char *name, char *value){
   if (!real_get) real_get = (spg_t)dlsym(RTLD_NEXT, "__system_property_get");
-  if (xenoid_property_hidden(name)) { if (value) value[0] = 0; return 0; }
-  const char *sv = spoof_value(name);
+  int is_app = getuid() >= 10000;
+  if (xenoid_property_hidden_uid(name, is_app)) { if (value) value[0] = 0; return 0; }
+  const char *sv = spoof_value_uid(name, is_app);
   if (sv) { size_t n = strlen(sv); memcpy(value, sv, n + 1); return (int)n; }
   if (real_get) return real_get(name, value);
   if (value) value[0] = 0;
@@ -178,23 +216,37 @@ static const char xenoid_prop_token_tls;
 static const char xenoid_prop_token_tls_enable;
 static const char xenoid_prop_token_crypto_state;
 static const char xenoid_prop_token_crypto_type;
-static const void *synthetic_prop_token(const char *name){
+static const void *synthetic_prop_token_uid(const char *name, int is_app){
   if (!name) return NULL;
-  if (getuid() >= 10000) {
+  switch (name[0]) {
+  case 's':
+    if (strcmp(name, "service.adb.tls.port") != 0) return NULL;
+    break;
+  case 'p':
+    if (strcmp(name, "persist.adb.tls_server.enable") != 0) return NULL;
+    break;
+  case 'r':
+    if (!is_app || (strcmp(name, "ro.crypto.state") != 0 &&
+                    strcmp(name, "ro.crypto.type") != 0))
+      return NULL;
+    break;
+  default:
+    return NULL;
+  }
+  if (is_app) {
     const struct xenoid_hide_policy *policy = xenoid_policy_current();
     if (xenoid_policy_property(policy, name)) return NULL;
     if (!policy->hide_adb && xenoid_policy_adb_property(name)) return NULL;
   }
-  if (!strcmp(name, "service.adb.tls.port")) return &xenoid_prop_token_tls;
-  if (!strcmp(name, "persist.adb.tls_server.enable")) return &xenoid_prop_token_tls_enable;
-  if (getuid() >= 10000 && !strcmp(name, "ro.crypto.state")) return &xenoid_prop_token_crypto_state;
-  if (getuid() >= 10000 && !strcmp(name, "ro.crypto.type")) return &xenoid_prop_token_crypto_type;
-  return NULL;
+  if (name[0] == 's') return &xenoid_prop_token_tls;
+  if (name[0] == 'p') return &xenoid_prop_token_tls_enable;
+  return name[10] == 's' ? &xenoid_prop_token_crypto_state : &xenoid_prop_token_crypto_type;
 }
 const void *__system_property_find(const char *name){
   if (!real_find) real_find = (spf_t)dlsym(RTLD_NEXT, "__system_property_find");
-  if (xenoid_property_hidden(name)) return NULL;
-  const void *token = synthetic_prop_token(name);
+  int is_app = getuid() >= 10000;
+  if (xenoid_property_hidden_uid(name, is_app)) return NULL;
+  const void *token = synthetic_prop_token_uid(name, is_app);
   if (token) return token;
   return real_find ? real_find(name) : NULL;
 }
@@ -205,8 +257,9 @@ const void *__system_property_find(const char *name){
 struct rcb_wrap { rcb_cb_t cb; void *cookie; };
 static void rcb_wrap_cb(void *cookie, const char *name, const char *value, uint32_t serial){
   struct rcb_wrap *w = (struct rcb_wrap *)cookie;
-  if (xenoid_property_hidden(name)) { w->cb(w->cookie, name, "", 0u); return; }
-  const char *sv = spoof_value(name);
+  int is_app = getuid() >= 10000;
+  if (xenoid_property_hidden_uid(name, is_app)) { w->cb(w->cookie, name, "", 0u); return; }
+  const char *sv = spoof_value_uid(name, is_app);
   w->cb(w->cookie, name, sv ? sv : value, sv ? 2u : serial);
 }
 

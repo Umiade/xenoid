@@ -237,6 +237,9 @@ _BASE_ENV = (
     *_ANDROID_ENV,
 )
 _DOCKER_ENV = ("DOCKER_HOST", "DOCKER_CONTEXT", "COLIMA_PROFILE", "SSH_AUTH_SOCK")
+# Transient session socket paths must be forwarded to build subprocesses without
+# invalidating deterministic build identities across logins or host reboots.
+_NON_IDENTITY_ENV = frozenset({"SSH_AUTH_SOCK"})
 # scripts/platform-libs.sh pins extracted bytes by SHA-256, so the Docker engine
 # is not a tool identity input; its selection environment is still forwarded for
 # the cold-cache extraction path.
@@ -797,6 +800,7 @@ class ArtifactBuilder:
         self._digest_store_loaded = False
         self._digest_store_mutex = threading.Lock()
         self._version_digest_cache: dict[tuple[Any, ...], str] = {}
+        self._persistent_version_digests: dict[str, tuple[list[tuple[Any, ...]], str]] = {}
         self._tool_identity_cache: dict[
             tuple[Any, ...],
             Mapping[str, Any],
@@ -1235,6 +1239,7 @@ class ArtifactBuilder:
         environment = {
             name: self._requested_environment.get(name, "")
             for name in sorted(set(_BASE_ENV).union(target.environment))
+            if name not in _NON_IDENTITY_ENV
         }
         input_payload = {
             "schema": 1,
@@ -1326,20 +1331,29 @@ class ArtifactBuilder:
         with self._digest_store_mutex:
             if self._digest_store_loaded:
                 return
-            for fingerprint, digest in _read_digest_store(store).items():
+            entries, versions = _read_digest_store_full(store)
+            for fingerprint, digest in entries.items():
                 self._file_digest_cache.setdefault(fingerprint, digest)
+            version_store = getattr(self, "_persistent_version_digests", None)
+            if isinstance(version_store, dict):
+                for key, value in versions.items():
+                    version_store.setdefault(key, value)
             self._digest_store_loaded = True
 
     def _save_digest_store(self) -> None:
         store = self._digest_store()
         if store is None or not self._digest_store_loaded:
             return
+        lock_root = getattr(self, "_lock_root", None)
+        if lock_root is None:
+            return
         # Entries whose file changed within the timestamp-granularity window
         # are not persisted: a same-tick rewrite would otherwise be invisible.
         racy_after_ns = time.time_ns() - _DIGEST_RACY_WINDOW_NS
         try:
-            with self._file_lock(self._lock_root / "digests.lock"):
-                candidates = dict(_read_digest_store(store))
+            with self._file_lock(lock_root / "digests.lock"):
+                existing_entries, existing_versions = _read_digest_store_full(store)
+                candidates = dict(existing_entries)
                 candidates.update(dict(self._file_digest_cache))
                 current: dict[str, tuple[tuple[Any, ...], str]] = {}
                 for fingerprint, digest in candidates.items():
@@ -1357,7 +1371,33 @@ class ArtifactBuilder:
                     resolved: [*fingerprint[1:], digest]
                     for resolved, (fingerprint, digest) in sorted(current.items())
                 }
-                payload = _canonical_json({"schema": _DIGEST_STORE_SCHEMA, "entries": entries})
+                version_candidates = dict(existing_versions)
+                version_store = getattr(self, "_persistent_version_digests", None)
+                if isinstance(version_store, dict):
+                    version_candidates.update(version_store)
+                serialized_versions: dict[str, Any] = {}
+                for vkey, (fps, vdigest) in sorted(version_candidates.items()):
+                    valid = True
+                    encoded_fps: list[list[Any]] = []
+                    for fp in fps:
+                        try:
+                            live = self._file_fingerprint(Path(fp[0]))
+                        except OSError:
+                            valid = False
+                            break
+                        if live != fp or max(live[5], live[6]) >= racy_after_ns:
+                            valid = False
+                            break
+                        encoded_fps.append(list(fp))
+                    if valid and encoded_fps:
+                        serialized_versions[vkey] = [encoded_fps, vdigest]
+                payload = _canonical_json(
+                    {
+                        "schema": _DIGEST_STORE_SCHEMA,
+                        "entries": entries,
+                        "versions": serialized_versions,
+                    }
+                )
                 _atomic_write(store, payload, 0o600)
         except (ArtifactError, OSError, ValueError):
             # The store is an accelerator only; identity never depends on it.
@@ -1548,6 +1588,77 @@ class ArtifactBuilder:
         candidate = sdk / "ndk" / version
         return candidate if candidate.is_dir() else None
 
+    def _version_extra_fingerprints(self, command: tuple[str, ...]) -> list[tuple[Any, ...]] | None:
+        """Return stat fingerprints of executables and wrapper-resolved targets.
+
+        Returns None when the command depends on external daemon state (e.g.
+        docker server version) or wrapper state cannot be pinned safely.
+        """
+        exe_path = Path(command[0])
+        exe_name = exe_path.name
+        # Docker daemon version depends on the remote/Colima engine, not only
+        # the local CLI binary; keep it in-memory only.
+        if exe_name == "docker" and len(command) >= 2 and command[1] == "version":
+            return None
+        fps: list[tuple[Any, ...]] = []
+        seen: set[str] = set()
+
+        def add_file(candidate: Path) -> bool:
+            try:
+                fp = self._file_fingerprint(candidate)
+            except OSError:
+                return False
+            if fp[0] not in seen:
+                seen.add(fp[0])
+                fps.append(fp)
+            return True
+
+        if not add_file(exe_path):
+            return None
+        if exe_name == "java":
+            resolved = Path(fps[0][0])
+            release_file = resolved.parent.parent / "release"
+            if release_file.is_file():
+                add_file(release_file)
+            java_home = self._requested_environment.get("JAVA_HOME")
+            if java_home:
+                jh_release = Path(java_home) / "release"
+                if jh_release.is_file():
+                    add_file(jh_release)
+        elif exe_name == "rustup":
+            home = Path(self._requested_environment.get("HOME", str(Path.home())))
+            rustup_home = Path(
+                self._requested_environment.get("RUSTUP_HOME", str(home / ".rustup"))
+            )
+            settings = rustup_home / "settings.toml"
+            if settings.is_file():
+                add_file(settings)
+            toolchains = sorted((rustup_home / "toolchains").glob("stable-*/bin/rustc"))
+            if not toolchains or not add_file(toolchains[-1]):
+                return None
+        elif exe_name in ("gradle", "gradlew"):
+            wrapper_props = self.project_root / "daemon" / "gradle" / "wrapper" / "gradle-wrapper.properties"
+            if wrapper_props.is_file():
+                add_file(wrapper_props)
+            java_home = self._requested_environment.get("JAVA_HOME")
+            java_bin = (
+                Path(java_home) / "bin" / "java"
+                if java_home
+                else (
+                    Path(found)
+                    if (found := shutil.which("java", path=self._requested_environment.get("PATH", os.defpath)))
+                    else None
+                )
+            )
+            if java_bin is None or not add_file(java_bin):
+                return None
+        elif exe_name == "docker" and len(command) >= 2 and command[1] == "buildx":
+            home = Path(self._requested_environment.get("HOME", str(Path.home())))
+            plugin = home / ".docker" / "cli-plugins" / "docker-buildx"
+            if not plugin.is_file() or not add_file(plugin):
+                return None
+        return fps
+
     def _version_digest(self, command: tuple[str, ...]) -> str:
         environment = {
             "LC_ALL": "C",
@@ -1567,6 +1678,34 @@ class ArtifactBuilder:
         cached = self._version_digest_cache.get(cache_key)
         if cached is not None:
             return cached
+        self._load_digest_store()
+        persistent_fps = self._version_extra_fingerprints(command)
+        persistent_key: str | None = None
+        version_store = getattr(self, "_persistent_version_digests", None)
+        if persistent_fps is not None and isinstance(version_store, dict):
+            env_pins = {
+                k: self._requested_environment.get(k, "")
+                for k in (
+                    "PATH",
+                    "HOME",
+                    "JAVA_HOME",
+                    "ANDROID_HOME",
+                    "ANDROID_SDK_ROOT",
+                    "ANDROID_NDK_HOME",
+                    "ANDROID_NDK_ROOT",
+                    "RUSTUP_TOOLCHAIN",
+                    "RUSTUP_HOME",
+                    "CARGO_HOME",
+                    "XENOID_NDK_VERSION",
+                    "DEVELOPER_DIR",
+                    "SDKROOT",
+                )
+            }
+            persistent_key = _canonical_digest({"cmd": list(command), "env": env_pins})
+            stored = version_store.get(persistent_key)
+            if stored is not None and stored[0] == persistent_fps:
+                self._version_digest_cache[cache_key] = stored[1]
+                return stored[1]
         result = run_bounded(
             command,
             cwd=self.project_root,
@@ -1584,6 +1723,13 @@ class ArtifactBuilder:
             ).encode("utf-8", "replace")
         digest = hashlib.sha256(payload).hexdigest()
         self._version_digest_cache[cache_key] = digest
+        if (
+            persistent_key is not None
+            and persistent_fps is not None
+            and isinstance(version_store, dict)
+            and result.returncode is not None
+        ):
+            version_store[persistent_key] = (persistent_fps, digest)
         return digest
 
     def _execution_environment(self, target: BuildTarget, allocation: int) -> dict[str, str]:
@@ -2231,12 +2377,14 @@ def _manifest_digest(records: Sequence[ArtifactRecord]) -> str:
     return _canonical_digest(tuples)
 
 
-def _read_digest_store(path: Path) -> dict[tuple[Any, ...], str]:
+def _read_digest_store_full(
+    path: Path,
+) -> tuple[dict[tuple[Any, ...], str], dict[str, tuple[list[tuple[Any, ...]], str]]]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
-        return {}
+        return {}, {}
     try:
         info = os.fstat(fd)
         if (
@@ -2245,18 +2393,18 @@ def _read_digest_store(path: Path) -> dict[tuple[Any, ...], str]:
             or stat.S_IMODE(info.st_mode) & 0o077
             or info.st_size > _MAX_DIGEST_STORE_BYTES
         ):
-            return {}
+            return {}, {}
         with os.fdopen(os.dup(fd), "rb") as handle:
             document = json.loads(handle.read(_MAX_DIGEST_STORE_BYTES + 1))
     except (OSError, ValueError):
-        return {}
+        return {}, {}
     finally:
         os.close(fd)
     if not isinstance(document, dict) or document.get("schema") != _DIGEST_STORE_SCHEMA:
-        return {}
+        return {}, {}
     entries = document.get("entries")
     if not isinstance(entries, dict):
-        return {}
+        return {}, {}
     loaded: dict[tuple[Any, ...], str] = {}
     for resolved, value in entries.items():
         if (
@@ -2270,7 +2418,42 @@ def _read_digest_store(path: Path) -> dict[tuple[Any, ...], str]:
         ):
             continue
         loaded[(resolved, *value[:6])] = value[6]
-    return loaded
+    versions_loaded: dict[str, tuple[list[tuple[Any, ...]], str]] = {}
+    raw_versions = document.get("versions")
+    if isinstance(raw_versions, dict):
+        for vkey, value in raw_versions.items():
+            if (
+                not isinstance(vkey, str)
+                or _SHA256_RE.match(vkey) is None
+                or not isinstance(value, list)
+                or len(value) != 2
+                or not isinstance(value[0], list)
+                or not value[0]
+                or not isinstance(value[1], str)
+                or _SHA256_RE.match(value[1]) is None
+            ):
+                continue
+            fps: list[tuple[Any, ...]] = []
+            valid = True
+            for fp in value[0]:
+                if (
+                    not isinstance(fp, list)
+                    or len(fp) != 7
+                    or not isinstance(fp[0], str)
+                    or not fp[0].startswith("/")
+                    or not all(type(item) is int for item in fp[1:])
+                ):
+                    valid = False
+                    break
+                fps.append(tuple(fp))
+            if valid:
+                versions_loaded[vkey] = (fps, value[1])
+    return loaded, versions_loaded
+
+
+def _read_digest_store(path: Path) -> dict[tuple[Any, ...], str]:
+    entries, _ = _read_digest_store_full(path)
+    return entries
 
 
 def _atomic_write(path: Path, payload: bytes, mode: int) -> None:

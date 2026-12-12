@@ -5173,6 +5173,20 @@ def cmd_port(args: argparse.Namespace) -> int:
     return _emit_research_result(args, controller.port_forward_reconcile())
 
 
+def cmd_gc(args: argparse.Namespace) -> int:
+    from .gc import run_gc
+
+    result = run_gc(
+        args.project_root,
+        dry_run=bool(args.dry_run),
+        keep_images=max(0, int(args.keep_images)),
+        include_fstrim=bool(args.include_fstrim),
+        instance_name=getattr(args, "instance_name", None),
+    )
+    print_json(result)
+    return 0 if result.get("ok") is True else 1
+
+
 def cmd_jdwp(args: argparse.Namespace) -> int:
     action = args.jdwp_action
     if action == "list":
@@ -6352,6 +6366,24 @@ def build_parser() -> argparse.ArgumentParser:
     tinst.add_argument("--timeout", dest="timeout_seconds", type=int, default=600)
     tinst.set_defaults(func=cmd_test_instrument)
 
+    s = sub.add_parser(
+        "gc",
+        help="reclaim unreferenced Xenoid build objects, old derived images, and stale temp dirs",
+    )
+    s.add_argument("--dry-run", action="store_true", help="report reclaimable items without deleting")
+    s.add_argument(
+        "--keep-images",
+        type=int,
+        default=2,
+        help="number of recent unreferenced derived runtime images to retain (default: 2)",
+    )
+    s.add_argument(
+        "--include-fstrim",
+        action="store_true",
+        help="run engine-host fstrim on Colima backing storage after pruning",
+    )
+    s.set_defaults(func=cmd_gc)
+
     s = sub.add_parser("capture", help="zero-footprint host-side packet capture (PCAP)")
     cap_sub = s.add_subparsers(dest="capture_action", required=True)
     cstart = cap_sub.add_parser("start")
@@ -6530,6 +6562,8 @@ def _command_mutates_instance(args: argparse.Namespace) -> bool:
         return False
     if handler_name == "cmd_inspect" and args.inspect_action in {"status", "ca-list"}:
         return False
+    if handler_name == "cmd_gc":
+        return False
     if handler_name in {"cmd_up", "cmd_delete"} and bool(getattr(args, "dry_run", False)):
         return False
     if handler_name in {"cmd_proxy_status", "cmd_device_keybox_status"} and not getattr(
@@ -6592,6 +6626,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "build",
             "console",
             "fleet",
+            "gc",
             "init",
             "install-runtime",
             "package-release",

@@ -98,13 +98,19 @@ def build_doctor_report(
     status = manager.status()
     running = bool(status.get("running"))
     status_healthy = status.get("ok") is True
+    fresh_observation = getattr(manager, "_last_status_observation", None)
     preflight = _preflight(
         manager,
         context.project_root,
         time.monotonic() + (300.0 if full else 120.0),
     )
 
-    observed_storage = manager.storage_status()
+    if isinstance(fresh_observation, dict) and isinstance(
+        fresh_observation.get("storage"), dict
+    ):
+        observed_storage = dict(fresh_observation["storage"])
+    else:
+        observed_storage = manager.storage_status()
     if (
         not running
         and not require_runtime
@@ -140,8 +146,13 @@ def build_doctor_report(
     }
 
     if running:
+        live_context: Any = (
+            {"manager": manager, "observation": fresh_observation}
+            if isinstance(fresh_observation, dict) and fresh_observation
+            else manager
+        )
         live = LiveAcceptance(manager).observe(
-            manager,
+            live_context,
             {},
             gate_profile,
             time.monotonic() + (900.0 if full else 300.0),

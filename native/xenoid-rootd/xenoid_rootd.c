@@ -303,10 +303,10 @@ static int wait_for_request_data(int fd, int64_t deadline) {
   return (descriptor.revents & POLLIN) ? 1 : 0;
 }
 
-static ssize_t find_header_end(const unsigned char *buffer, size_t length) {
+static ssize_t find_header_end_from(const unsigned char *buffer, size_t start, size_t length) {
   size_t index;
   if (length < 4) return -1;
-  for (index = 0; index + 3 < length; index++) {
+  for (index = start; index + 3 < length; index++) {
     if (buffer[index] == '\r' && buffer[index + 1] == '\n'
         && buffer[index + 2] == '\r' && buffer[index + 3] == '\n') {
       return (ssize_t)(index + 4);
@@ -349,10 +349,11 @@ static int read_http_request(int fd, char *request_id, long *timeout_ms,
       if (monotonic_ms() >= deadline) FINISH_REQUEST(408);
       continue;
     }
+    size_t prev_used = used;
     count = recv(fd, buffer + used, sizeof(buffer) - used, 0);
     if (count <= 0) FINISH_REQUEST(-1);
     used += (size_t)count;
-    header_end = find_header_end(buffer, used);
+    header_end = find_header_end_from(buffer, prev_used >= 3 ? prev_used - 3 : 0, used);
     if (header_end < 0 && used >= MAX_HEADER_BYTES) FINISH_REQUEST(400);
     if (header_end > MAX_HEADER_BYTES) FINISH_REQUEST(400);
   }
@@ -536,16 +537,22 @@ static void execute_command(int client_fd, const unsigned char *command,
   setpgid(child, child);
   set_nonblocking(output_pipe[0]);
 
+  int reap_poll_ms = 5;
   while (!(reaped && pipe_eof)) {
     struct pollfd descriptors[2];
     int ready;
-    descriptors[0].fd = output_pipe[0];
+    int poll_slice = pipe_eof ? reap_poll_ms : IO_POLL_MS;
+    descriptors[0].fd = pipe_eof ? -1 : output_pipe[0];
     descriptors[0].events = POLLIN | POLLHUP;
     descriptors[0].revents = 0;
     descriptors[1].fd = client_fd;
     descriptors[1].events = POLLIN | POLLRDHUP;
     descriptors[1].revents = 0;
-    ready = poll(descriptors, 2, remaining_ms(deadline, IO_POLL_MS));
+    ready = poll(descriptors, 2, remaining_ms(deadline, poll_slice));
+    if (pipe_eof && reap_poll_ms < IO_POLL_MS) {
+      reap_poll_ms *= 2;
+      if (reap_poll_ms > IO_POLL_MS) reap_poll_ms = IO_POLL_MS;
+    }
     if (ready < 0 && errno != EINTR) {
       result->error_code = "rootd_exec_failed";
       break;
@@ -559,7 +566,7 @@ static void execute_command(int client_fd, const unsigned char *command,
       result->error_code = "rootd_cancelled";
       break;
     }
-    if (descriptors[0].revents & (POLLIN | POLLHUP)) {
+    if (!pipe_eof && (descriptors[0].revents & (POLLIN | POLLHUP))) {
       for (;;) {
         unsigned char chunk[4096];
         ssize_t count = read(output_pipe[0], chunk, sizeof(chunk));

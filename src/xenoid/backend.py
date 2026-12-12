@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import concurrent.futures
 import base64
 import ctypes
 import ctypes.util
@@ -702,8 +703,62 @@ class RuntimeManager:
         self._selected_runtime_image: Optional[dict[str, Any]] = None
         self._shared_protection: Optional[SharedProtectionManager] = None
         self._shared_protection_capability: Optional[str] = None
+        self._cached_daemon_client: Optional[DaemonClient] = None
+        self._last_artifact_builder: Optional[ArtifactBuilder] = None
+        self._last_status_observation: Optional[dict[str, Any]] = None
+        self._docker_inspect_cache: Optional[
+            dict[tuple[str, str], tuple[Optional[dict[str, Any]], Any]]
+        ] = None
+        self._docker_inspect_depth = 0
+        self._docker_inspect_lock = threading.RLock()
         self.cancellation_event: Any = None
         self.ensure_instance_lease()
+
+    @contextmanager
+    def _observation_cache(self) -> Iterator[None]:
+        """Deduplicate Docker inspect calls within one read-only observation pass."""
+        with self._docker_inspect_lock:
+            self._docker_inspect_depth += 1
+            if self._docker_inspect_cache is None:
+                self._docker_inspect_cache = {}
+        try:
+            yield
+        finally:
+            with self._docker_inspect_lock:
+                self._docker_inspect_depth = max(0, self._docker_inspect_depth - 1)
+                if self._docker_inspect_depth == 0:
+                    self._docker_inspect_cache = None
+
+    def _invalidate_runtime_caches(self) -> None:
+        with self._docker_inspect_lock:
+            if self._docker_inspect_cache is not None:
+                self._docker_inspect_cache.clear()
+        client = getattr(self, "_cached_daemon_client", None)
+        if client is not None:
+            client._clear_token()
+            self._cached_daemon_client = None
+        self._last_status_observation = None
+
+    def _cleanup_adb_runtime_links(self) -> None:
+        """Best-effort cleanup of instance-owned host ADB forward and transport."""
+        adb_bin = which("adb")
+        if adb_bin is None or Path(adb_bin).name != "adb":
+            return
+        for args in (
+            [adb_bin, "-s", self.adb_target, "forward", "--remove", f"tcp:{self.lease.host_daemon_port}"],
+            [adb_bin, "disconnect", self.adb_target],
+        ):
+            try:
+                subprocess.run(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+            except Exception:
+                pass
 
     def ensure_instance_lease(self) -> InstanceLease:
         validated_lease = InstanceLease.from_dict(asdict(self.lease))
@@ -1429,6 +1484,12 @@ class RuntimeManager:
                             "endpoint": canonical_endpoint,
                             "hostAdbPort": port,
                         }
+                    if identity is None:
+                        start_id = str(record.get("processStart") or "")
+                        with _LOCAL_SPAWNED_TUNNELS_LOCK:
+                            owned_local = (pid, start_id) in _LOCAL_SPAWNED_TUNNELS
+                        if owned_local:
+                            _reap_child_nohang(pid, start_id)
                     if identity is not None or self._adb_tunnel_pid_exists(pid):
                         raise InstanceError(
                             "adb_tunnel_pid_mismatch",
@@ -1920,10 +1981,12 @@ class RuntimeManager:
         else:
             return {"ok": False, "error": "engine_unavailable"}
         deadline = time.monotonic() + 60.0
+        backoff = 0.25
         while time.monotonic() < deadline:
             if self.engine_reachable():
                 return {"ok": True, "started": True}
-            time.sleep(2.0)
+            time.sleep(min(backoff, max(0.05, deadline - time.monotonic())))
+            backoff = min(1.0, backoff * 2.0)
         return {"ok": False, "error": "engine_start_timeout"}
 
     def google_runtime_spec(
@@ -2658,8 +2721,24 @@ cat >/dev/null
                     process.wait()
 
     def shared_protection_status(self) -> dict[str, Any]:
-        status = dict(self.shared_protection_manager().status())
-        statfs_fsid = self.shared_protection_manager().statfs_fsid_status()
+        manager = self.shared_protection_manager()
+        if (
+            getattr(self, "_shared_protection_capability", None) is None
+            and type(self)._shared_protection_engine_lock is RuntimeManager._shared_protection_engine_lock
+            and "_shared_protection_engine_lock" not in self.__dict__
+            and type(manager).status is SharedProtectionManager.status
+            and type(manager).statfs_fsid_status is SharedProtectionManager.statfs_fsid_status
+        ):
+            try:
+                with self._shared_protection_engine_lock():
+                    status = dict(manager.status())
+                    statfs_fsid = manager.statfs_fsid_status()
+            except BaseException:
+                status = dict(manager.status())
+                statfs_fsid = manager.statfs_fsid_status()
+        else:
+            status = dict(manager.status())
+            statfs_fsid = manager.statfs_fsid_status()
         status["statfsFsid"] = statfs_fsid
         if (
             status.get("ok") is True
@@ -2896,24 +2975,40 @@ cat >/dev/null
         *,
         timeout: Optional[float] = None,
     ) -> tuple[Optional[dict[str, Any]], Any]:
+        cache_key = (object_type, name)
+        inspect_lock = getattr(self, "_docker_inspect_lock", None)
+        if inspect_lock is not None:
+            with inspect_lock:
+                cache = getattr(self, "_docker_inspect_cache", None)
+                if cache is not None and cache_key in cache:
+                    return cache[cache_key]
         proc = run(
             [*self.docker_base_cmd(), object_type, "inspect", name],
             env=self.docker_env(),
             timeout=timeout,
         )
         if proc.returncode != 0:
-            return None, proc
-        try:
-            payload = json.loads(proc.stdout)
-        except (TypeError, json.JSONDecodeError):
-            return {}, proc
-        if (
-            not isinstance(payload, list)
-            or len(payload) != 1
-            or not isinstance(payload[0], dict)
-        ):
-            return {}, proc
-        return payload[0], proc
+            result: tuple[Optional[dict[str, Any]], Any] = (None, proc)
+        else:
+            try:
+                payload = json.loads(proc.stdout)
+            except (TypeError, json.JSONDecodeError):
+                result = ({}, proc)
+            else:
+                if (
+                    not isinstance(payload, list)
+                    or len(payload) != 1
+                    or not isinstance(payload[0], dict)
+                ):
+                    result = ({}, proc)
+                else:
+                    result = (payload[0], proc)
+        if inspect_lock is not None:
+            with inspect_lock:
+                cache = getattr(self, "_docker_inspect_cache", None)
+                if cache is not None:
+                    cache[cache_key] = result
+        return result
 
     @staticmethod
     def _runtime_record_seed_contract(
@@ -4864,12 +4959,14 @@ cat >/dev/null
         """Wait for Android boot via docker exec; independent of adb state."""
         deadline = time.time() + timeout_sec
         last: dict[str, Any] = {}
+        backoff = 0.25
         while time.time() < deadline:
             r = self.docker_exec(["getprop", "sys.boot_completed"], timeout=10)
             last = r
             if r.get("ok") and r.get("stdout", "").strip() == "1":
                 return {"ok": True}
-            time.sleep(2)
+            time.sleep(min(backoff, max(0.05, deadline - time.time())))
+            backoff = min(1.0, backoff * 2.0)
         return {"ok": False, "error": "timeout waiting for Android boot via docker exec", "last": last}
     def ensure_adb_authorized_key(self) -> dict[str, Any]:
         """Authorize the current host ADB identity before the first TCP connection."""
@@ -4903,10 +5000,30 @@ cat >/dev/null
         if not public_key:
             return {"ok": False, "error": "host ADB public key not found"}
 
-        existing = self.docker_exec(
-            ["sh", "-c", "cat /data/misc/adb/adb_keys 2>/dev/null || true"]
+        probe = self.docker_exec(
+            [
+                "sh",
+                "-c",
+                "target=/data/misc/adb/adb_keys; "
+                "if [ -f \"$target\" ] && [ ! -L \"$target\" ]; then "
+                "printf 'META=%s\\n' \"$(stat -c '%u:%g:%a' \"$target\" 2>/dev/null || true)\"; "
+                "cat \"$target\" 2>/dev/null || true; fi",
+            ]
         ).get("stdout", "")
-        keys = [line.strip() for line in str(existing).splitlines() if line.strip()]
+        probe_lines = str(probe).splitlines()
+        meta_ok = False
+        key_lines = probe_lines
+        if probe_lines and probe_lines[0].startswith("META="):
+            meta_ok = probe_lines[0] == "META=1000:2000:640"
+            key_lines = probe_lines[1:]
+        keys = [line.strip() for line in key_lines if line.strip()]
+        if public_key in keys and meta_ok:
+            return {
+                "ok": True,
+                "source": label,
+                "keyCount": len(keys),
+                "alreadyPresent": True,
+            }
         if public_key not in keys:
             keys.append(public_key)
         payload = "\n".join(keys) + "\n"
@@ -5510,6 +5627,7 @@ cat >/dev/null
         state = container.get("State")
         running = isinstance(state, Mapping) and state.get("Running") is True
         if not running:
+            self._invalidate_runtime_caches()
             unregistered = self.shared_protection_manager().unregister_runtime_scope(container_id)
             if unregistered.get("ok") is not True:
                 return {
@@ -5517,6 +5635,7 @@ cat >/dev/null
                     "ok": False,
                     "error": str(unregistered.get("error") or "shared_protection_scope_unregister_failed"),
                 }
+            self._cleanup_adb_runtime_links()
             try:
                 tunnel_cleanup = self.close_adb_tunnel()
             except InstanceError as exc:
@@ -5566,10 +5685,12 @@ cat >/dev/null
         if stopped.returncode != 0:
             result["error"] = "container_stop_failed"
             return result
+        self._invalidate_runtime_caches()
         unregistered = self.shared_protection_manager().unregister_runtime_scope(container_id)
         if unregistered.get("ok") is not True:
             result["error"] = str(unregistered.get("error") or "shared_protection_scope_unregister_failed")
             return result
+        self._cleanup_adb_runtime_links()
         try:
             tunnel_cleanup = self.close_adb_tunnel()
         except InstanceError as exc:
@@ -6875,17 +6996,38 @@ cat >/dev/null
         return {"ok": True, "code": None, "detail": None}
 
     def _microg_process_identity(self, process: str) -> Optional[tuple[int, int]]:
-        pid_output = self._adb_shell_text(["pidof", process], timeout=10)
-        if not pid_output or not pid_output.strip().isdigit():
+        # Read pid, /proc/<pid>/stat, and /proc/uptime in a single adb shell
+        # invocation so callers avoid a second serial adb round-trip and know
+        # exact continuous process uptime.
+        output = self._adb_shell_text(
+            [
+                f"p=$(pidof {shlex.quote(process)}) || exit 1; "
+                'set -- $p; [ $# -eq 1 ] || exit 1; '
+                'printf "%s\\n" "$1"; cat "/proc/$1/stat" /proc/uptime'
+            ],
+            timeout=10,
+        )
+        if not output:
             return None
-        pid = int(pid_output.strip())
-        stat_output = self._adb_shell_text(["cat", f"/proc/{pid}/stat"], timeout=10)
-        if not stat_output:
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        if len(lines) < 2 or not lines[0].isdigit():
             return None
+        pid = int(lines[0])
         try:
-            start_ticks = int(stat_output.rsplit(")", 1)[1].split()[19])
+            start_ticks = int(lines[1].rsplit(")", 1)[1].split()[19])
         except (ValueError, IndexError):
             return None
+        if len(lines) >= 3:
+            try:
+                uptime_sec = float(lines[2].split()[0])
+                age_sec = uptime_sec - (start_ticks / 100.0)
+                ages = getattr(self, "_microg_last_process_age", None)
+                if not isinstance(ages, dict):
+                    ages = {}
+                    self._microg_last_process_age = ages
+                ages[process] = (pid, start_ticks, age_sec)
+            except (ValueError, IndexError):
+                pass
         return pid, start_ticks
 
     def _microg_process_stability(
@@ -6899,7 +7041,26 @@ cat >/dev/null
         first = self._microg_process_identity(gms_process)
         if first is None:
             return {**unstable, "detail": "gmsCorePersistentMissing"}
-        time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
+        # If the live process already has >= 5.0s of uninterrupted continuous
+        # uptime since start_ticks, skip the blind 5s sleep while still
+        # re-reading identity and checking ActivityManager exit history.
+        sleep_s = min(5.0, max(0.0, deadline - time.monotonic()))
+        ages = getattr(self, "_microg_last_process_age", None)
+        if isinstance(ages, Mapping):
+            recorded = ages.get(gms_process)
+            if (
+                isinstance(recorded, tuple)
+                and len(recorded) == 3
+                and recorded[0] == first[0]
+                and recorded[1] == first[1]
+            ):
+                age_sec = float(recorded[2])
+                if age_sec >= 5.0:
+                    sleep_s = 0.0
+                elif age_sec > 0.0:
+                    sleep_s = min(5.0 - age_sec, max(0.0, deadline - time.monotonic()))
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
         second = self._microg_process_identity(gms_process)
         if second is None or second != first:
             return {**unstable, "detail": "gmsCorePersistentRestarted"}
@@ -6989,19 +7150,78 @@ cat >/dev/null
         deadline = time.monotonic() + 120.0
         checks: dict[str, Any] = {}
 
-        components: dict[str, Any] = {}
-        components_ok = True
-        for component in spec.components:
-            record = self._microg_component_record(spec, component)
-            components[str(component["id"])] = record
-            components_ok = components_ok and record["ok"] is True
+        def _service_owner(action: str) -> Optional[str]:
+            output = self._adb_shell_text(
+                ["cmd", "package", "query-services", "--brief", "-a", action, "com.google.android.gms"],
+                timeout=20,
+            )
+            if not output or "services found" not in output:
+                return None
+            for line in output.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("com.google.android.gms/"):
+                    return stripped
+            return None
+
+        # Fan out all independent read-only component, policy, service, and
+        # image checks concurrently instead of running ~20 serial adb shells.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            comp_futures = [
+                (str(component["id"]), pool.submit(self._microg_component_record, spec, component))
+                for component in spec.components
+            ]
+            f_gms_dump = pool.submit(
+                self._adb_shell_text, ["dumpsys", "package", "com.google.android.gms"], 30
+            )
+            f_whitelist = pool.submit(
+                self._adb_shell_text, ["dumpsys", "deviceidle", "whitelist"], 20
+            )
+            f_image = pool.submit(self._google_signature_runtime_image_matches, spec)
+            f_account = pool.submit(self._adb_shell_text, ["dumpsys", "account"], 20)
+            f_broker = pool.submit(_service_owner, "com.google.android.gms.common.service.START")
+            f_registrar = pool.submit(_service_owner, "com.google.android.c2dm.intent.REGISTER")
+            f_fused = pool.submit(
+                _service_owner,
+                "com.google.android.location.internal.GoogleLocationManagerService.START",
+            )
+            f_launcher = pool.submit(
+                self.adb,
+                [
+                    "shell",
+                    "cmd",
+                    "package",
+                    "resolve-activity",
+                    "--brief",
+                    "-a",
+                    "android.intent.action.MAIN",
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "com.android.vending",
+                ],
+                timeout=20,
+            )
+
+            components: dict[str, Any] = {}
+            components_ok = True
+            for comp_id, fut in comp_futures:
+                record = fut.result()
+                components[comp_id] = record
+                components_ok = components_ok and record["ok"] is True
+            gms_dump = f_gms_dump.result()
+            whitelist = f_whitelist.result()
+            image_matches = f_image.result()
+            authenticator_dump = f_account.result()
+            broker_owner = f_broker.result()
+            registrar_owner = f_registrar.result()
+            fused_owner = f_fused.result()
+            resolved = f_launcher.result()
+
         checks["components"] = {
             "ok": components_ok,
             "code": None if components_ok else "google_services_component_mismatch",
         }
 
         policy_ok = True
-        gms_dump = self._adb_shell_text(["dumpsys", "package", "com.google.android.gms"], timeout=30)
         if not gms_dump:
             policy_ok = False
         else:
@@ -7014,7 +7234,6 @@ cat >/dev/null
                     policy_ok = False
                     break
         if policy_ok:
-            whitelist = self._adb_shell_text(["dumpsys", "deviceidle", "whitelist"], timeout=20)
             if whitelist is None or "com.google.android.gms" not in whitelist:
                 policy_ok = False
         checks["productPolicy"] = {
@@ -7029,14 +7248,13 @@ cat >/dev/null
             and components.get("playStoreSeed", {}).get("ok") is True
         )
         if signature_ok:
-            signature_ok = self._google_signature_runtime_image_matches(spec)
+            signature_ok = image_matches
         checks["signaturePolicy"] = {
             "ok": signature_ok,
             "code": None if signature_ok else "google_services_signature_policy_mismatch",
         }
 
         service_missing = "google_services_service_unavailable"
-        authenticator_dump = self._adb_shell_text(["dumpsys", "account"], timeout=20)
         authenticator_ok = bool(
             authenticator_dump
             and "AuthenticatorDescription {type=com.google}" in authenticator_dump
@@ -7047,44 +7265,12 @@ cat >/dev/null
             "code": None if authenticator_ok else service_missing,
         }
 
-        def _service_owner(action: str) -> Optional[str]:
-            output = self._adb_shell_text(
-                ["cmd", "package", "query-services", "--brief", "-a", action, "com.google.android.gms"],
-                timeout=20,
-            )
-            if not output or "services found" not in output:
-                return None
-            for line in output.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("com.google.android.gms/"):
-                    return stripped
-            return None
-
-        broker_ok = _service_owner("com.google.android.gms.common.service.START") is not None
+        broker_ok = broker_owner is not None
         checks["boundBroker"] = {"ok": broker_ok, "code": None if broker_ok else service_missing}
-        registrar_ok = _service_owner("com.google.android.c2dm.intent.REGISTER") is not None
+        registrar_ok = registrar_owner is not None
         checks["fcmRegistrar"] = {"ok": registrar_ok, "code": None if registrar_ok else service_missing}
-        fused_ok = (
-            _service_owner("com.google.android.location.internal.GoogleLocationManagerService.START")
-            is not None
-        )
+        fused_ok = fused_owner is not None
         checks["fusedProvider"] = {"ok": fused_ok, "code": None if fused_ok else service_missing}
-
-        resolved = self.adb(
-            [
-                "shell",
-                "cmd",
-                "package",
-                "resolve-activity",
-                "--brief",
-                "-a",
-                "android.intent.action.MAIN",
-                "-c",
-                "android.intent.category.LAUNCHER",
-                "com.android.vending",
-            ],
-            timeout=20,
-        )
         resolved_lines = [
             line.strip()
             for line in str(resolved.get("stdout") or "").splitlines()
@@ -8321,6 +8507,94 @@ cat >/dev/null
             return {"ok": False, "initialized": False}
         return {"ok": True, **public_identity_state(state)}
 
+    def _inspect_volume_storage_batched(
+        self,
+        volume: Mapping[str, Any],
+    ) -> Optional[tuple[dict[str, Any], dict[str, Any], str]]:
+        mountpoint = volume.get("Mountpoint")
+        if (
+            not isinstance(mountpoint, str)
+            or not mountpoint.startswith("/")
+            or "\n" in mountpoint
+        ):
+            return None
+        base = mountpoint.rstrip("/")
+        data_path = shlex.quote(f"{base}/{DATA_IMAGE_NAME}")
+        rootfs_path = shlex.quote(f"{base}/{ROOTFS_IMAGE_NAME}")
+        marker_path = shlex.quote(f"{base}/xenoid-rootfs.img.source.sha256")
+        script = (
+            "inspect_img() { "
+            "p=$1; "
+            "if [ ! -f \"$p\" ] || [ -L \"$p\" ] || [ ! -s \"$p\" ]; then printf 'ERR=1\\n'; return 0; fi; "
+            "if [ \"$(blkid -p -s TYPE -o value -- \"$p\" 2>/dev/null)\" != ext4 ]; then printf 'ERR=1\\n'; return 0; fi; "
+            "set -- $(tune2fs -l \"$p\" 2>/dev/null | awk -F: "
+            "'/Block count:/ {gsub(/[[:space:]]/,\"\",$2); c=$2} "
+            "/Block size:/ {gsub(/[[:space:]]/,\"\",$2); s=$2} END {print c,s}'); "
+            "if [ \"$#\" -ne 2 ] || [ \"$1\" -le 0 ] || [ \"$2\" -le 0 ]; then printf 'ERR=1\\n'; return 0; fi; "
+            "fs_bytes=$(($1 * $2)); "
+            "set -- $(df -B1 --output=size,avail \"$p\" | awk 'NR==2 {print $1,$2}'); "
+            "if [ \"$#\" -ne 2 ] || [ \"$1\" -le 0 ] || [ \"$2\" -lt 0 ]; then printf 'ERR=1\\n'; return 0; fi; "
+            "printf 'XENOID_DATA_UUID=%s\\n' \"$(blkid -p -s UUID -o value -- \"$p\" | tr A-F a-f)\"; "
+            "printf 'XENOID_DATA_LOGICAL_SIZE=%s\\n' \"$(stat -c %s -- \"$p\")\"; "
+            "printf 'XENOID_DATA_FILESYSTEM_SIZE=%s\\n' \"$fs_bytes\"; "
+            "printf 'XENOID_DATA_ALLOCATED_SIZE=%s\\n' \"$(( $(stat -c %b -- \"$p\") * 512 ))\"; "
+            "printf 'XENOID_DATA_BACKING_TOTAL=%s\\n' \"$1\"; "
+            "printf 'XENOID_DATA_BACKING_AVAILABLE=%s\\n' \"$2\"; "
+            "}; "
+            f"printf '===DATA===\\n'; inspect_img {data_path}; "
+            f"printf '===ROOTFS===\\n'; inspect_img {rootfs_path}; "
+            f"printf '===MARKER===\\n'; cat {marker_path} 2>/dev/null || true"
+        )
+        proc = self._engine_host_shell(script)
+        if proc.returncode != 0:
+            return None
+        out = str(proc.stdout or "")
+        if "===DATA===\n" not in out or "===ROOTFS===\n" not in out or "===MARKER===\n" not in out:
+            return None
+        after_data = out.split("===DATA===\n", 1)[1]
+        data_block, rest = after_data.split("===ROOTFS===\n", 1)
+        rootfs_block, marker_block = rest.split("===MARKER===\n", 1)
+
+        def parse_block(block: str, image_name: str) -> dict[str, Any]:
+            if "ERR=1" in block:
+                return {
+                    "ok": False,
+                    "error": "storage_image_invalid",
+                    "message": "persistent data image is missing or invalid",
+                    "returncode": 1,
+                }
+            try:
+                geometry = parse_storage_result(block)
+            except StorageError as exc:
+                return exc.as_dict()
+            warning_threshold = max(
+                5 * 1024 * 1024 * 1024,
+                geometry["backingTotalBytes"] // 10,
+            )
+            pressure = geometry["backingAvailableBytes"] <= warning_threshold
+            return {
+                "ok": True,
+                **geometry,
+                "image": image_name,
+                "backingPressure": pressure,
+                **(
+                    {
+                        "warning": (
+                            "Docker backing storage is low; free host or VM disk space "
+                            "before write-heavy Android workloads"
+                        )
+                    }
+                    if pressure
+                    else {}
+                ),
+            }
+
+        return (
+            parse_block(data_block, DATA_IMAGE_NAME),
+            parse_block(rootfs_block, ROOTFS_IMAGE_NAME),
+            marker_block.strip(),
+        )
+
     def storage_status(self) -> dict[str, Any]:
         store = StorageStateStore(self.context, self.lease)
         try:
@@ -8368,7 +8642,18 @@ cat >/dev/null
                     error="resource_conflict",
                 ),
             }
-        image = self._inspect_volume_image(volume)
+        batched_storage: Optional[tuple[dict[str, Any], dict[str, Any], str]] = None
+        if (
+            type(self)._inspect_volume_image is RuntimeManager._inspect_volume_image
+            and "_inspect_volume_image" not in self.__dict__
+            and "_engine_host_shell" not in self.__dict__
+            and type(self)._engine_host_shell is RuntimeManager._engine_host_shell
+        ):
+            batched_storage = self._inspect_volume_storage_batched(volume)
+        if batched_storage is not None:
+            image, rootfs, rootfs_source = batched_storage
+        else:
+            image = self._inspect_volume_image(volume)
         if (
             not image.get("ok")
             or image.get("filesystemUuid") != state["filesystemUuid"]
@@ -8400,26 +8685,27 @@ cat >/dev/null
                     error="storage_growth_required",
                 ),
             }
-        rootfs = self._inspect_volume_image(
-            volume,
-            image_name=ROOTFS_IMAGE_NAME,
-        )
-        mountpoint = volume.get("Mountpoint")
-        marker = (
-            self._engine_host_shell(
-                "cat "
-                + shlex.quote(
-                    f"{str(mountpoint).rstrip('/')}/xenoid-rootfs.img.source.sha256"
-                )
+        if batched_storage is None:
+            rootfs = self._inspect_volume_image(
+                volume,
+                image_name=ROOTFS_IMAGE_NAME,
             )
-            if isinstance(mountpoint, str)
-            else None
-        )
-        rootfs_source = (
-            str(marker.stdout or "").strip()
-            if marker is not None and marker.returncode == 0
-            else ""
-        )
+            mountpoint = volume.get("Mountpoint")
+            marker = (
+                self._engine_host_shell(
+                    "cat "
+                    + shlex.quote(
+                        f"{str(mountpoint).rstrip('/')}/xenoid-rootfs.img.source.sha256"
+                    )
+                )
+                if isinstance(mountpoint, str)
+                else None
+            )
+            rootfs_source = (
+                str(marker.stdout or "").strip()
+                if marker is not None and marker.returncode == 0
+                else ""
+            )
         migration_required = not bool(state.get("rootfsImage"))
         if (
             rootfs.get("ok") is not True
@@ -8497,6 +8783,19 @@ cat >/dev/null
         self,
         *,
         require_runtime: bool = False,
+        _preobserved_runtime_image: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        with self._observation_cache():
+            return self._google_services_status_cached(
+                require_runtime=require_runtime,
+                _preobserved_runtime_image=_preobserved_runtime_image,
+            )
+
+    def _google_services_status_cached(
+        self,
+        *,
+        require_runtime: bool = False,
+        _preobserved_runtime_image: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
         provider = self.cfg.google_services_provider
         release = self.cfg.google_services_release
@@ -8538,7 +8837,14 @@ cat >/dev/null
         image: Optional[dict[str, Any]] = None
         live_runtime_fallback = False
         try:
-            desired_runtime = self.selected_runtime_image(spec=spec)
+            if (
+                isinstance(_preobserved_runtime_image, Mapping)
+                and isinstance(_preobserved_runtime_image.get("derivedTag"), str)
+                and _preobserved_runtime_image.get("imageId")
+            ):
+                desired_runtime = dict(_preobserved_runtime_image)
+            else:
+                desired_runtime = self.selected_runtime_image(spec=spec)
             image, _ = self._inspect_docker_object(
                 "image",
                 str(desired_runtime["derivedTag"]),
@@ -8866,6 +9172,12 @@ cat >/dev/null
     def _observe_artifact_records(
         self,
     ) -> tuple[list[str], list[dict[str, Any]], Optional[ArtifactSnapshot]]:
+        cache = (
+            self.context.project_root
+            / ".xenoid"
+            / "cache"
+            / "artifacts"
+        )
         builder = object.__new__(ArtifactBuilder)
         builder.project_root = self.context.project_root.resolve()
         builder.catalog = TARGETS
@@ -8873,18 +9185,36 @@ cat >/dev/null
         builder._deadline = time.monotonic() + 60.0
         builder._cancelled = None
         builder._internal_cancel = threading.Event()
+        builder._cache_root = cache
+        builder._record_root = cache / "v1"
+        builder._object_root = cache / "objects" / "sha256"
+        builder._lock_root = self.context.project_root / ".xenoid" / "locks" / "artifacts"
         builder._file_digest_cache = {}
+        builder._digest_store_path = cache / "digests-v1.json"
+        builder._digest_store_loaded = False
+        builder._digest_store_mutex = threading.Lock()
         builder._version_digest_cache = {}
+        builder._persistent_version_digests = {}
         builder._tool_identity_cache = {}
+        builder._load_digest_store()
+        unique_tools = sorted(
+            {
+                tool
+                for name in _CONVERGENCE_ARTIFACT_TARGETS
+                for tool in TARGETS[name].tools
+            }
+        )
+        if len(unique_tools) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [pool.submit(builder._tool_identity, tool) for tool in unique_tools]
+                for future in futures:
+                    try:
+                        future.result()
+                    except Exception:
+                        pass
         records: list[ArtifactRecord] = []
         stale: list[str] = []
         public: list[dict[str, Any]] = []
-        cache = (
-            self.context.project_root
-            / ".xenoid"
-            / "cache"
-            / "artifacts"
-        )
         for name in _CONVERGENCE_ARTIFACT_TARGETS:
             target = TARGETS[name]
             record_path = cache / "v1" / f"{name}.json"
@@ -8943,8 +9273,7 @@ cat >/dev/null
                         or object_info.st_nlink != 1
                         or stat.S_IMODE(object_info.st_mode) != 0o600
                         or object_info.st_size != size
-                        or hashlib.sha256(object_path.read_bytes()).hexdigest()
-                        != digest
+                        or builder._cached_file_digest(object_path) != digest
                     ):
                         raise OSError
                     artifact_output = ArtifactOutput(
@@ -8974,6 +9303,9 @@ cat >/dev/null
                 )
             except (KeyError, OSError, RuntimeError, TypeError, ValueError):
                 stale.append(name)
+        if builder._lock_root.is_dir():
+            builder._save_digest_store()
+        self._last_artifact_builder = builder
         snapshot = (
             ArtifactSnapshot(
                 tuple(record.target for record in records),
@@ -9015,7 +9347,11 @@ cat >/dev/null
         builder.project_root = self.context.project_root.resolve()
         builder.docker_argv = tuple(self.docker_base_cmd())
         builder.docker_env = self.docker_env()
-        builder.artifact_builder = ArtifactBuilder(self.context.project_root, environment=self.docker_env())
+        builder.artifact_builder = (
+            self._last_artifact_builder
+            if self._last_artifact_builder is not None
+            else ArtifactBuilder(self.context.project_root, environment=self.docker_env())
+        )
         builder._runner = self._run_runtime_image_command
         builder._engine_lock = self._runtime_image_engine_lock
         builder._cache_root = (
@@ -9270,6 +9606,10 @@ cat >/dev/null
 
     def observe_convergence(self, skip_build: bool = False) -> dict[str, Any]:
         """Return the single read-only snapshot consumed by the planner."""
+        with self._observation_cache():
+            return self._observe_convergence_cached(skip_build=skip_build)
+
+    def _observe_convergence_cached(self, skip_build: bool = False) -> dict[str, Any]:
         self.ensure_instance_lease()
         artifact_targets, artifact_records, artifact_snapshot = (
             self._observe_artifact_records()
@@ -9395,8 +9735,25 @@ cat >/dev/null
         except Exception:
             location_host = {"state": "invalid"}
             location_state = "incompatible"
-        google = self.google_services_status(require_runtime=False)
-        protection = self.observe_shared_protection()
+        preobserved_image: Optional[Mapping[str, Any]] = None
+        if isinstance(selected_image, Mapping) and selected_image.get("derivedTag") and selected_image.get("imageId"):
+            preobserved_image = selected_image
+        def _observe_google() -> dict[str, Any]:
+            if (
+                type(self).google_services_status is RuntimeManager.google_services_status
+                and "google_services_status" not in self.__dict__
+            ):
+                return self.google_services_status(
+                    require_runtime=False,
+                    _preobserved_runtime_image=preobserved_image,
+                )
+            return self.google_services_status(require_runtime=False)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_google = pool.submit(_observe_google)
+            f_protection = pool.submit(self.observe_shared_protection)
+            google = f_google.result()
+            protection = f_protection.result()
         protection_error = protection.get("error")
         protection_state = (
             "matching"
@@ -9430,10 +9787,20 @@ cat >/dev/null
                 if which("adb") is not None
                 else {"ok": False, "error": "adb not found"}
             )
-            boot_observation = self.docker_exec(
-                ["getprop", "sys.boot_completed"],
-                timeout=10,
-            )
+            batched_guest: Optional[tuple[dict[str, Any], dict[str, dict[str, Any]]]] = None
+            if (
+                type(self)._remote_file_identity is RuntimeManager._remote_file_identity
+                and "_remote_file_identity" not in self.__dict__
+            ):
+                batched_guest = self._observe_guest_boot_and_remote_files()
+            if batched_guest is not None:
+                boot_observation, remote_identities = batched_guest
+            else:
+                boot_observation = self.docker_exec(
+                    ["getprop", "sys.boot_completed"],
+                    timeout=10,
+                )
+                remote_identities = None
             desired_daemon = next(
                 (
                     output["sha256"]
@@ -9467,9 +9834,13 @@ cat >/dev/null
                 _CONVERGENCE_REMOTE_ARTIFACTS.items()
             ):
                 desired_output = desired_by_target.get(name, {}).get(output_path)
-                observed = self._remote_file_identity(
-                    remote_path,
-                    require_arm64_elf=True,
+                observed = (
+                    remote_identities[name]
+                    if remote_identities is not None and name in remote_identities
+                    else self._remote_file_identity(
+                        remote_path,
+                        require_arm64_elf=True,
+                    )
                 )
                 deploy_components[name] = {
                     "state": (
@@ -10428,6 +10799,7 @@ cat >/dev/null
                 "driftReasons": ["engine_unavailable"],
             }
         observation = self.observe_convergence(skip_build=True)
+        self._last_status_observation = observation
         runtime = observation["runtime"]
         components = observation["components"]
         pending = observation["pending"]
@@ -10701,6 +11073,7 @@ cat >/dev/null
             return {"ok": False, "error": "adb not found"}
         deadline = time.time() + timeout_sec
         last: dict[str, Any] = {}
+        backoff = 0.25
         while time.time() < deadline:
             conn = self.adb_connect()
             if conn.get("error") in _ADB_TUNNEL_FATAL_ERRORS:
@@ -10713,7 +11086,8 @@ cat >/dev/null
                 boot = self.adb(["shell", "getprop", "sys.boot_completed"])
                 if "1" in boot.get("stdout", ""):
                     return {"ok": True, "state": state, "bootCompleted": boot}
-            time.sleep(2)
+            time.sleep(min(backoff, max(0.05, deadline - time.time())))
+            backoff = min(1.0, backoff * 2.0)
         return {"ok": False, "error": "timeout waiting for Android boot", "last": last}
 
     def ensure_android_adb_port(self) -> dict[str, Any]:
@@ -10741,7 +11115,7 @@ cat >/dev/null
         root_output = f"{root.get('stdout', '')}\n{root.get('stderr', '')}".lower()
         production_build = "cannot run as root in production builds" in root_output
         if not production_build:
-            time.sleep(3)
+            time.sleep(0.5)
         reconnect = self.adb_connect()
         wait = self.adb_wait(timeout_sec=15 if production_build else 45)
         uid = self.adb(["shell", "id", "-u"]) if wait.get("ok") else {"ok": False}
@@ -11811,12 +12185,29 @@ cat >/dev/null
         return failure(last_authentication)
 
     def daemon_client(self, timeout: float = 10.0) -> DaemonClient:
-        return DaemonClient(
+        docker_argv = tuple(self.docker_base_cmd())
+        cached = getattr(self, "_cached_daemon_client", None)
+        if (
+            cached is not None
+            and cached._docker_argv == docker_argv
+            and cached.timeout == timeout
+        ):
+            return cached
+        client = DaemonClient(
             context=self.context,
             lease=self.lease,
-            docker_argv=self.docker_base_cmd(),
+            docker_argv=docker_argv,
             timeout=timeout,
         )
+        if cached is not None and cached._docker_argv == docker_argv:
+            with cached._token_lock:
+                if cached._token is not None and cached._token_container_id is not None:
+                    client._token = bytearray(cached._token)
+                    client._token_container_id = cached._token_container_id
+                    client._token_verified_monotonic = cached._token_verified_monotonic
+        if timeout == 10.0 or cached is None:
+            self._cached_daemon_client = client
+        return client
 
     def wait_daemon_transport(
         self,
@@ -11937,21 +12328,58 @@ cat >/dev/null
                 return None
             return self._rootd_output(args, limit=limit, deadline=deadline)
 
-        pids = output(["pidof", "dev.xenoid.daemon"], 256)
-        if pids is None:
-            return None
-        values = pids.split()
-        if len(values) != 1 or not values[0].isdigit():
-            return None
-        pid = int(values[0])
-        before = output(["cat", f"/proc/{pid}/stat"], 4096)
-        status = output(["cat", f"/proc/{pid}/status"], 64 * 1024)
-        app_uid = output(
-            ["stat", "-c", "%u", "/data/data/dev.xenoid.daemon"],
-            64,
-        )
-        boot_id = output(["cat", "/proc/sys/kernel/random/boot_id"], 128)
-        after = output(["cat", f"/proc/{pid}/stat"], 4096)
+        if (
+            type(self)._rootd_output is RuntimeManager._rootd_output
+            and "_rootd_output" not in self.__dict__
+        ):
+            batch_script = (
+                "set -e; "
+                "pids=$(pidof dev.xenoid.daemon); "
+                "set -- $pids; [ \"$#\" -eq 1 ]; pid=$1; "
+                "case \"$pid\" in ''|*[!0-9]*) exit 1;; esac; "
+                "b=$(cat \"/proc/$pid/stat\"); "
+                "u=$(awk '/^Uid:/ {print $2,$3,$4,$5; exit}' \"/proc/$pid/status\"); "
+                "au=$(stat -c '%u' /data/data/dev.xenoid.daemon); "
+                "bid=$(cat /proc/sys/kernel/random/boot_id); "
+                "a=$(cat \"/proc/$pid/stat\"); "
+                "printf 'PID=%s\\nAU=%s\\nBID=%s\\nUID=%s\\nBEFORE=%s\\nAFTER=%s\\n' "
+                "\"$pid\" \"$au\" \"$bid\" \"$u\" \"$b\" \"$a\""
+            )
+            raw = output(["sh", "-c", batch_script], 16384)
+            if raw is None:
+                return None
+            parsed: dict[str, str] = {}
+            for line in raw.splitlines():
+                k, sep, v = line.partition("=")
+                if sep and k in {"PID", "AU", "BID", "UID", "BEFORE", "AFTER"}:
+                    parsed[k] = v
+            if (
+                len(parsed) != 6
+                or not parsed["PID"].isdigit()
+            ):
+                return None
+            pid = int(parsed["PID"])
+            before = parsed["BEFORE"]
+            status = f"Uid:\t{parsed['UID']}"
+            app_uid = parsed["AU"].strip()
+            boot_id = parsed["BID"].strip()
+            after = parsed["AFTER"]
+        else:
+            pids = output(["pidof", "dev.xenoid.daemon"], 256)
+            if pids is None:
+                return None
+            values = pids.split()
+            if len(values) != 1 or not values[0].isdigit():
+                return None
+            pid = int(values[0])
+            before = output(["cat", f"/proc/{pid}/stat"], 4096)
+            status = output(["cat", f"/proc/{pid}/status"], 64 * 1024)
+            app_uid = output(
+                ["stat", "-c", "%u", "/data/data/dev.xenoid.daemon"],
+                64,
+            )
+            boot_id = output(["cat", "/proc/sys/kernel/random/boot_id"], 128)
+            after = output(["cat", f"/proc/{pid}/stat"], 4096)
         start_time = self._proc_start_time(before or "")
         uid_line = next(
             (line for line in (status or "").splitlines() if line.startswith("Uid:")),
@@ -12011,16 +12439,45 @@ cat >/dev/null
                 return None
             return self._rootd_output(args, limit=limit, deadline=deadline)
 
-        pids = output(["pidof", "system_server"], 256)
-        if pids is None:
-            return None
-        values = pids.split()
-        if len(values) != 1 or not values[0].isdigit():
-            return None
-        pid = int(values[0])
-        before = output(["cat", f"/proc/{pid}/stat"], 4096)
-        boot_id = output(["cat", "/proc/sys/kernel/random/boot_id"], 128)
-        after = output(["cat", f"/proc/{pid}/stat"], 4096)
+        if (
+            type(self)._rootd_output is RuntimeManager._rootd_output
+            and "_rootd_output" not in self.__dict__
+        ):
+            batch_script = (
+                "set -e; "
+                "pids=$(pidof system_server); "
+                "set -- $pids; [ \"$#\" -eq 1 ]; pid=$1; "
+                "case \"$pid\" in ''|*[!0-9]*) exit 1;; esac; "
+                "b=$(cat \"/proc/$pid/stat\"); "
+                "bid=$(cat /proc/sys/kernel/random/boot_id); "
+                "a=$(cat \"/proc/$pid/stat\"); "
+                "printf 'PID=%s\\nBID=%s\\nBEFORE=%s\\nAFTER=%s\\n' \"$pid\" \"$bid\" \"$b\" \"$a\""
+            )
+            raw = output(["sh", "-c", batch_script], 16384)
+            if raw is None:
+                return None
+            parsed_u: dict[str, str] = {}
+            for line in raw.splitlines():
+                k, sep, v = line.partition("=")
+                if sep and k in {"PID", "BID", "BEFORE", "AFTER"}:
+                    parsed_u[k] = v
+            if len(parsed_u) != 4 or not parsed_u["PID"].isdigit():
+                return None
+            pid = int(parsed_u["PID"])
+            before = parsed_u["BEFORE"]
+            boot_id = parsed_u["BID"].strip()
+            after = parsed_u["AFTER"]
+        else:
+            pids = output(["pidof", "system_server"], 256)
+            if pids is None:
+                return None
+            values = pids.split()
+            if len(values) != 1 or not values[0].isdigit():
+                return None
+            pid = int(values[0])
+            before = output(["cat", f"/proc/{pid}/stat"], 4096)
+            boot_id = output(["cat", "/proc/sys/kernel/random/boot_id"], 128)
+            after = output(["cat", f"/proc/{pid}/stat"], 4096)
         start_time = self._proc_start_time(before or "")
         if (
             before is None
@@ -12612,6 +13069,58 @@ cat >/dev/null
             "architecture": machine,
         }
 
+    def _observe_guest_boot_and_remote_files(
+        self,
+    ) -> Optional[tuple[dict[str, Any], dict[str, dict[str, Any]]]]:
+        parts = [
+            "printf 'BOOT=%s\\n' \"$(getprop sys.boot_completed 2>/dev/null || true)\";"
+        ]
+        for name, (_, remote_path, _) in _CONVERGENCE_REMOTE_ARTIFACTS.items():
+            q = shlex.quote(remote_path)
+            parts.append(
+                f"if [ -f {q} ] && [ ! -L {q} ]; then "
+                f"m=$(dd if={q} bs=1 skip=18 count=2 2>/dev/null | od -An -tu2 | tr -d ' '); "
+                f"printf 'FILE {name} %s %s %s %s\\n' "
+                f"\"$(sha256sum {q} | cut -d' ' -f1)\" \"$(stat -c %a {q})\" \"$(stat -c %s {q})\" \"$m\"; "
+                f"else printf 'FILE {name} ERR\\n'; fi;"
+            )
+        observed = self.docker_exec(["sh", "-c", " ".join(parts)], timeout=20)
+        if observed.get("ok") is not True:
+            return None
+        boot_val = ""
+        files: dict[str, dict[str, Any]] = {}
+        for line in str(observed.get("stdout") or "").splitlines():
+            if line.startswith("BOOT="):
+                boot_val = line[5:].strip()
+            elif line.startswith("FILE "):
+                fields = line.split()
+                if len(fields) == 6:
+                    _, fname, sha, mode_str, size_str, mach = fields
+                    if (
+                        _SHA256_PATTERN.fullmatch(sha) is not None
+                        and mode_str.isdigit()
+                        and size_str.isdigit()
+                        and mach == "183"
+                    ):
+                        files[fname] = {
+                            "ok": True,
+                            "sha256": sha,
+                            "mode": int(mode_str, 8),
+                            "size": int(size_str),
+                            "architecture": "arm64",
+                        }
+                    else:
+                        files[fname] = {"ok": False, "error": "install_remote_identity_invalid"}
+                elif len(fields) >= 2:
+                    files[fields[1]] = {"ok": False, "error": "install_remote_identity_invalid"}
+        boot_obs = {
+            "ok": True,
+            "returncode": 0,
+            "stdout": f"{boot_val}\n" if boot_val else "",
+            "stderr": "",
+        }
+        return boot_obs, files
+
     def _remote_file_identity(
         self,
         remote_path: str,
@@ -12701,6 +13210,30 @@ cat >/dev/null
         permissions = list(_DAEMON_RUNTIME_PERMISSIONS)
         if self.cfg.google_services_provider == PROVIDER_MICROG:
             permissions.append("org.microg.gms.EXTENDED_ACCESS")
+        if type(self).adb is RuntimeManager.adb and "adb" not in self.__dict__:
+            quoted_perms = " ".join(shlex.quote(p) for p in permissions)
+            script = (
+                f"for p in {quoted_perms}; do "
+                "pm grant --user 0 dev.xenoid.daemon \"$p\" || { printf 'FAIL=%s\\n' \"$p\"; exit 1; }; "
+                "done; "
+                "dumpsys package dev.xenoid.daemon | grep -q 'ACCESS_BACKGROUND_LOCATION: granted=true' "
+                "|| (pm install -r -g /system/priv-app/XenoidDaemon/XenoidDaemon.apk >/dev/null "
+                "&& dumpsys package dev.xenoid.daemon | grep -q 'ACCESS_BACKGROUND_LOCATION: granted=true') "
+                "|| { printf 'FAIL=android.permission.ACCESS_BACKGROUND_LOCATION\\n'; exit 1; }"
+            )
+            batch = self.adb(["shell", script], timeout=45)
+            if batch.get("ok") is not True:
+                failed_perm = permissions[0]
+                for line in str(batch.get("stdout") or "").splitlines():
+                    if line.startswith("FAIL="):
+                        failed_perm = line[5:].strip() or failed_perm
+                        break
+                return {
+                    "ok": False,
+                    "error": "daemon_permission_grant_failed",
+                    "permission": failed_perm,
+                }
+            return {"ok": True, "granted": list(permissions)}
         for permission in permissions:
             result = self.adb(
                 [
@@ -12721,9 +13254,6 @@ cat >/dev/null
                     "permission": permission,
                 }
             granted.append(permission)
-        # On fresh Android 13 priv-app boots, ACCESS_BACKGROUND_LOCATION starts
-        # with APPLY_RESTRICTION so `pm grant` exits 0 without granting it;
-        # re-registering the system APK with `-g` grants the installer exemption.
         check = self.adb(
             [
                 "shell",

@@ -569,8 +569,9 @@ final class KeyboxManager {
             Arrays.fill(seed, (byte) 0);
             throw new KeyboxFailure("invalid_keybox");
         }
+        FileDescriptor descriptor = null;
         try {
-            FileDescriptor descriptor = Os.open(
+            descriptor = Os.open(
                     temporary.getAbsolutePath(),
                     OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_EXCL
                             | OsConstants.O_NOFOLLOW,
@@ -581,6 +582,10 @@ final class KeyboxManager {
                 output.getFD().sync();
                 validateWrappingSeedStat(Os.fstat(output.getFD()));
             }
+            if (descriptor != null && descriptor.valid()) {
+                try { Os.close(descriptor); } catch (Throwable ignored) { }
+            }
+            descriptor = null;
             if (existsNoFollow(wrappingSeedFile)) {
                 throw new KeyboxFailure("invalid_keybox");
             }
@@ -595,6 +600,10 @@ final class KeyboxManager {
             deletePrivateFile(temporary);
             Arrays.fill(seed, (byte) 0);
             throw failure;
+        } finally {
+            if (descriptor != null && descriptor.valid()) {
+                try { Os.close(descriptor); } catch (Throwable ignored) { }
+            }
         }
     }
 
@@ -602,8 +611,9 @@ final class KeyboxManager {
         StructStat before = Os.lstat(wrappingSeedFile.getAbsolutePath());
         validateWrappingSeedStat(before);
         byte[] seed = new byte[SEED_BYTES];
+        FileDescriptor descriptor = null;
         try {
-            FileDescriptor descriptor = Os.open(
+            descriptor = Os.open(
                     wrappingSeedFile.getAbsolutePath(),
                     OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW,
                     0);
@@ -626,6 +636,10 @@ final class KeyboxManager {
         } catch (Throwable failure) {
             Arrays.fill(seed, (byte) 0);
             throw failure;
+        } finally {
+            if (descriptor != null && descriptor.valid()) {
+                try { Os.close(descriptor); } catch (Throwable ignored) { }
+            }
         }
     }
 

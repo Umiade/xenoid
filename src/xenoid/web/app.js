@@ -1333,6 +1333,11 @@
           this._notifyHandshakeSettled();
           return;
         }
+        this._wsReconnectDelayMs = 3000;
+        if (this._reconnectTimer) {
+          clearTimeout(this._reconnectTimer);
+          this._reconnectTimer = null;
+        }
         this._setStreamMode("webcodecs");
         this._notifyHandshakeSettled();
         ws.send(JSON.stringify({ type: "requestIdr" }));
@@ -1361,7 +1366,16 @@
           return;
         }
         if (ev && ev.code === 1008) {
-          this.onPolicyReject("Control action rejected by server policy (read-only token)");
+          const reason = (ev.reason || "").toString();
+          const msg =
+            reason === "unauthorized"
+              ? "Session token revoked or unauthorized"
+              : reason === "control_scope_required" || reason === "insufficient_scope"
+              ? "Control action rejected by server policy (read-only token)"
+              : reason
+              ? "Stream closed by server policy (" + reason + ")"
+              : "Control action rejected by server policy (read-only token)";
+          this.onPolicyReject(msg);
           this._setStreamMode("disconnected");
           return;
         }
@@ -1676,6 +1690,30 @@
       }
     }
 
+    _scheduleWsReconnect() {
+      if (
+        this._closed ||
+        this._reconnectTimer ||
+        typeof WebSocket === "undefined" ||
+        typeof VideoDecoder === "undefined"
+      ) {
+        return;
+      }
+      const delay = this._wsReconnectDelayMs || 3000;
+      this._wsReconnectDelayMs = Math.min(30000, Math.round(delay * 2));
+      this._reconnectTimer = setTimeout(() => {
+        this._reconnectTimer = null;
+        if (this._closed || this._ws) {
+          return;
+        }
+        if (typeof document !== "undefined" && document.hidden) {
+          this._scheduleWsReconnect();
+          return;
+        }
+        this._connectWs();
+      }, delay);
+    }
+
     _enterFallback() {
       if (this._closed) {
         return;
@@ -1683,6 +1721,7 @@
       this._closeDecoders();
       this._setStreamMode("jpeg");
       this._stopFallback();
+      this._scheduleWsReconnect();
       if (this.mode === "wall" && this.fallbackScheduler) {
         this.fallbackScheduler.register(this._fallbackKey, () => this._fetchFallbackFrame());
         return;
@@ -3143,7 +3182,12 @@
       el("auto-job-badge").textContent = created.status || "running";
       el("auto-job-log").textContent = JSON.stringify(created, null, 2);
       if (state.activeJobId && created.status === "running") {
+        let jobPollInFlight = false;
         state.activeJobTimer = setInterval(async () => {
+          if (jobPollInFlight || (typeof document !== "undefined" && document.hidden)) {
+            return;
+          }
+          jobPollInFlight = true;
           try {
             const job = await api.restJson(
               "GET",
@@ -3160,6 +3204,8 @@
             }
           } catch (_err) {
             stopJobPoll();
+          } finally {
+            jobPollInFlight = false;
           }
         }, 1200);
       }
@@ -3481,7 +3527,12 @@
     }
   }
 
+  let logcatInFlight = false;
   async function fetchLogcat() {
+    if (logcatInFlight) {
+      return;
+    }
+    logcatInFlight = true;
     const inst = state.activeInstance;
     const args = {
       instance: inst,
@@ -3507,6 +3558,8 @@
       }
     } catch (err) {
       el("logcat-output").textContent = "Logcat failed: " + err.message;
+    } finally {
+      logcatInFlight = false;
     }
   }
 
@@ -4175,7 +4228,12 @@
         stopLogcatPoll();
       } else {
         fetchLogcat();
-        state.logcatPollTimer = setInterval(fetchLogcat, 2500);
+        state.logcatPollTimer = setInterval(() => {
+          if (typeof document !== "undefined" && document.hidden) {
+            return;
+          }
+          fetchLogcat();
+        }, 2500);
         el("logcat-poll-btn").textContent = "Auto-Refresh: On";
         el("logcat-poll-btn").classList.add("btn-active");
       }

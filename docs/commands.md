@@ -172,6 +172,7 @@ Frida is never part of normal production startup. After any instrumentation sess
 - `./xenoid snapshot restore NAME` — restore with retained rollback state and full convergence acceptance.
 - `./xenoid snapshot delete NAME` — delete an owned checkpoint.
 - `./xenoid storage prune-backups` — reclaim verified legacy migration backup data.
+- `./xenoid gc [--dry-run] [--keep-images N] [--include-fstrim]` — reclaim unreferenced build artifact objects, stale temp directories, unused derived runtime images/records, and superseded shared-protection artifacts; optionally run engine-host `fstrim`.
 - `./xenoid --instance NEW init --from SOURCE --clone-data [--from-snapshot NAME] [--keep-device-identity]` — clone applications/data; first `up` rebinds proxy state and regenerates device/SIM/Google identity unless explicitly retained.
 
 ## Environment hiding
