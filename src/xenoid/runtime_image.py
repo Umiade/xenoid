@@ -1015,13 +1015,33 @@ class RuntimeImageBuilder:
                         str(context_path),
                     )
                 )
-                self._docker_checked(
-                    tuple(build_command),
-                    "runtime_image_build_failed",
-                    cwd=work_root,
-                )
-                self._validate_image_archive(archive_path)
-                self._verify_archive_payload(archive_path, context_path)
+                # BuildKit's local-source fsutil cache compares only
+                # (path, mode, size, mtime). Because generated contexts fix
+                # mtime=0 for reproducibility, same-size payload updates (such
+                # as a version bump in app-debug.apk) can be silently replaced
+                # with stale bytes even under --no-cache. Clear unused
+                # source.local entries up front and retry once if a concurrent
+                # build kept a stale entry pinned during the first attempt.
+                if self._is_real_runner():
+                    self._prune_buildx_local_source_cache()
+                for attempt in range(2):
+                    self._docker_checked(
+                        tuple(build_command),
+                        "runtime_image_build_failed",
+                        cwd=work_root,
+                    )
+                    self._validate_image_archive(archive_path)
+                    try:
+                        self._verify_archive_payload(archive_path, context_path)
+                        break
+                    except RuntimeImageError as exc:
+                        if exc.code != "runtime_image_payload_mismatch" or attempt != 0:
+                            raise
+                        try:
+                            archive_path.unlink()
+                        except FileNotFoundError:
+                            pass
+                        self._prune_buildx_local_source_cache()
                 self._docker_checked(
                     ("image", "load", "--input", str(archive_path)),
                     "runtime_image_load_failed",
@@ -2557,6 +2577,13 @@ class RuntimeImageBuilder:
         if result.returncode != 0:
             raise RuntimeImageError(code)
         return result
+
+    def _prune_buildx_local_source_cache(self) -> None:
+        self._run(
+            self.docker_argv + ("buildx", "prune", "--force", "--filter", "type=source.local"),
+            env=self._command_env(),
+            cwd=self.project_root,
+        )
 
     def _docker_remove_tag(self, tag: str) -> None:
         self._run(self.docker_argv + ("image", "rm", tag), env=self._command_env(), cwd=self.project_root)

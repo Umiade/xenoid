@@ -1138,6 +1138,8 @@ class FakeDocker:
         self.calls: list[tuple[str, ...]] = []
         self.context_calls = 0
         self.build_calls = 0
+        self.prune_local_source_calls = 0
+        self.stale_payload_builds = 0
         self.build_failure = False
         self.move_base_after_build = False
         self.buildx_version = "v0.12.1"
@@ -1248,6 +1250,13 @@ class FakeDocker:
                     f"github.com/docker/buildx {self.buildx_version} contract".encode("ascii"),
                     b"",
                 )
+            if suffix[:2] == ("buildx", "prune"):
+                require(
+                    suffix == ("buildx", "prune", "--force", "--filter", "type=source.local"),
+                    f"unexpected buildx prune invocation: {suffix}",
+                )
+                self.prune_local_source_calls += 1
+                return subprocess.CompletedProcess(command, 0, b"", b"")
             if suffix[:2] == ("image", "load"):
                 archive = Path(suffix[3])
                 require(
@@ -1306,15 +1315,17 @@ class FakeDocker:
                 require(cwd is not None, "runtime image exporter has no private work directory")
                 archive = Path(cwd) / "image.tar"
                 context_path = Path(suffix[-1])
+                payload_bytes = (context_path / "payload" / "fixture.bin").read_bytes()
+                if self.stale_payload_builds > 0:
+                    self.stale_payload_builds -= 1
+                    payload_bytes = bytes((byte ^ 0xFF) for byte in payload_bytes)
                 write_oci_image_archive(
                     archive,
                     [
                         [
                             {
                                 "name": "system/etc/xenoid/fixture.bin",
-                                "data": (
-                                    context_path / "payload" / "fixture.bin"
-                                ).read_bytes(),
+                                "data": payload_bytes,
                             }
                         ]
                     ],
@@ -2116,6 +2127,30 @@ def payload_verification_contract_rotates_full_and_boot_identity() -> None:
         migrated["bootInputSha256"] != record["bootInputSha256"],
         "payload contract change must rotate boot identity",
     )
+
+
+@contract_case("staleLocalSourceCacheRecoversOnceAndFailsClosedOtherwise")
+def stale_local_source_cache_recovers_once_and_fails_closed_otherwise() -> None:
+    with temporary_builder() as (_root, builder, docker, _artifacts, _lock):
+        docker.stale_payload_builds = 1
+        result = builder.ensure("example/base:observed", "example/derived:tag")
+        require(result["reused"] is False, "recovered build should publish fresh image")
+        require(docker.build_calls == 2, f"expected single retry after prune, got {docker.build_calls}")
+        require(
+            docker.prune_local_source_calls == 1,
+            f"expected one source.local prune before retry, got {docker.prune_local_source_calls}",
+        )
+
+    with temporary_builder() as (_root, builder, docker, _artifacts, _lock):
+        docker.stale_payload_builds = 2
+        expect_code(
+            "runtime_image_payload_mismatch",
+            builder.ensure,
+            "example/base:observed",
+            "example/derived:tag",
+        )
+        require(docker.build_calls == 2, f"expected fail-closed after 2 attempts, got {docker.build_calls}")
+        require(docker.prune_local_source_calls == 1, "expected exactly one source.local prune")
 
 
 def main() -> int:
