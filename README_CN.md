@@ -191,8 +191,8 @@ chmod 600 /path/to/proxy-source
 
 ./xenoid build all
 ./scripts/verify.sh --fresh
-./xenoid package-release --version 0.9.3
-./xenoid verify-release dist/release/xenoid-0.9.3.tar.gz
+./xenoid package-release --version 0.9.4
+./xenoid verify-release dist/release/xenoid-0.9.4.tar.gz
 ```
 
 详细契约：

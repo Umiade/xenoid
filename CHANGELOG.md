@@ -7,7 +7,7 @@ All notable changes to Xenoid are documented here. The format follows
 `xenoid-<version>` and the daemon `versionCode` is
 `major * 10000 + minor * 100 + patch`.
 
-## [Unreleased]
+## [0.9.4] - 2026-12-12
 
 ### Added
 
@@ -106,6 +106,13 @@ All notable changes to Xenoid are documented here. The format follows
   Host observation opens a pending location transaction when the cached
   profile's DNS list drifts from the configuration, so existing instances
   converge (one container recreate) on the next `./xenoid up`.
+- Full-stack performance, stability, and storage reclamation: parallelized host
+  convergence/LiveAcceptance/Google Services observation with persistent
+  artifact digest caching and HTTP keep-alive daemon transport; added explicit
+  fail-closed `./xenoid gc`; optimized eBPF/kmod hot paths and raised
+  kretprobe `maxactive`; eliminated daemon JDWP idle CPU spin and ART `Os.open`
+  FD leaks; sleep-gated idle `xenoid-sensorshal`; and hardened streamer backpressure
+  and native HAL locking without weakening stealth invariants.
 
 ## [0.9.3] - 2026-10-12
 

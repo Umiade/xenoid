@@ -7,7 +7,7 @@ Xenoid 的所有重要变更都记录在此。格式遵循
 `xenoid-<版本号>`，daemon 的 `versionCode` 计算规则为
 `major * 10000 + minor * 100 + patch`。
 
-## [Unreleased]
+## [0.9.4] - 2026-12-12
 
 ### 新增
 
@@ -84,6 +84,12 @@ Xenoid 的所有重要变更都记录在此。格式遵循
   挂载命名空间内不可见，vendor RIL 始终回退到 `1.1.1.1`/`8.8.8.8`。
   宿主机观测在缓存配置的 DNS 列表与实例配置漂移时开启待处理位置事务，
   已有实例在下一次 `./xenoid up` 时自动收敛（容器重建一次）。
+- 全栈性能、稳定性与存储回收优化：并发化宿主收敛、`LiveAcceptance` 与
+  Google Services 观测，新增持久化产物摘要缓存与 daemon HTTP Keep-Alive
+  连接池；新增显式 fail-closed `./xenoid gc` 磁盘回收命令；优化内核 eBPF/kmod
+  热路径并提升 kretprobe `maxactive`；彻底消除 daemon JDWP 空转与 ART
+  `Os.open` FD 泄漏；优化 `xenoid-sensorshal` 空载零唤醒与流媒体背压/原生 HAL
+  锁安全，全程保持安全隐匿基线不变。
 
 ## [0.9.3] - 2026-10-12
 
