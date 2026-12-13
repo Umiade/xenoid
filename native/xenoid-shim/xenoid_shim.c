@@ -96,7 +96,15 @@ static const char *xenoid_prop_spoof(const char *name) {
 
 int __system_property_get(const char *name, char *value) {
   const char *spoof = xenoid_prop_spoof(name);
-  if (spoof) { strcpy(value, spoof); return (int)strlen(spoof); }
+  if (spoof) {
+    size_t len = strlen(spoof);
+    if (len >= 92u) len = 91u;
+    if (value) {
+      memcpy(value, spoof, len);
+      value[len] = '\0';
+    }
+    return (int)len;
+  }
   prop_get_t real = (prop_get_t)dlsym(RTLD_NEXT, "__system_property_get");
   return real ? real(name, value) : 0;
 }

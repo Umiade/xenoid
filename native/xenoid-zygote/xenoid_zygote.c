@@ -21,14 +21,15 @@
 #include <stdlib.h>
 #include "../xenoid-hide/xenoid_policy.h"
 #include <stdio.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #ifdef __linux__
 #include <linux/filter.h>
 #include <linux/seccomp.h>
-#include <stddef.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -37,12 +38,20 @@
 extern void *dlsym(void *handle, const char *symbol);
 #define RTLD_NEXT ((void*)-1)
 
+#define XENOID_PROP_NAME_MAX  32u
+#define XENOID_PROP_VALUE_MAX 92u
+#define XENOID_PROP_SERIAL(val_len, ver) \
+  ((((uint32_t)(val_len)) << 24) | ((uint32_t)(ver) & 0x0000fffeu))
+
 typedef int (*spg_t)(const char*, char*);
 typedef const void *(*spf_t)(const char*);
+typedef int (*spr_t)(const void*, char*, char*);
 typedef void (*rcb_cb_t)(void*, const char*, const char*, uint32_t);
 typedef void (*rcb_t)(const void*, rcb_cb_t, void*);
 typedef void (*foreach_cb_t)(const void*, void*);
 typedef int (*foreach_t)(foreach_cb_t, void*);
+typedef uint32_t (*serial_t)(const void*);
+typedef _Bool (*wait_t)(const void*, uint32_t, uint32_t*, const struct timespec*);
 
 #ifdef __linux__
 /* Stock Android permits getpriority()/setpriority(), but PRIO_USER otherwise
@@ -93,8 +102,47 @@ _Bool xenoid_app_zygote_seccomp_filter(void) {
 
 static spg_t real_get;
 static spf_t real_find;
+static spr_t real_read;
 static rcb_t real_rcb;
 static foreach_t real_foreach;
+static serial_t real_serial;
+static wait_t real_wait;
+static pthread_once_t prop_symbols_once = PTHREAD_ONCE_INIT;
+
+static void resolve_prop_symbols_once(void) {
+  if (!real_get) real_get = (spg_t)dlsym(RTLD_NEXT, "__system_property_get");
+  if (!real_find) real_find = (spf_t)dlsym(RTLD_NEXT, "__system_property_find");
+  if (!real_read) real_read = (spr_t)dlsym(RTLD_NEXT, "__system_property_read");
+  if (!real_rcb) real_rcb = (rcb_t)dlsym(RTLD_NEXT, "__system_property_read_callback");
+  if (!real_foreach) real_foreach = (foreach_t)dlsym(RTLD_NEXT, "__system_property_foreach");
+  if (!real_serial) real_serial = (serial_t)dlsym(RTLD_NEXT, "__system_property_serial");
+  if (!real_wait) real_wait = (wait_t)dlsym(RTLD_NEXT, "__system_property_wait");
+}
+
+static void resolve_prop_symbols(void) {
+  pthread_once(&prop_symbols_once, resolve_prop_symbols_once);
+}
+
+static size_t copy_bounded(char *dst, const char *src, size_t cap) {
+  if (!src) src = "";
+  if (cap == 0) return 0;
+  size_t len = strlen(src);
+  size_t copy = len < (cap - 1) ? len : (cap - 1);
+  if (dst) {
+    memcpy(dst, src, copy);
+    dst[copy] = '\0';
+  }
+  return copy;
+}
+
+static uint32_t make_spoof_serial(const char *name, const char *value, uint32_t orig_serial) {
+  size_t len = value ? strlen(value) : 0u;
+  if (len >= XENOID_PROP_VALUE_MAX) len = XENOID_PROP_VALUE_MAX - 1u;
+  uint32_t ver = (name && !strncmp(name, "ro.", 3))
+      ? 0u
+      : ((orig_serial & 0x0000fffeu) ? (orig_serial & 0x0000fffeu) : 2u);
+  return XENOID_PROP_SERIAL(len, ver);
+}
 
 static const char *spoof_value_uid(const char *name, int is_app){
   if (!name) return NULL;
@@ -199,23 +247,53 @@ static int xenoid_property_hidden(const char *name){
 }
 
 int __system_property_get(const char *name, char *value){
-  if (!real_get) real_get = (spg_t)dlsym(RTLD_NEXT, "__system_property_get");
+  resolve_prop_symbols();
   int is_app = getuid() >= 10000;
   if (xenoid_property_hidden_uid(name, is_app)) { if (value) value[0] = 0; return 0; }
   const char *sv = spoof_value_uid(name, is_app);
-  if (sv) { size_t n = strlen(sv); memcpy(value, sv, n + 1); return (int)n; }
+  if (sv) return (int)copy_bounded(value, sv, XENOID_PROP_VALUE_MAX);
   if (real_get) return real_get(name, value);
   if (value) value[0] = 0;
   return 0;
 }
 
-/* Android 13 SystemProperties.get is find → read_callback. Synthesize private
-   tokens for values whose real prop_info must remain absent from privileged
-   processes; crypto tokens are exposed only after a child enters an app UID. */
-static const char xenoid_prop_token_tls;
-static const char xenoid_prop_token_tls_enable;
-static const char xenoid_prop_token_crypto_state;
-static const char xenoid_prop_token_crypto_type;
+/* Android 13 Bionic prop_info ABI layout: 4-byte-aligned atomic serial at +0,
+   value[92] at +4, NUL-terminated property name at +96. Keeping synthetic
+   records in writable .data with exact Bionic layout guarantees that even
+   callers resolving real libc __system_property_read / _serial / _wait
+   directly never fault on ARM64 LDAR alignment or read stray bytes. */
+struct xenoid_prop_record {
+  uint32_t serial;
+  char value[XENOID_PROP_VALUE_MAX];
+  char name[64];
+} __attribute__((aligned(4)));
+
+_Static_assert(offsetof(struct xenoid_prop_record, serial) == 0, "prop_info serial offset");
+_Static_assert(offsetof(struct xenoid_prop_record, value) == 4, "prop_info value offset");
+_Static_assert(offsetof(struct xenoid_prop_record, name) == 96, "prop_info name offset");
+_Static_assert(_Alignof(struct xenoid_prop_record) >= 4, "prop_info alignment");
+
+static struct xenoid_prop_record xenoid_prop_token_tls = {
+  XENOID_PROP_SERIAL(2u, 2u), "-1", "service.adb.tls.port"
+};
+static struct xenoid_prop_record xenoid_prop_token_tls_enable = {
+  XENOID_PROP_SERIAL(0u, 2u), "", "persist.adb.tls_server.enable"
+};
+static struct xenoid_prop_record xenoid_prop_token_crypto_state = {
+  XENOID_PROP_SERIAL(9u, 0u), "encrypted", "ro.crypto.state"
+};
+static struct xenoid_prop_record xenoid_prop_token_crypto_type = {
+  XENOID_PROP_SERIAL(4u, 0u), "file", "ro.crypto.type"
+};
+
+static const struct xenoid_prop_record *lookup_synthetic_record(const void *pi) {
+  if (pi == &xenoid_prop_token_tls) return &xenoid_prop_token_tls;
+  if (pi == &xenoid_prop_token_tls_enable) return &xenoid_prop_token_tls_enable;
+  if (pi == &xenoid_prop_token_crypto_state) return &xenoid_prop_token_crypto_state;
+  if (pi == &xenoid_prop_token_crypto_type) return &xenoid_prop_token_crypto_type;
+  return NULL;
+}
+
 static const void *synthetic_prop_token_uid(const char *name, int is_app){
   if (!name) return NULL;
   switch (name[0]) {
@@ -243,7 +321,7 @@ static const void *synthetic_prop_token_uid(const char *name, int is_app){
   return name[10] == 's' ? &xenoid_prop_token_crypto_state : &xenoid_prop_token_crypto_type;
 }
 const void *__system_property_find(const char *name){
-  if (!real_find) real_find = (spf_t)dlsym(RTLD_NEXT, "__system_property_find");
+  resolve_prop_symbols();
   int is_app = getuid() >= 10000;
   if (xenoid_property_hidden_uid(name, is_app)) return NULL;
   const void *token = synthetic_prop_token_uid(name, is_app);
@@ -260,22 +338,107 @@ static void rcb_wrap_cb(void *cookie, const char *name, const char *value, uint3
   int is_app = getuid() >= 10000;
   if (xenoid_property_hidden_uid(name, is_app)) { w->cb(w->cookie, name, "", 0u); return; }
   const char *sv = spoof_value_uid(name, is_app);
-  w->cb(w->cookie, name, sv ? sv : value, sv ? 2u : serial);
+  w->cb(w->cookie, name, sv ? sv : value, sv ? make_spoof_serial(name, sv, serial) : serial);
 }
 
 void __system_property_read_callback(const void *pi, rcb_cb_t cb, void *cookie){
-  if (!cb) return;
-  if (pi == &xenoid_prop_token_tls) { cb(cookie, "service.adb.tls.port", "-1", 2u); return; }
-  if (pi == &xenoid_prop_token_tls_enable) { cb(cookie, "persist.adb.tls_server.enable", "", 2u); return; }
-  if (pi == &xenoid_prop_token_crypto_state) { cb(cookie, "ro.crypto.state", "encrypted", 2u); return; }
-  if (pi == &xenoid_prop_token_crypto_type) { cb(cookie, "ro.crypto.type", "file", 2u); return; }
-  if (!real_rcb) real_rcb = (rcb_t)dlsym(RTLD_NEXT, "__system_property_read_callback");
+  if (!cb || !pi) return;
+  const struct xenoid_prop_record *rec = lookup_synthetic_record(pi);
+  if (rec) { cb(cookie, rec->name, rec->value, rec->serial); return; }
+  resolve_prop_symbols();
   if (!real_rcb) return;
   struct rcb_wrap w; w.cb = cb; w.cookie = cookie;
   real_rcb(pi, rcb_wrap_cb, &w);
 }
 
-/* Legacy enumeration must not surface the hidden DRM identity property
+struct prop_capture {
+  int captured;
+  uint32_t serial;
+  char name[256];
+  char value[XENOID_PROP_VALUE_MAX];
+};
+static void capture_prop_cb(void *cookie, const char *name, const char *value, uint32_t serial) {
+  struct prop_capture *cap = (struct prop_capture *)cookie;
+  cap->captured = 1;
+  cap->serial = serial;
+  copy_bounded(cap->name, name, sizeof(cap->name));
+  copy_bounded(cap->value, value, sizeof(cap->value));
+}
+
+int __system_property_read(const void *pi, char *name, char *value){
+  if (!pi) {
+    if (name) name[0] = '\0';
+    if (value) value[0] = '\0';
+    return 0;
+  }
+  const struct xenoid_prop_record *rec = lookup_synthetic_record(pi);
+  if (rec) {
+    if (name) copy_bounded(name, rec->name, XENOID_PROP_NAME_MAX);
+    return (int)copy_bounded(value, rec->value, XENOID_PROP_VALUE_MAX);
+  }
+  resolve_prop_symbols();
+  struct prop_capture cap;
+  cap.captured = 0;
+  cap.serial = 0u;
+  cap.name[0] = '\0';
+  cap.value[0] = '\0';
+  if (real_rcb) real_rcb(pi, capture_prop_cb, &cap);
+  if (cap.captured) {
+    int is_app = getuid() >= 10000;
+    if (xenoid_property_hidden_uid(cap.name, is_app)) {
+      if (name) name[0] = '\0';
+      if (value) value[0] = '\0';
+      return 0;
+    }
+    const char *sv = spoof_value_uid(cap.name, is_app);
+    if (sv) {
+      if (name) copy_bounded(name, cap.name, XENOID_PROP_NAME_MAX);
+      return (int)copy_bounded(value, sv, XENOID_PROP_VALUE_MAX);
+    }
+  }
+  if (real_read) return real_read(pi, name, value);
+  if (cap.captured) {
+    if (name) copy_bounded(name, cap.name, XENOID_PROP_NAME_MAX);
+    return (int)copy_bounded(value, cap.value, XENOID_PROP_VALUE_MAX);
+  }
+  if (name) name[0] = '\0';
+  if (value) value[0] = '\0';
+  return 0;
+}
+
+uint32_t __system_property_serial(const void *pi){
+  if (!pi) return 0u;
+  const struct xenoid_prop_record *rec = lookup_synthetic_record(pi);
+  if (rec) return rec->serial;
+  resolve_prop_symbols();
+  struct prop_capture cap;
+  cap.captured = 0;
+  cap.serial = 0u;
+  cap.name[0] = '\0';
+  cap.value[0] = '\0';
+  if (real_rcb) real_rcb(pi, capture_prop_cb, &cap);
+  if (cap.captured) {
+    int is_app = getuid() >= 10000;
+    if (xenoid_property_hidden_uid(cap.name, is_app)) return 0u;
+    const char *sv = spoof_value_uid(cap.name, is_app);
+    if (sv) return make_spoof_serial(cap.name, sv, cap.serial);
+  }
+  return real_serial ? real_serial(pi) : cap.serial;
+}
+
+_Bool __system_property_wait(const void *pi, uint32_t old_serial,
+                             uint32_t *new_serial_ptr,
+                             const struct timespec *relative_timeout){
+  resolve_prop_symbols();
+  const struct xenoid_prop_record *rec = lookup_synthetic_record(pi);
+  if (rec && rec->serial != old_serial) {
+    if (new_serial_ptr) *new_serial_ptr = rec->serial;
+    return 1;
+  }
+  return real_wait ? real_wait(pi, old_serial, new_serial_ptr, relative_timeout) : 0;
+}
+
+/* Legacy enumeration must not surface hidden staging/runtime properties
    either. The caller's callback runs only for entries whose real name
    survives the filter; names are read through the REAL read_callback. */
 struct foreach_wrap { foreach_cb_t cb; void *cookie; int hidden; };
@@ -286,17 +449,28 @@ static void foreach_name_cb(void *cookie, const char *name, const char *value, u
 static void foreach_wrap_cb(const void *pi, void *cookie){
   struct foreach_wrap *w = (struct foreach_wrap *)cookie;
   w->hidden = 0;
-  if (!real_rcb) real_rcb = (rcb_t)dlsym(RTLD_NEXT, "__system_property_read_callback");
   if (real_rcb) real_rcb(pi, foreach_name_cb, w);
   if (w->hidden) return;
   w->cb(pi, w->cookie);
 }
 int __system_property_foreach(foreach_cb_t propfn, void *cookie){
-  if (!real_foreach) real_foreach = (foreach_t)dlsym(RTLD_NEXT, "__system_property_foreach");
+  resolve_prop_symbols();
   if (!real_foreach) { errno = ENOSYS; return -1; }
   if (!propfn) return real_foreach(propfn, cookie);
   struct foreach_wrap w; w.cb = propfn; w.cookie = cookie; w.hidden = 0;
   return real_foreach(foreach_wrap_cb, &w);
+}
+
+struct find_nth_state { unsigned target; unsigned current; const void *found; };
+static void find_nth_cb(const void *pi, void *cookie) {
+  struct find_nth_state *s = (struct find_nth_state *)cookie;
+  if (!s->found && s->current == s->target) s->found = pi;
+  s->current++;
+}
+const void *__system_property_find_nth(unsigned n) {
+  struct find_nth_state s = { n, 0u, NULL };
+  if (__system_property_foreach(find_nth_cb, &s) != 0) return NULL;
+  return s.found;
 }
 
 

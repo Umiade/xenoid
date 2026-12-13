@@ -533,6 +533,19 @@ static void fake_rcb(const void *pi, rcb_cb_t cb, void *cookie) {
     if (p && cb) cb(cookie, p->name, p->value, 1u);
 }
 
+static int fake_read(const void *pi, char *name, char *value) {
+    const struct fake_prop *p = (const struct fake_prop *)pi;
+    if (!p) return 0;
+    if (name) copy_bounded(name, p->name, XENOID_PROP_NAME_MAX);
+    return (int)copy_bounded(value, p->value, XENOID_PROP_VALUE_MAX);
+}
+
+static uint32_t fake_serial(const void *pi) {
+    const struct fake_prop *p = (const struct fake_prop *)pi;
+    if (!p) return 0u;
+    return XENOID_PROP_SERIAL(strlen(p->value), 0u);
+}
+
 static int fake_foreach(foreach_cb_t propfn, void *cookie) {
     for (size_t i = 0; i < sizeof(kBacking) / sizeof(kBacking[0]); i++) {
         propfn(&kBacking[i], cookie);
@@ -573,8 +586,10 @@ static void visit_prop(const void *pi, void *cookie) {
 int main(void) {
     real_get = fake_get;
     real_find = fake_find;
+    real_read = fake_read;
     real_rcb = fake_rcb;
     real_foreach = fake_foreach;
+    real_serial = fake_serial;
 
     static const char *const kHidden[] = {
         "persist.xenoid.drm.id",
@@ -641,6 +656,72 @@ int main(void) {
         assert(__system_property_get("ro.board.platform", buf) > 0 && strcmp(buf, "gs101") == 0);
         assert(__system_property_get("ro.crypto.state", buf) > 0 && strcmp(buf, "encrypted") == 0);
         assert(__system_property_get("ro.crypto.type", buf) > 0 && strcmp(buf, "file") == 0);
+
+        /* Synthetic prop_info tokens must satisfy Android 13 Bionic ABI:
+           4-byte aligned, real serial/value/name layout, and readable via
+           __system_property_read(pi, NULL, value) and __system_property_serial. */
+        static const struct { const char *name; const char *value; } kSynth[] = {
+            {"ro.crypto.state", "encrypted"},
+            {"ro.crypto.type", "file"},
+            {"service.adb.tls.port", "-1"},
+            {"persist.adb.tls_server.enable", ""},
+        };
+        for (size_t i = 0; i < sizeof(kSynth) / sizeof(kSynth[0]); i++) {
+            const void *pi = __system_property_find(kSynth[i].name);
+            assert(pi != NULL);
+            assert((((uintptr_t)pi) & 3u) == 0u);
+            const struct xenoid_prop_record *raw = (const struct xenoid_prop_record *)pi;
+            assert((raw->serial & 1u) == 0u);
+            assert((raw->serial & (1u << 16)) == 0u);
+            assert((raw->serial >> 24) == strlen(kSynth[i].value));
+            assert(strcmp(raw->value, kSynth[i].value) == 0);
+            assert(strcmp(raw->name, kSynth[i].name) == 0);
+            assert(__system_property_serial(pi) == raw->serial);
+
+            char val_only[92] = "dirty";
+            assert(__system_property_read(pi, NULL, val_only) == (int)strlen(kSynth[i].value));
+            assert(strcmp(val_only, kSynth[i].value) == 0);
+
+            char name32[32];
+            char val92[92];
+            memset(name32, 'Z', sizeof(name32));
+            memset(val92, 'Z', sizeof(val92));
+            assert(__system_property_read(pi, name32, val92) == (int)strlen(kSynth[i].value));
+            assert(strcmp(name32, kSynth[i].name) == 0);
+            assert(strcmp(val92, kSynth[i].value) == 0);
+        }
+
+        /* Long spoofed property name (>31 chars) must truncate name to PROP_NAME_MAX-1
+           without overflowing a caller's char name[32] buffer, and return spoofed value. */
+        const void *fp_pi = __system_property_find("ro.hardware.biometrics.fingerprint");
+        assert(fp_pi != NULL);
+        struct { char name[32]; uint64_t guard; } name_frame;
+        memset(name_frame.name, 'A', sizeof(name_frame.name));
+        name_frame.guard = 0xdeadbeefcafebabeULL;
+        char fp_val[92] = {0};
+        assert(__system_property_read(fp_pi, name_frame.name, fp_val) == 5);
+        assert(strcmp(fp_val, "raven") == 0);
+        assert(name_frame.guard == 0xdeadbeefcafebabeULL);
+        assert(strlen(name_frame.name) == 31);
+        assert((__system_property_serial(fp_pi) >> 24) == 5u);
+
+        /* Hidden backing prop_info passed directly to __system_property_read / _serial
+           must remain masked for app UIDs, and __system_property_find_nth must skip hidden entries. */
+        const void *hidden_pi = fake_find("persist.xenoid.drm.id");
+        assert(hidden_pi != NULL);
+        char hid_val[92] = "leak";
+        assert(__system_property_read(hidden_pi, NULL, hid_val) == 0 && hid_val[0] == '\0');
+        assert(__system_property_serial(hidden_pi) == 0u);
+        unsigned nth_count = 0;
+        for (unsigned idx = 0; ; idx++) {
+            const void *p = __system_property_find_nth(idx);
+            if (!p) break;
+            char nbuf[32] = {0}, vbuf[92] = {0};
+            __system_property_read(p, nbuf, vbuf);
+            assert(strstr(nbuf, "xenoid") == NULL && strstr(nbuf, "redroid") == NULL);
+            nth_count++;
+        }
+        assert(nth_count == 14);
 
         struct seen_state state;
         memset(&state, 0, sizeof(state));
