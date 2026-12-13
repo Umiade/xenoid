@@ -303,6 +303,26 @@ def _render_snapshot_list(data: Mapping[str, Any]) -> str:
     return _table(["NAME", "COUNTRY", "SIZE", "CREATED", "DESCRIPTION"], rows)
 
 
+def _render_archetypes(data: Mapping[str, Any]) -> str:
+    items = data.get("archetypes")
+    if not isinstance(items, list) or not items:
+        return "No device archetypes found."
+    rows: list[list[str]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        rows.append([
+            str(item.get("id") or "-"),
+            str(item.get("codename") or "-"),
+            str(item.get("model") or "-"),
+            f"{item.get('soc', '-')}/{item.get('gpu', '-')}",
+            str(item.get("display") or "-"),
+            f"{item.get('memoryGiB', '-')}GB",
+            str(item.get("imeiTac") or "-"),
+        ])
+    return _table(["ARCHETYPE", "DEVICE", "MODEL", "SOC/GPU", "DISPLAY", "RAM", "TAC"], rows)
+
+
 def _render_fleet_status(data: Mapping[str, Any]) -> str:
     results = data.get("results")
     if not isinstance(results, list) or not results:
@@ -364,6 +384,7 @@ _RENDERERS = {
     "proxy_list": _render_proxy_list,
     "snapshot_list": _render_snapshot_list,
     "fleet_status": _render_fleet_status,
+    "archetypes": _render_archetypes,
 }
 
 

@@ -14,7 +14,7 @@ Single entrypoint: `./xenoid [GLOBAL_FLAGS] <command> ...`
 | Group | Subcommands / Key Flags | Purpose |
 | --- | --- | --- |
 | `setup` (`install-runtime`) | `[--runtime-only \| --with-build-tools] [--dry-run]` | Install host dependencies (macOS Colima/Docker/ADB/scrcpy or Linux binderfs) with live TTY progress |
-| `init` | `[--country ISO] [--no-google-services] [--cpus N] [--memory-mb N] [--gpu-mode auto\|drm\|guest] [--config FILE]` | Initialize selected instance (auto-detects host OS backend) |
+| `init` | `[--archetype ID] [--country ISO] [--no-google-services] [--cpus N] [--memory-mb N] [--gpu-mode auto\|drm\|guest] [--config FILE]` | Initialize selected instance (auto-detects host OS backend; archetypes: `pixel-6-pro`, `pixel-6`, `pixel-7`, `pixel-7-pro`) |
 | `up` | `[--skip-build] [--dry-run]` | Sole production convergence entrypoint |
 | `stop` | — | Stop and retain owned container |
 | `delete` | `[--dry-run]` | Delete selected instance and release its owned resources |
@@ -22,11 +22,11 @@ Single entrypoint: `./xenoid [GLOBAL_FLAGS] <command> ...`
 | `doctor` | `[--full] [--require-runtime] [--out FILE]` | Strictly observational host and live runtime health checks |
 | `view` | — | Open native desktop `scrcpy` viewer |
 | `console` | `[--instance NAME] [--bind HOST] [--port PORT] [--no-open-browser] [--scopes LIST] [--allow-root] [--no-copy-token]` | Launch authenticated **Xenoid Workbench** on loopback (default scopes: `read,control,inspect,admin`; copies ephemeral token via stdin) |
-| `instance` | `list` · `create NAME [--country ISO] [--no-google-services] ...` · `clone SRC DST [--snapshot S] [--country ISO] [--keep-device-identity]` · `delete NAME [--dry-run]` | Multi-instance lifecycle management |
+| `instance` | `list` · `create NAME [--archetype ID] [--country ISO] [--no-google-services] ...` · `clone SRC DST [--snapshot S] [--country ISO] [--keep-device-identity]` · `delete NAME [--dry-run]` | Multi-instance lifecycle management |
 | `config` | `show` · `set [--cpus] [--memory-mb] [--gpu-mode] [--display-refresh-hz] [--network-dns-server] ...` | Inspect or modify instance operational config |
 | `snapshot` | `list` · `create NAME [--description TEXT]` · `restore NAME` · `delete NAME` | Crash-safe Android `/data` + device/location/Google checkpoints |
 | `fleet` | `status \| up \| stop \| install \| location \| run \| snapshot` (`--instances A,B` or `--all`, `--concurrency N`) | Bounded concurrent operations across multiple instances |
-| `device` | `collect [--out FILE]` · `apply PROFILE [--keep-unique \| --instance-identity]` · `set FIELD VALUE` · `regenerate [--dry-run] [--google-identity-mode]` · `keybox status\|set\|clear` | Device identity, in-place rotation, and trusted-local KeyMint keybox |
+| `device` | `archetypes` · `collect [--out FILE]` · `apply PROFILE [--keep-unique \| --instance-identity]` · `set FIELD VALUE` · `regenerate [--dry-run] [--google-identity-mode]` · `keybox status\|set\|clear` | Multi-device archetypes, identity rotation, and trusted-local KeyMint keybox |
 | `location` | `list` · `status [--check] [--verbose]` · `set COUNTRY [--stage]` · `set-coords LAT LON [--altitude] [--accuracy]` | Country/SIM/carrier/LTE cell/locale/timezone (converges via `ConvergenceExecutor`) and GNSS coordinates |
 | `proxy` | `status [--check]` · `set [FILE \| --source-file FILE \| --stdin \| --prompt] [--kind ...] [--no-ipv6] [--no-udp] [--allow-insecure-http] [--no-enable]` · `on` · `off` · `list` · `select NAME` · `clear` · `export --out FILE` | Fail-closed global transparent proxy (credentials never in argv) |
 | `camera` | `status [--check]` · `set photo\|video FILE` · `mode naturalized\|faithful` · `clear photo\|video\|all` | Virtual camera media replay and Camera2 self-test |

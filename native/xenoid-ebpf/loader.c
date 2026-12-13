@@ -136,8 +136,11 @@ struct runtime_scope_value {
 	uint32_t cgroup_slot;
 	uint32_t reserved;
 	char cgroup_path[XENOID_CGROUP_PATH_MAX];
+	char uname_release[65];
+	char uname_version[65];
+	uint8_t uname_pad[6];
 };
-_Static_assert(sizeof(struct runtime_scope_value) == 344,
+_Static_assert(sizeof(struct runtime_scope_value) == 480,
 	       "runtime_scope_value layout must match BPF struct");
 
 enum attach_mode {
@@ -569,7 +572,10 @@ static int open_validated_cgroup2(const char *cgroup_path, int *out_fd)
 
 static int register_scope_in_maps(int scopes_fd, int cgroups_fd,
 				  uint64_t net_cookie, const char *container_id,
-				  const char *cgroup_path, uint32_t *out_slot,
+				  const char *cgroup_path,
+				  const char *uname_release,
+				  const char *uname_version,
+				  uint32_t *out_slot,
 				  const char **out_error)
 {
 	uint8_t used_slots[XENOID_CGROUP_SLOTS] = {};
@@ -655,6 +661,10 @@ static int register_scope_in_maps(int scopes_fd, int cgroups_fd,
 	val.cgroup_slot = slot;
 	val.reserved = 0;
 	snprintf(val.cgroup_path, sizeof(val.cgroup_path), "%s", cgroup_path);
+	if (uname_release && uname_release[0])
+		snprintf(val.uname_release, sizeof(val.uname_release), "%s", uname_release);
+	if (uname_version && uname_version[0])
+		snprintf(val.uname_version, sizeof(val.uname_version), "%s", uname_version);
 
 	if (bpf_map_update_elem(scopes_fd, &net_cookie, &val, BPF_ANY) < 0) {
 		err = -errno;
@@ -758,7 +768,8 @@ static void copy_active_scopes_if_present(int dst_scopes_fd, int dst_cgroups_fd)
 	if (bpf_obj_get_info_by_fd(src_fd, &info, &len) == 0 &&
 	    info.type == BPF_MAP_TYPE_HASH &&
 	    info.key_size == sizeof(uint64_t) &&
-	    info.value_size == sizeof(struct runtime_scope_value)) {
+	    (info.value_size == sizeof(struct runtime_scope_value) ||
+	     info.value_size == 344u)) {
 		if (bpf_map_get_next_key(src_fd, NULL, &next_key) == 0) {
 			unsigned int guard = 0;
 			do {
@@ -770,10 +781,14 @@ static void copy_active_scopes_if_present(int dst_scopes_fd, int dst_cgroups_fd)
 					val.cgroup_path[XENOID_CGROUP_PATH_MAX - 1] = '\0';
 					memcpy(cid, val.container_id, 64);
 					cid[64] = '\0';
+					val.uname_release[sizeof(val.uname_release) - 1] = '\0';
+					val.uname_version[sizeof(val.uname_version) - 1] = '\0';
 					(void)register_scope_in_maps(dst_scopes_fd,
 								     dst_cgroups_fd,
 								     next_key, cid,
 								     val.cgroup_path,
+								     val.uname_release,
+								     val.uname_version,
 								     NULL, &err_code);
 				}
 				key = next_key;
@@ -2245,8 +2260,8 @@ static int run_scope_proofs(const char *dir)
 		const char *reg_err = NULL;
 		uint32_t proof_slot = UINT32_MAX;
 		if (register_scope_in_maps(scopes_fd, cgroups_fd, proof_cookie,
-					   proof_cid, proof_cg_path, &proof_slot,
-					   &reg_err) < 0) {
+					   proof_cid, proof_cg_path, NULL, NULL,
+					   &proof_slot, &reg_err) < 0) {
 			fprintf(stderr, "xenoid-ebpf: proof scope register failed: %s\n",
 				reg_err ? reg_err : "unknown");
 			goto cleanup;
@@ -2550,7 +2565,9 @@ static int cmd_discard(const char *transaction)
 }
 
 static int cmd_register_scope(const char *cookie_text, const char *container_id,
-			      const char *cgroup_path)
+			      const char *cgroup_path,
+			      const char *uname_release,
+			      const char *uname_version)
 {
 	char digest[65] = {};
 	char artifact[65] = {};
@@ -2601,7 +2618,8 @@ static int cmd_register_scope(const char *cookie_text, const char *container_id,
 	}
 
 	if (register_scope_in_maps(scopes_fd, cgroups_fd, net_cookie,
-				   container_id, cgroup_path, &slot,
+				   container_id, cgroup_path,
+				   uname_release, uname_version, &slot,
 				   &err_code) < 0) {
 		close(cgroups_fd);
 		close(scopes_fd);
@@ -2774,9 +2792,13 @@ int main(int argc, char **argv)
 	else if (argc == 3 && !strcmp(argv[1], "unregister-scope"))
 		result = cmd_unregister_scope(argv[2]);
 	else if (argc == 4 && !strcmp(argv[1], "register-scope"))
-		result = cmd_register_scope(argv[2], argv[3], NULL);
+		result = cmd_register_scope(argv[2], argv[3], NULL, NULL, NULL);
 	else if (argc == 5 && !strcmp(argv[1], "register-scope"))
-		result = cmd_register_scope(argv[2], argv[3], argv[4]);
+		result = cmd_register_scope(argv[2], argv[3], argv[4], NULL, NULL);
+	else if (argc == 6 && !strcmp(argv[1], "register-scope"))
+		result = cmd_register_scope(argv[2], argv[3], argv[4], argv[5], NULL);
+	else if (argc == 7 && !strcmp(argv[1], "register-scope"))
+		result = cmd_register_scope(argv[2], argv[3], argv[4], argv[5], argv[6]);
 	else if (argc == 4 && !strcmp(argv[1], "load"))
 		result = cmd_load(argv[2], argv[3]);
 	else if (argc == 5 && !strcmp(argv[1], "stage"))

@@ -1919,6 +1919,7 @@
     $("instance-modal-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const name = $("inst-name-input").value.trim();
+      const arch = $("inst-archetype-select") ? $("inst-archetype-select").value.trim() : "";
       const source = $("inst-source-select").value.trim();
       const snap = $("inst-snapshot-input").value.trim();
       const country = $("inst-country-select").value.trim();
@@ -1930,6 +1931,8 @@
         payload.cloneData = true;
         if (snap) payload.fromSnapshot = snap;
         if ($("inst-keepid-cb").checked) payload.keepDeviceIdentity = true;
+      } else if (arch) {
+        payload.archetype = arch;
       }
       if (country) payload.country = country;
       if ($("inst-nogoogle-cb").checked) payload.noGoogleServices = true;

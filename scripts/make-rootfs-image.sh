@@ -46,8 +46,91 @@ SEED_LOCATION_BYTES="0"
 SEED_PERSIST_PROPS_BYTES="0"
 if [[ "$SEED_BOOT_ID" != "-" || "$SEED_STATFS_FSID" != "-" || "$SEED_EFFECTIVE_JSON_B64" != "-" || "$SEED_LOCATION_PROFILE_B64" != "-" || "$SEED_PERSIST_PROPS_B64" != "-" || "$SEED_DRM_ID" != "-" ]]; then
   [[ "$DATA_ACTION" == "initialize" ]] || { echo "seed arguments are valid only for initialize" >&2; exit 2; }
+  SEED_LEAVES_TAR_B64="-"
   if [[ "$SEED_EFFECTIVE_JSON_B64" != "-" ]]; then
     SEED_EFFECTIVE_BYTES="$(python3 -c 'import base64,json,sys; raw=base64.b64decode(sys.argv[1].encode("ascii"), validate=True); assert 0 < len(raw) <= 262144; doc=json.loads(raw.decode("utf-8")); assert isinstance(doc, dict); print(len(raw))' "$SEED_EFFECTIVE_JSON_B64")" || { echo "invalid seed effective profile payload" >&2; exit 2; }
+    SEED_LEAVES_TAR_B64="$(python3 - "$SEED_EFFECTIVE_JSON_B64" <<'PYLEAVES'
+import base64, io, json, sys, tarfile
+doc = json.loads(base64.b64decode(sys.argv[1].encode("ascii"), validate=True).decode("utf-8"))
+leaves = {}
+b = doc.get("build") or {}
+for k, name in (
+    ("manufacturer", "device_manufacturer"),
+    ("model", "device_model"),
+    ("hardware", "device_hardware"),
+    ("platform", "device_platform"),
+    ("sku", "device_sku"),
+    ("kernel_version_date", "kernel_version_date"),
+    ("kernel_tty", "kernel_tty"),
+):
+    if isinstance(b.get(k), str) and b[k]:
+        leaves[name] = b[k] + "\n"
+d = doc.get("display") or {}
+for k, name in (
+    ("width", "display_width"),
+    ("height", "display_height"),
+    ("densityDpi", "display_density_dpi"),
+    ("physicalPpi", "display_physicalPpi"),
+    ("defaultRefreshRateHz", "display_defaultRefreshRateHz"),
+    ("peakRefreshRateHz", "display_peakRefreshRateHz"),
+    ("fbName", "display_fb_name"),
+):
+    if d.get(k) is not None:
+        leaves[name] = str(d[k]) + "\n"
+c = doc.get("cpu") or {}
+if isinstance(c.get("implementer"), str) and c["implementer"]:
+    leaves["cpu_implementer"] = c["implementer"] + "\n"
+if isinstance(c.get("allowedFeatures"), str) and c["allowedFeatures"]:
+    leaves["cpu_allowed_features"] = c["allowedFeatures"] + "\n"
+for i, core in enumerate(c.get("cores") or []):
+    if not isinstance(core, dict):
+        continue
+    for k in ("part", "model", "variant", "revision", "capacity"):
+        if core.get(k) is not None:
+            leaves[f"cpu_{i}_{k}"] = str(core[k]) + "\n"
+g = doc.get("gpu") or {}
+for k in (
+    "vendor", "renderer", "glVersion", "glVersion31", "glslVersion", "glslVersion31",
+    "vkDriverName", "vkDriverInfo", "vkVendorId", "vkDeviceId", "vkDriverId",
+    "vkDriverVersionMajor", "vkDriverVersionMinor",
+):
+    if g.get(k) is not None:
+        leaves[f"gpu_{k}"] = str(g[k]) + "\n"
+s_rows = []
+for s in (doc.get("sensors") or [])[:32]:
+    if isinstance(s, dict) and s.get("handle") and s.get("type"):
+        s_rows.append("\t".join(str(x).replace("\t", " ").replace("\n", " ") for x in (
+            s["handle"], s["type"], s.get("typeString", ""), s.get("name", ""), s.get("vendor", ""),
+            s.get("version", 1), s.get("maximumRange", 1.0), s.get("resolution", 1.0),
+            s.get("powerMa", 0.0), s.get("minimumDelayUs", 0), s.get("maximumDelayUs", 0), s.get("flags", 0),
+        )))
+if s_rows:
+    leaves["sensors_catalog.tsv"] = "\n".join(s_rows) + "\n"
+c_rows = []
+for cam in (doc.get("cameras") or [])[:4]:
+    if isinstance(cam, dict) and str(cam.get("id")) in ("0", "1"):
+        px = cam.get("sensorPixelArray") or {}
+        mm = cam.get("sensorPhysicalSizeMm") or {}
+        c_rows.append("\t".join(str(x) for x in (
+            cam["id"], px.get("width", 0), px.get("height", 0), mm.get("width", 0.0), mm.get("height", 0.0),
+            cam.get("focalLengthMm", 0.0), cam.get("aperture", 0.0), "1" if cam.get("flashAvailable") else "0",
+        )))
+if c_rows:
+    leaves["camera_profiles.tsv"] = "\n".join(c_rows) + "\n"
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w") as tf:
+    for name in sorted(leaves):
+        data = leaves[name].encode("utf-8")
+        ti = tarfile.TarInfo(name=name)
+        ti.size = len(data)
+        ti.mode = 0o644
+        ti.uid = 0
+        ti.gid = 0
+        ti.mtime = 0
+        tf.addfile(ti, io.BytesIO(data))
+print(base64.b64encode(buf.getvalue()).decode("ascii"))
+PYLEAVES
+)" || { echo "invalid seed leaf payload" >&2; exit 2; }
   fi
   if [[ "$SEED_LOCATION_PROFILE_B64" != "-" ]]; then
     SEED_LOCATION_BYTES="$(python3 -c 'import base64,sys; raw=base64.b64decode(sys.argv[1].encode("ascii"), validate=True); assert 0 < len(raw) <= 65536; print(len(raw))' "$SEED_LOCATION_PROFILE_B64")" || { echo "invalid seed location profile payload" >&2; exit 2; }
@@ -277,6 +360,7 @@ seed_boot_id='$SEED_BOOT_ID'
 seed_statfs_fsid='$SEED_STATFS_FSID'
 seed_effective_b64='$SEED_EFFECTIVE_JSON_B64'
 seed_effective_bytes='$SEED_EFFECTIVE_BYTES'
+seed_leaves_tar_b64='${SEED_LEAVES_TAR_B64:--}'
 seed_location_b64='$SEED_LOCATION_PROFILE_B64'
 seed_location_bytes='$SEED_LOCATION_BYTES'
 seed_persist_props_b64='$SEED_PERSIST_PROPS_B64'
@@ -382,6 +466,10 @@ prepare_seed_dir() {
         { rm -rf -- "\$seed_dir"; echo 'seed effective profile size mismatch' >&2; exit 63; }
       chown 0:0 "\$seed_dir/local/tmp/xenoid-profile/effective.json"
       chmod 0600 "\$seed_dir/local/tmp/xenoid-profile/effective.json"
+      if [ "\$seed_leaves_tar_b64" != - ]; then
+        printf '%s' "\$seed_leaves_tar_b64" | base64 -d | tar -xf - -C "\$seed_dir/local/tmp/xenoid-profile"
+        chown -R 0:0 "\$seed_dir/local/tmp/xenoid-profile"
+      fi
     fi
   fi
   if [ "\$seed_location_b64" != - ]; then

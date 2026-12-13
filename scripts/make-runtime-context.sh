@@ -252,6 +252,27 @@ while IFS= read -r argument; do
 done <<< "$_DOCKER_LINES"
 unset _DOCKER_LINES
 REQUESTED_OUT="${2:-$ROOT/dist/runtime-context}"
+ARCHETYPE_PROFILE="${XENOID_ARCHETYPE_PROFILE:-$ROOT/examples/fingerprints/pixel-raven-android13.json}"
+if [[ ! -f "$ARCHETYPE_PROFILE" || -L "$ARCHETYPE_PROFILE" ]]; then
+  echo "invalid archetype profile: $ARCHETYPE_PROFILE" >&2
+  exit 1
+fi
+read -r ARCH_HW ARCH_PLATFORM ARCH_SKU ARCH_REFRESH <<EOF
+$(python3 - "$ARCHETYPE_PROFILE" <<'PYA'
+import json, re, sys
+from pathlib import Path
+doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+b = doc["build"]
+d = doc.get("display") or {}
+hw, plat, sku = str(b["hardware"]), str(b["platform"]), str(b["sku"])
+rr = str(int(d.get("defaultRefreshRateHz") or 120))
+for tok in (hw, plat, sku):
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", tok):
+        raise SystemExit(f"unsafe archetype token: {tok}")
+print(hw, plat, sku, rr)
+PYA
+)
+EOF
 GOOGLE_PAYLOAD="${XENOID_GOOGLE_PAYLOAD:-}"
 GOOGLE_PROVIDER="${XENOID_GOOGLE_PROVIDER:-}"
 GOOGLE_RELEASE="${XENOID_GOOGLE_RELEASE:-}"
@@ -456,7 +477,7 @@ if command -v "${DOCKER[0]}" >/dev/null 2>&1; then
       echo "failed to extract required Android 13 runtime payload from $IMAGE" >&2
       exit 1
     fi
-    _props_args=("$ROOT/scripts/patch-runtime-props.py" "$_stock" "$OUT/payload/props")
+    _props_args=("$ROOT/scripts/patch-runtime-props.py" "$_stock" "$OUT/payload/props" --profile "$ARCHETYPE_PROFILE")
     if [[ -n "${XENOID_EXPECT_BUILD_PRODUCT:-}" ]]; then
       _props_args+=(--expect-build-product "$XENOID_EXPECT_BUILD_PRODUCT")
     fi
@@ -951,6 +972,38 @@ cat >> "$OUT/Dockerfile" <<'DOCKER'
 # table looks like a physical device (no container overlayfs/binds anywhere).
 ENTRYPOINT ["/xenoid-init","/data/xenoid-rootfs.img","/data/xenoid-data.img","/init","qemu=1","androidboot.hardware=raven","androidboot.hardware.sku=G8V0U","androidboot.mode=normal","androidboot.bootreason=reboot,normal","androidboot.verifiedbootstate=green","androidboot.flash.locked=1","androidboot.vbmeta.device_state=locked","androidboot.veritymode=enforcing","androidboot.use_redroid_c2=1"]
 DOCKER
+python3 - "$OUT" "$ARCH_HW" "$ARCH_PLATFORM" "$ARCH_SKU" <<'PYA2'
+from pathlib import Path
+import sys
+out, hw, plat, sku = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+if (hw, plat, sku) != ("raven", "gs101", "G8V0U"):
+    df = out / "Dockerfile"
+    text = df.read_text(encoding="utf-8")
+    replacements = (
+        ("/vendor/lib64/hw/audio.primary.raven.so", f"/vendor/lib64/hw/audio.primary.{hw}.so"),
+        ("/vendor/bin/hw/android.hardware.gnss-service.raven", f"/vendor/bin/hw/android.hardware.gnss-service.{hw}"),
+        ("/vendor/etc/init/android.hardware.gnss-service.raven.rc", f"/vendor/etc/init/android.hardware.gnss-service.{hw}.rc"),
+        ("/vendor/bin/hw/android.hardware.biometrics.fingerprint-service.raven", f"/vendor/bin/hw/android.hardware.biometrics.fingerprint-service.{hw}"),
+        ("/vendor/etc/init/android.hardware.biometrics.fingerprint-service.raven.rc", f"/vendor/etc/init/android.hardware.biometrics.fingerprint-service.{hw}.rc"),
+        ("/vendor/lib64/libril-gs101.so", f"/vendor/lib64/libril-{plat}.so"),
+        ("/system/etc/init/init.gs101.rc", f"/system/etc/init/init.{plat}.rc"),
+        ("/vendor/lib64/hw/gralloc.raven.so", f"/vendor/lib64/hw/gralloc.{hw}.so"),
+        ("/vendor/lib64/hw/hwcomposer.raven.so", f"/vendor/lib64/hw/hwcomposer.{hw}.so"),
+        ("androidboot.hardware=raven", f"androidboot.hardware={hw}"),
+        ("androidboot.hardware.sku=G8V0U", f"androidboot.hardware.sku={sku}"),
+    )
+    for old, new in replacements:
+        text = text.replace(old, new)
+    df.write_text(text, encoding="utf-8")
+if hw != "raven":
+    for rc_name in (
+        "android.hardware.gnss-service.raven.rc",
+        "android.hardware.biometrics.fingerprint-service.raven.rc",
+    ):
+        rc = out / "payload" / rc_name
+        if rc.is_file():
+            rc.write_text(rc.read_text(encoding="utf-8").replace(".raven", f".{hw}"), encoding="utf-8")
+PYA2
 canonicalize_context "$OUT"
 python3 - "$OUT" "$PUBLISH_OUT" <<'PY'
 from __future__ import annotations

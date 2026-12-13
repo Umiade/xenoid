@@ -305,7 +305,9 @@ final class DeviceProfileManager {
 
             /* Stage B: Resolve concrete unique IDs into the exact candidate before
              * any mutation so effective.json captures the exact target state. */
-            Map<String,String> generated = effectiveRegenerate ? generatedUnique() : Collections.emptyMap();
+            JSONObject radioObj = profile.optJSONObject("radio");
+            String profileTac = radioObj != null ? radioObj.optString("imeiTac", IMEI_TAC) : IMEI_TAC;
+            Map<String,String> generated = effectiveRegenerate ? generatedUnique(profileTac) : Collections.emptyMap();
             for (Map.Entry<String,String> entry : generated.entrySet()) {
                 ids.put(entry.getKey(), entry.getValue());
             }
@@ -802,6 +804,60 @@ final class DeviceProfileManager {
                 if (gpu.has(gkey) && !gpu.isNull(gkey)) {
                     fields.put("gpu_" + gkey, requiredString(gpu, gkey));
                 }
+            }
+        }
+        JSONArray sensors = profile.optJSONArray("sensors");
+        if (sensors != null && sensors.length() > 0 && sensors.length() <= 32) {
+            StringBuilder tsv = new StringBuilder();
+            for (int i = 0; i < sensors.length(); i++) {
+                JSONObject s = sensors.optJSONObject(i);
+                if (s == null) continue;
+                int handle = s.optInt("handle", 0);
+                int type = s.optInt("type", 0);
+                String typeStr = s.optString("typeString", "").replace('\t', ' ').replace('\n', ' ');
+                String name = s.optString("name", "").replace('\t', ' ').replace('\n', ' ');
+                String vendor = s.optString("vendor", "").replace('\t', ' ').replace('\n', ' ');
+                if (handle <= 0 || type <= 0 || typeStr.isEmpty() || name.isEmpty() || vendor.isEmpty()) continue;
+                if (tsv.length() > 0) tsv.append('\n');
+                tsv.append(handle).append('\t')
+                   .append(type).append('\t')
+                   .append(typeStr).append('\t')
+                   .append(name).append('\t')
+                   .append(vendor).append('\t')
+                   .append(s.optInt("version", 1)).append('\t')
+                   .append(s.optDouble("maximumRange", 1.0)).append('\t')
+                   .append(s.optDouble("resolution", 1.0)).append('\t')
+                   .append(s.optDouble("powerMa", 0.0)).append('\t')
+                   .append(s.optInt("minimumDelayUs", 0)).append('\t')
+                   .append(s.optInt("maximumDelayUs", 0)).append('\t')
+                   .append(s.optInt("flags", 0));
+            }
+            if (tsv.length() > 0) {
+                fields.put("sensors_catalog.tsv", tsv.toString());
+            }
+        }
+        JSONArray cameras = profile.optJSONArray("cameras");
+        if (cameras != null && cameras.length() > 0 && cameras.length() <= 4) {
+            StringBuilder ctsv = new StringBuilder();
+            for (int i = 0; i < cameras.length(); i++) {
+                JSONObject c = cameras.optJSONObject(i);
+                if (c == null) continue;
+                String cid = c.optString("id", "");
+                JSONObject px = c.optJSONObject("sensorPixelArray");
+                JSONObject mm = c.optJSONObject("sensorPhysicalSizeMm");
+                if ((!"0".equals(cid) && !"1".equals(cid)) || px == null || mm == null) continue;
+                if (ctsv.length() > 0) ctsv.append('\n');
+                ctsv.append(cid).append('\t')
+                    .append(px.optInt("width", 0)).append('\t')
+                    .append(px.optInt("height", 0)).append('\t')
+                    .append(mm.optDouble("width", 0.0)).append('\t')
+                    .append(mm.optDouble("height", 0.0)).append('\t')
+                    .append(c.optDouble("focalLengthMm", 0.0)).append('\t')
+                    .append(c.optDouble("aperture", 0.0)).append('\t')
+                    .append(c.optBoolean("flashAvailable", false) ? "1" : "0");
+            }
+            if (ctsv.length() > 0) {
+                fields.put("camera_profiles.tsv", ctsv.toString());
             }
         }
         for (int index = 0; index < cores.length(); index++) {
@@ -1438,20 +1494,21 @@ final class DeviceProfileManager {
         return out;
     }
 
-    private static Map<String,String> generatedUnique() {
+    private static Map<String,String> generatedUnique(String tac) {
         Map<String,String> g = new LinkedHashMap<>();
         g.put("android_id", hex(8));
         g.put("boot_id", UUID.randomUUID().toString());
         g.put("serial", randomSerial());
-        g.put("imei", randomImei());
+        g.put("imei", randomImei(tac));
         g.put("imeisv", "01");
         return g;
     }
     private static String randomSerial() { return hex(8).toUpperCase(Locale.ROOT); }
-    private static String randomImei() {
-        // TAC is a same-model constant (Pixel 6 Pro G8V0U); only the 6-digit
-        // serial section rotates, then the Luhn check digit.
-        StringBuilder first = new StringBuilder(IMEI_TAC);
+    private static String randomImei(String tac) {
+        String effectiveTac = (tac != null && tac.matches("[0-9]{8}")) ? tac : IMEI_TAC;
+        // TAC is a same-model constant; only the 6-digit serial section rotates,
+        // followed by the Luhn check digit.
+        StringBuilder first = new StringBuilder(effectiveTac);
         while (first.length() < 14) first.append(RNG.nextInt(10));
         int total = 0;
         for (int i = 0; i < first.length(); i++) {

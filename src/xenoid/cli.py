@@ -21,6 +21,14 @@ from typing import Any, BinaryIO, Callable, Iterator, Mapping, Optional
 from urllib.parse import urlsplit
 
 from . import __version__
+from .archetypes import (
+    ArchetypeError,
+    DEFAULT_ARCHETYPE,
+    list_archetypes,
+    load_archetype,
+    normalize_archetype_id,
+    resolve_archetype_path,
+)
 from .backend import RuntimeManager
 from .convergence import ConvergenceExecutor, ConvergencePlan
 from .artifacts import ALL_TARGETS, TARGETS, ArtifactBuilder, ArtifactError
@@ -1159,6 +1167,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         }.items()
         if value is not None
     }
+    requested_archetype = getattr(args, "archetype", None)
+    if requested_archetype is not None:
+        try:
+            arch = load_archetype(requested_archetype, args.project_root)
+        except ArchetypeError as exc:
+            raise InstanceError(exc.code, str(exc)) from exc
+        overrides["device_archetype"] = arch.archetype_id
+        if "display_refresh_hz" not in overrides:
+            overrides["display_refresh_hz"] = arch.display_refresh_hz
     if bool(args.no_google_services):
         overrides.update(
             {
@@ -1182,6 +1199,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         source = RuntimeManager(*resolve_instance(
             args.from_instance, project_root=args.project_root, migrate_legacy=False,
         ))
+        src_arch = getattr(source.cfg, "device_archetype", DEFAULT_ARCHETYPE)
+        if "device_archetype" in overrides and overrides["device_archetype"] != src_arch:
+            raise InstanceError(
+                "archetype_clone_mismatch",
+                f"cannot clone /data from archetype {src_arch} into {overrides['device_archetype']}",
+            )
         result = SnapshotStore(source).clone(
             args.instance_name,
             source_snapshot=args.from_snapshot,
@@ -2990,6 +3013,20 @@ def cmd_profile_helper_dump(args: argparse.Namespace) -> int:
     return 0 if result.get("ok", False) else 1
 
 
+def cmd_device_archetypes(args: argparse.Namespace) -> int:
+    items = [arch.summary() for arch in list_archetypes(args.project_root)]
+    emit_result(
+        {
+            "ok": True,
+            "default": DEFAULT_ARCHETYPE,
+            "archetypes": items,
+        },
+        args,
+        view="archetypes",
+    )
+    return 0
+
+
 def cmd_device_collect(args: argparse.Namespace) -> int:
     result = transport_client(args).collect_fingerprint()
     if args.out and result.get("ok", True):
@@ -3254,15 +3291,17 @@ def _regeneration_shell_read(manager: RuntimeManager, command: str) -> str:
     return str(result.get("stdout", "")).strip()
 
 
-def _generate_bluetooth_address(before: str) -> str:
+def _generate_bluetooth_address(before: str, *, oui: str = "F4:F5:E8") -> str:
+    prefix = (oui or "F4:F5:E8").strip().upper()
     while True:
-        candidate = "F4:F5:E8:" + ":".join(f"{octet:02X}" for octet in secrets.token_bytes(3))
+        candidate = prefix + ":" + ":".join(f"{octet:02X}" for octet in secrets.token_bytes(3))
         if candidate != before:
             return candidate
 
-def _generate_device_name(before: str) -> str:
+def _generate_device_name(before: str, *, model: str = "Pixel 6 Pro") -> str:
+    label = (model or "Pixel 6 Pro").strip()
     while True:
-        candidate = "Pixel 6 Pro " + secrets.token_hex(3).upper()
+        candidate = f"{label} " + secrets.token_hex(3).upper()
         if candidate != before:
             return candidate
 
@@ -3406,11 +3445,9 @@ def _regeneration_base_profile(
         except (UnicodeError, json.JSONDecodeError):
             profile = None
     if not isinstance(profile, dict) or profile.get("schema") != "dev.xenoid.fingerprint/v1":
-        canonical = (
-            manager.context.project_root
-            / "examples"
-            / "fingerprints"
-            / "pixel-raven-android13.json"
+        canonical = resolve_archetype_path(
+            getattr(manager.config, "device_archetype", DEFAULT_ARCHETYPE),
+            manager.context.project_root,
         )
         try:
             info = canonical.lstat()
@@ -4005,7 +4042,11 @@ def _execute_device_regeneration_locked(args: argparse.Namespace) -> dict[str, A
         location_target = LocationStateStore(
             context.state_root, manager.cfg.network_dns_servers
         ).regeneration_target(sim_epoch)
-        stable_target = generate_stable_target(identity["stable"])
+        arch = load_archetype(
+            getattr(manager.cfg, "device_archetype", DEFAULT_ARCHETYPE),
+            context.project_root,
+        )
+        stable_target = generate_stable_target(identity["stable"], imei_tac=arch.imei_tac)
         target = {
             "stableDigest": stable_identity_digest(stable_target),
             "stable": stable_target,
@@ -4013,8 +4054,8 @@ def _execute_device_regeneration_locked(args: argparse.Namespace) -> dict[str, A
             "locationProfileDigest": location_target["profileDigest"],
             "bootId": generate_boot_id(),
             "statfsFsid": statfs_fsid,
-            "bluetoothAddress": _generate_bluetooth_address(before["bluetoothAddress"]),
-            "deviceName": _generate_device_name(before["deviceName"]),
+            "bluetoothAddress": _generate_bluetooth_address(before["bluetoothAddress"], oui=arch.bluetooth_oui),
+            "deviceName": _generate_device_name(before["deviceName"], model=arch.model),
             "hostname": _generate_hostname(before["hostname"]),
             "googleBindingDigest": before["googleBindingDigest"],
             "drmDeviceUniqueId": drm_id,
@@ -5468,6 +5509,7 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--pids-limit", type=int)
 
     s = sub.add_parser("init", help="initialize the selected immutable instance (auto-detects host OS)")
+    s.add_argument("--archetype", metavar="ID", help="device archetype (e.g. pixel-6-pro, pixel-6, pixel-7, pixel-7-pro)")
     s.add_argument("--image")
     s.add_argument("--backend")
     s.add_argument("--country", metavar="ISO", help="stage initial location country (e.g. US, GB, JP) before first boot")
@@ -5544,6 +5586,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ic = instance_sub.add_parser("create", help="create a new named instance")
     ic.add_argument("name", metavar="NAME")
+    ic.add_argument("--archetype", metavar="ID", help="device archetype (e.g. pixel-6-pro, pixel-6, pixel-7, pixel-7-pro)")
     ic.add_argument("--country", metavar="ISO", help="stage initial country (e.g. US, GB, JP) before first boot")
     ic.add_argument("--backend")
     ic.add_argument("--image")
@@ -5646,6 +5689,7 @@ def build_parser() -> argparse.ArgumentParser:
     keybox_status.add_argument("--check", action="store_true")
     keybox_status.set_defaults(func=cmd_device_keybox_status)
     keybox_sub.add_parser("clear").set_defaults(func=cmd_device_keybox_clear)
+    dev.add_parser("archetypes", help="list supported multi-device hardware archetypes").set_defaults(func=cmd_device_archetypes)
     rg = dev.add_parser("regenerate", help="rotate device/SIM/boot/FS/DRM/Google identity in one soft reboot")
     rg.add_argument("--dry-run", action="store_true")
     rg.add_argument("--google-identity-mode", choices=sorted(GOOGLE_IDENTITY_MODES), default=None)

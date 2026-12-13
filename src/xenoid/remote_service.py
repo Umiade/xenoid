@@ -245,6 +245,7 @@ REMOTE_TOOL_POLICIES: dict[str, RemoteToolPolicy] = {
         False,
         "op",
         "name",
+        "archetype",
         "source",
         "snapshot",
         "country",
@@ -395,6 +396,7 @@ REMOTE_TOOL_POLICIES: dict[str, RemoteToolPolicy] = {
         "dryRun",
         "googleIdentityMode",
         op_policies={
+            "archetypes": _op("read", False),
             "collect": _op("read", False),
             "set": _op("control", True),
             "regenerate": _op("control", True, destructive=True),
@@ -2403,6 +2405,7 @@ class ServiceApplication:
             raise ServiceError("invalid_request", http_status=400)
         allowed = {
             "name",
+            "archetype",
             "fromInstance",
             "cloneData",
             "fromSnapshot",
@@ -2413,6 +2416,18 @@ class ServiceApplication:
         }
         if set(payload) - allowed:
             raise ServiceError("invalid_request", http_status=400)
+        requested_archetype: Optional[str] = None
+        if payload.get("archetype") is not None:
+            raw_arch = payload.get("archetype")
+            if not isinstance(raw_arch, str) or not raw_arch.strip():
+                raise ServiceError("archetype_invalid", http_status=400)
+            from .archetypes import ArchetypeError, load_archetype
+
+            try:
+                arch = load_archetype(raw_arch, self.project_root)
+            except ArchetypeError as exc:
+                raise ServiceError(exc.code, http_status=400) from exc
+            requested_archetype = arch.archetype_id
         staged_country: Optional[str] = None
         if payload.get("country") is not None:
             raw_country = payload.get("country")
@@ -2456,6 +2471,15 @@ class ServiceApplication:
             if set(raw_overrides) - _REMOTE_INSTANCE_OVERRIDE_FIELDS:
                 raise ServiceError("invalid_request", http_status=400)
             overrides = dict(raw_overrides)
+        if requested_archetype is not None:
+            from .archetypes import load_archetype
+
+            arch = load_archetype(requested_archetype, self.project_root)
+            overrides = {
+                "display_refresh_hz": arch.display_refresh_hz,
+                **(overrides or {}),
+                "device_archetype": arch.archetype_id,
+            }
         if no_google:
             overrides = {
                 **(overrides or {}),

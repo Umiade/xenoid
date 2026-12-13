@@ -27,7 +27,8 @@ description: Operate Xenoid local Android 13 ARM64 runtimes on Apple Silicon mac
 
 ```bash
 ./xenoid instance list
-./xenoid instance create agent-1 --country US --no-google-services
+./xenoid device archetypes
+./xenoid instance create agent-1 --archetype pixel-7 --country US --no-google-services
 ./xenoid instance clone default agent-2 --snapshot clean-baseline
 ./xenoid instance delete agent-1 --dry-run
 ./xenoid instance delete agent-1

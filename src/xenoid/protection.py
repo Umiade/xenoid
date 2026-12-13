@@ -2742,6 +2742,25 @@ done
             if release_pivot
             else ""
         )
+        import shlex
+        from .archetypes import ArchetypeError, DEFAULT_ARCHETYPE, load_archetype
+
+        rt_cfg = getattr(self.runtime, "cfg", None)
+        rt_ctx = getattr(self.runtime, "context", None)
+        arch_id = getattr(rt_cfg, "device_archetype", DEFAULT_ARCHETYPE) if rt_cfg is not None else DEFAULT_ARCHETYPE
+        project_root = getattr(rt_ctx, "project_root", None) if rt_ctx is not None else None
+        try:
+            arch = load_archetype(
+                arch_id,
+                project_root if isinstance(project_root, Path) else Path(__file__).resolve().parents[2],
+            )
+            uname_release = arch.kernel_release
+            uname_version = arch.kernel_version
+        except ArchetypeError:
+            uname_release = "5.10.107-android13-4-00001-g6f2c7c7f0f0e-ab9012097"
+            uname_version = "#1 SMP PREEMPT Wed Oct 5 04:00:00 UTC 2022"
+        quoted_release = shlex.quote(uname_release)
+        quoted_version = shlex.quote(uname_version)
         script = rf'''
 set -eu
 pid={pid}
@@ -2771,7 +2790,7 @@ for other in $(docker ps -q --no-trunc); do
     case "$other_pid" in ''|*[!0-9]*|0) continue;; esac
     if [ -e "/proc/$other_pid/ns/net" ] && [ "$(readlink "/proc/$other_pid/ns/net")" = "$net_link" ]; then exit 4; fi
 done
-"$loader" register-scope "$net_cookie" "$cid" "$cgroup_path" >/dev/null
+"$loader" register-scope "$net_cookie" "$cid" "$cgroup_path" {quoted_release} {quoted_version} >/dev/null
 nsenter --net=/proc/self/fd/9 -- sh -c '
 set -eu
 printf %s 1 > {RUNTIME_SCOPE_PARAM}

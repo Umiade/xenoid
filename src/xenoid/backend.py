@@ -98,7 +98,21 @@ from .storage import (
     parse_storage_result,
     public_storage_state,
 )
+from .archetypes import ArchetypeError, DEFAULT_ARCHETYPE, DeviceArchetype, load_archetype, resolve_archetype_path
 from .runtime_image import RuntimeImageBuilder
+
+
+def _runtime_archetype(runtime_obj: Any) -> DeviceArchetype:
+    cfg = getattr(runtime_obj, "cfg", None)
+    ctx = getattr(runtime_obj, "context", None)
+    arch_id = getattr(cfg, "device_archetype", DEFAULT_ARCHETYPE) if cfg is not None else DEFAULT_ARCHETYPE
+    project_root = getattr(ctx, "project_root", None) if ctx is not None else None
+    if isinstance(project_root, Path):
+        try:
+            return load_archetype(arch_id, project_root)
+        except ArchetypeError:
+            pass
+    return load_archetype(arch_id, Path(__file__).resolve().parents[2])
 from .protection import SharedProtectionManager
 from .process import run_bounded
 from .operation_lock import instance_operation_lock as _instance_operation_lock
@@ -2002,6 +2016,9 @@ class RuntimeManager:
             require_assets=require_assets,
         )
 
+    def _archetype(self) -> DeviceArchetype:
+        return _runtime_archetype(self)
+
     def _runtime_image_builder(self) -> RuntimeImageBuilder:
         return RuntimeImageBuilder(
             self.context.project_root,
@@ -2010,6 +2027,7 @@ class RuntimeManager:
             artifact_builder=ArtifactBuilder(self.context.project_root, environment=self.docker_env()),
             runner=self._run_runtime_image_command,
             engine_lock=self._runtime_image_engine_lock,
+            archetype=getattr(self.cfg, "device_archetype", DEFAULT_ARCHETYPE),
         )
 
     def _run_runtime_image_command(
@@ -2826,8 +2844,8 @@ cat >/dev/null
             "test \"$(getprop init.svc.vendor.keymaster-4-1)\" = running && "
             "test \"$(getprop init.svc.vendor.sensors-hal-aidl)\" = running && "
             "test \"$(getprop init.svc.vendor.camera-provider-aidl)\" = running && "
-            "test \"$(getprop ro.hardware)\" = raven && "
-            "test \"$(getprop ro.product.device)\" = raven && "
+            f"test \"$(getprop ro.hardware)\" = {_runtime_archetype(self).hardware} && "
+            f"test \"$(getprop ro.product.device)\" = {_runtime_archetype(self).device} && "
             "zygote_pid=$(pidof zygote64 | cut -d' ' -f1) && "
             "test -n \"$zygote_pid\" && "
             "grep -q ' /proc/cpuinfo ' /proc/$zygote_pid/mountinfo && "
@@ -3614,12 +3632,13 @@ cat >/dev/null
         }
 
     def _canonical_fingerprint_profile(self) -> Optional[dict[str, Any]]:
-        canonical = (
-            self.context.project_root
-            / "examples"
-            / "fingerprints"
-            / "pixel-raven-android13.json"
-        )
+        try:
+            canonical = resolve_archetype_path(
+                getattr(self.cfg, "device_archetype", DEFAULT_ARCHETYPE),
+                self.context.project_root,
+            )
+        except Exception:
+            return None
         try:
             info = canonical.lstat()
             if (
@@ -3646,7 +3665,7 @@ cat >/dev/null
         identity_store = DeviceIdentityStore(self.context)
         identity_state = identity_store.load()
         if identity_state is None:
-            identity_state = identity_store.initialize()
+            identity_state = identity_store.initialize(imei_tac=_runtime_archetype(self).imei_tac)
         boot = identity_store.seed_next_boot()
         boot_id = str(boot["bootId"])
         stable_digest = stable_identity_digest(identity_state["stable"])
@@ -4830,15 +4849,16 @@ cat >/dev/null
                 str(gpu.get("error") or "gpu_device_unavailable"),
                 "the requested GPU render node is not available on the engine host",
             )
+        arch = _runtime_archetype(self)
         return [
-            "androidboot.redroid_width=1440",
-            "androidboot.redroid_height=3120",
-            "androidboot.redroid_dpi=560",
+            f"androidboot.redroid_width={arch.display_width}",
+            f"androidboot.redroid_height={arch.display_height}",
+            f"androidboot.redroid_dpi={arch.display_dpi}",
             f"androidboot.redroid_fps={self.cfg.display_refresh_hz}",
             f"androidboot.display_refresh={self.cfg.display_refresh_hz}",
             *gpu["bootArgs"],
-            "androidboot.hardware=raven",
-            "androidboot.hardware.sku=G8V0U",
+            f"androidboot.hardware={arch.hardware}",
+            f"androidboot.hardware.sku={arch.sku}",
             f"service.adb.tcp.port={self.lease.android_adb_port}",
             "androidboot.use_memfd=true",
             "androidboot.use_redroid_c2=1",
@@ -6357,9 +6377,10 @@ cat >/dev/null
         release = self.adb(["shell", "getprop", "ro.build.version.release"])
         abilist = self.adb(["shell", "getprop", "ro.product.cpu.abilist"])
         product = self.adb(["shell", "getprop", "ro.build.product"])
+        expected_product = _runtime_archetype(self).device
         platform_ok = (
             str(release.get("stdout") or "").strip() == "13"
-            and str(product.get("stdout") or "").strip() == "raven"
+            and str(product.get("stdout") or "").strip() == expected_product
             and str(abilist.get("stdout") or "").strip() == "arm64-v8a"
         )
         ok = bool(package_ok and platform_ok)
@@ -10644,7 +10665,7 @@ cat >/dev/null
             drm_id = "0" * 32
         device_name = shell_read("settings get global device_name")
         if not device_name or device_name == "null":
-            device_name = "Pixel 6 Pro"
+            device_name = _runtime_archetype(self).model
         hostname = shell_read("getprop net.hostname")
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", hostname) is None:
             hostname = "localhost"
@@ -14261,11 +14282,9 @@ cat >/dev/null
                 not isinstance(profile, Mapping)
                 or profile.get("schema") != "dev.xenoid.fingerprint/v1"
             ):
-                canonical = (
-                    self.context.project_root
-                    / "examples"
-                    / "fingerprints"
-                    / "pixel-raven-android13.json"
+                canonical = resolve_archetype_path(
+                    getattr(self.cfg, "device_archetype", DEFAULT_ARCHETYPE),
+                    self.context.project_root,
                 )
                 try:
                     info = canonical.lstat()

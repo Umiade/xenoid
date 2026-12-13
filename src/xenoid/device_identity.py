@@ -183,11 +183,14 @@ _IMEI_TAC = "35180461"  # Google Pixel 6 Pro (G8V0U) Type Allocation Code
 
 def _generate_stable(
     previous: Optional[Mapping[str, str]] = None,
+    *,
+    imei_tac: Optional[str] = None,
 ) -> dict[str, str]:
     """Generate stable factors, rotating every field when a prior set exists."""
+    tac = imei_tac if (isinstance(imei_tac, str) and len(imei_tac) == 8 and imei_tac.isdigit()) else _IMEI_TAC
     while True:
         # TAC is a same-model constant; only the 6-digit serial section rotates.
-        first_fourteen = _IMEI_TAC + "".join(
+        first_fourteen = tac + "".join(
             str(secrets.randbelow(10)) for _ in range(6)
         )
         generated = {
@@ -202,14 +205,18 @@ def _generate_stable(
             return generated
 
 
-def generate_stable_target(previous: Mapping[str, Any]) -> dict[str, str]:
+def generate_stable_target(
+    previous: Mapping[str, Any],
+    *,
+    imei_tac: Optional[str] = None,
+) -> dict[str, str]:
     """Generate a fully rotated stable identity target without persisting it.
 
     The caller records the returned values in the regeneration journal first
     and only then stages exactly these values through
     ``DeviceIdentityStore.prepare_regeneration_stable``.
     """
-    return _generate_stable(_validate_stable(previous))
+    return _generate_stable(_validate_stable(previous), imei_tac=imei_tac)
 
 
 def generate_boot_id() -> str:
@@ -969,12 +976,24 @@ class DeviceIdentityStore:
             "updatedAt": updated,
         }
 
-    def initialize(self, candidates: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    def initialize(
+        self,
+        candidates: Optional[Mapping[str, Any]] = None,
+        *,
+        imei_tac: Optional[str] = None,
+    ) -> dict[str, Any]:
         existing = self.load()
-        return existing if existing is not None else self.save(self._initial_state(candidates))
+        return existing if existing is not None else self.save(
+            self._initial_state(candidates, imei_tac=imei_tac)
+        )
 
-    def _initial_state(self, candidates: Optional[Mapping[str, Any]]) -> dict[str, Any]:
-        stable = _generate_stable()
+    def _initial_state(
+        self,
+        candidates: Optional[Mapping[str, Any]],
+        *,
+        imei_tac: Optional[str] = None,
+    ) -> dict[str, Any]:
+        stable = _generate_stable(imei_tac=imei_tac)
         candidate_values = dict(candidates or {})
         for external, internal in _FIELD_MAP.items():
             if internal not in _STABLE_KEYS or external not in candidate_values:

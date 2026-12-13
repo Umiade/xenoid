@@ -107,7 +107,20 @@ static rcb_t real_rcb;
 static foreach_t real_foreach;
 static serial_t real_serial;
 static wait_t real_wait;
+static char g_baked_hw[64] = "raven";
+static char g_baked_sku[64] = "G8V0U";
+static char g_baked_platform[64] = "gs101";
 static pthread_once_t prop_symbols_once = PTHREAD_ONCE_INIT;
+
+static void load_baked_prop(const char *key, char *dst, size_t cap) {
+  if (!real_get || !key || !dst || cap == 0) return;
+  char raw[XENOID_PROP_VALUE_MAX];
+  raw[0] = '\0';
+  int n = real_get(key, raw);
+  if (n > 0 && raw[0] && strcmp(raw, "redroid") != 0 && strcmp(raw, "ranchu") != 0) {
+    snprintf(dst, cap, "%s", raw);
+  }
+}
 
 static void resolve_prop_symbols_once(void) {
   if (!real_get) real_get = (spg_t)dlsym(RTLD_NEXT, "__system_property_get");
@@ -117,6 +130,9 @@ static void resolve_prop_symbols_once(void) {
   if (!real_foreach) real_foreach = (foreach_t)dlsym(RTLD_NEXT, "__system_property_foreach");
   if (!real_serial) real_serial = (serial_t)dlsym(RTLD_NEXT, "__system_property_serial");
   if (!real_wait) real_wait = (wait_t)dlsym(RTLD_NEXT, "__system_property_wait");
+  load_baked_prop("ro.hardware", g_baked_hw, sizeof(g_baked_hw));
+  load_baked_prop("ro.boot.hardware.sku", g_baked_sku, sizeof(g_baked_sku));
+  load_baked_prop("ro.board.platform", g_baked_platform, sizeof(g_baked_platform));
 }
 
 static void resolve_prop_symbols(void) {
@@ -163,22 +179,22 @@ static const char *spoof_value_uid(const char *name, int is_app){
     if (name[1] != 'o' || name[2] != '.') return NULL;
     if (!strncmp(name + 3, "hardware", 8)) {
       const char *tail = name + 11;
-      if (*tail == '\0') return "raven";
+      if (*tail == '\0') return g_baked_hw;
       if (*tail != '.') return NULL;
       tail++;
-      if (!strcmp(tail, "sku")) return "G8V0U";
+      if (!strcmp(tail, "sku")) return g_baked_sku;
       if (!is_app) return NULL;
       if (!strcmp(tail, "gralloc") || !strcmp(tail, "graphics") ||
           !strcmp(tail, "audio") || !strcmp(tail, "hwcomposer") ||
           !strcmp(tail, "audio.primary") || !strcmp(tail, "camera") ||
           !strcmp(tail, "sensors") || !strcmp(tail, "gnss") ||
           !strcmp(tail, "biometrics.fingerprint"))
-        return "raven";
+        return g_baked_hw;
       return NULL;
     }
-    if (!strcmp(name + 3, "boot.hardware")) return "raven";
-    if (!strcmp(name + 3, "boot.hardware.sku")) return "G8V0U";
-    if (!strcmp(name + 3, "board.platform")) return "gs101";
+    if (!strcmp(name + 3, "boot.hardware")) return g_baked_hw;
+    if (!strcmp(name + 3, "boot.hardware.sku")) return g_baked_sku;
+    if (!strcmp(name + 3, "board.platform")) return g_baked_platform;
     if (!strcmp(name + 3, "debuggable")) return "0";
     if (!strcmp(name + 3, "adb.secure")) return "1";
     if (is_app && !strncmp(name + 3, "crypto.", 7)) {

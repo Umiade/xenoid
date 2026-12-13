@@ -3,6 +3,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <string_view>
 
 namespace camera_provider {
@@ -114,8 +118,60 @@ static_assert(cameraProfileIsSafe(kCameraProfiles[0]));
 static_assert(cameraProfileIsSafe(kCameraProfiles[1]));
 static_assert(kCameraProfiles[0].id != kCameraProfiles[1].id);
 
+inline constexpr std::array<CameraOutputSize, 5> kFront8MpOutputSizes = {{
+        {3264, 2448, 180'000'000LL, kOutputBlob},
+        {1920, 1080, 100'000'000LL, kOutputAll},
+        {1280, 720, 70'000'000LL, kOutputAll},
+        {640, 480, 30'000'000LL, kOutputAll},
+        {320, 240, 15'000'000LL, kOutputAll},
+}};
+
+inline const std::array<CameraProfile, 2>& activeCameraProfiles() {
+    static std::array<CameraProfile, 2> active = kCameraProfiles;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        FILE* f = std::fopen("/data/local/tmp/xenoid-profile/camera_profiles.tsv", "re");
+        if (!f) return;
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            char* cols[8];
+            int n = 0;
+            char* p = line;
+            size_t len = std::strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+            while (n < 8) {
+                cols[n++] = p;
+                char* tab = std::strchr(p, '\t');
+                if (!tab) break;
+                *tab = '\0';
+                p = tab + 1;
+            }
+            if (n != 8) continue;
+            int idx = (std::strcmp(cols[0], "0") == 0) ? 0 : ((std::strcmp(cols[0], "1") == 0) ? 1 : -1);
+            if (idx < 0) continue;
+            CameraProfile candidate = active[static_cast<size_t>(idx)];
+            candidate.pixelWidth = static_cast<int32_t>(std::strtol(cols[1], nullptr, 10));
+            candidate.pixelHeight = static_cast<int32_t>(std::strtol(cols[2], nullptr, 10));
+            candidate.physicalWidthMm = std::strtof(cols[3], nullptr);
+            candidate.physicalHeightMm = std::strtof(cols[4], nullptr);
+            candidate.focalLengthMm = std::strtof(cols[5], nullptr);
+            candidate.aperture = std::strtof(cols[6], nullptr);
+            candidate.flashAvailable = (std::strcmp(cols[7], "1") == 0);
+            if (idx == 1 && candidate.pixelWidth == 3264 && candidate.pixelHeight == 2448) {
+                candidate.outputSizes = kFront8MpOutputSizes.data();
+                candidate.outputSizeCount = kFront8MpOutputSizes.size();
+            }
+            if (cameraProfileIsSafe(candidate)) {
+                active[static_cast<size_t>(idx)] = candidate;
+            }
+        }
+        std::fclose(f);
+    });
+    return active;
+}
+
 inline const CameraProfile* findCameraProfile(std::string_view id) {
-    for (const CameraProfile& profile : kCameraProfiles) {
+    for (const CameraProfile& profile : activeCameraProfiles()) {
         if (profile.id == id) return &profile;
     }
     return nullptr;

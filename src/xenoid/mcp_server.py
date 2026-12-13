@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
 from . import __version__
+from .archetypes import ArchetypeError, DEFAULT_ARCHETYPE, list_archetypes, load_archetype
 from .backend import RuntimeManager
 from .cellular import CellularError
 from .cli import (
@@ -237,6 +238,7 @@ def tools() -> list[dict[str, Any]]:
                 "op": {"type": "string", "enum": ["list", "create", "clone", "delete"]},
                 "name": {"type": "string", "description": "Target instance name for create/clone/delete"},
                 "source": {"type": "string", "description": "Source instance name for clone"},
+                "archetype": {"type": "string", "description": "Device archetype (pixel-6-pro, pixel-6, pixel-7, pixel-7-pro)"},
                 "snapshot": {"type": "string", "description": "Optional source snapshot name for clone"},
                 "country": {"type": "string", "description": "Optional ISO country code (e.g. US, GB, JP) to stage before first boot"},
                 "noGoogleServices": {"type": "boolean"},
@@ -376,9 +378,9 @@ def tools() -> list[dict[str, Any]]:
         # --- 5. Identity, Environment, Snapshots & Fleet (8) ---
         _tool(
             "xenoid_device",
-            "Collect device identity, set a field, apply a local profile, or regenerate identity in-place",
+            "List archetypes, collect device identity, set a field, apply a local profile, or regenerate identity in-place",
             {
-                "op": {"type": "string", "enum": ["collect", "set", "regenerate", "apply"]},
+                "op": {"type": "string", "enum": ["archetypes", "collect", "set", "regenerate", "apply"]},
                 "field": {"type": "string"},
                 "value": {"type": "string"},
                 "profilePath": {"type": "string", "description": "Local profile JSON path (local stdio only)"},
@@ -683,6 +685,13 @@ def _call_instances_project_tool(
             overrides["memory_mb"] = _require_int(args, "memoryMb", minimum=1024)
         if "gpuMode" in args and args["gpuMode"] is not None:
             overrides["gpu_mode"] = _require_str(args, "gpuMode")
+        if args.get("archetype") is not None:
+            try:
+                arch = load_archetype(_require_str(args, "archetype"), project_root)
+            except ArchetypeError as exc:
+                raise InstanceError(exc.code, str(exc)) from exc
+            overrides["device_archetype"] = arch.archetype_id
+            overrides.setdefault("display_refresh_hz", arch.display_refresh_hz)
         if _opt_bool(args, "noGoogleServices", False):
             overrides["google_services_provider"] = PROVIDER_NONE
             overrides["google_services_release"] = PROVIDER_NONE
@@ -1154,6 +1163,12 @@ def call_tool(runtime: MCPRuntime, name: str, args: Mapping[str, Any]) -> dict[s
     # --- Device, Location, Proxy, Camera, Snapshot, Network, Google ---
     if name == "xenoid_device":
         op = _require_str(clean_args, "op")
+        if op == "archetypes":
+            return text_result({
+                "ok": True,
+                "default": DEFAULT_ARCHETYPE,
+                "archetypes": [a.summary() for a in list_archetypes(ctx.project_root)],
+            })
         if op == "collect":
             return text_result(rdc().collect_fingerprint())
         if op == "set":
@@ -1528,7 +1543,7 @@ def _is_read_only_call(name: str, arguments: Mapping[str, Any]) -> bool:
     if name == "xenoid_automation_job":
         return op in {"list", "status"}
     if name == "xenoid_device":
-        return op == "collect" or (op == "regenerate" and bool(arguments.get("dryRun", False)))
+        return op in {"collect", "archetypes"} or (op == "regenerate" and bool(arguments.get("dryRun", False)))
     if name == "xenoid_location":
         return op in {"list", "status"}
     if name == "xenoid_proxy":

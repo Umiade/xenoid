@@ -113,6 +113,9 @@ struct xenoid_runtime_scope {
 	__u32 cgroup_slot;
 	__u32 reserved;
 	char cgroup_path[XENOID_CGROUP_PATH_MAX];
+	char uname_release[65];
+	char uname_version[65];
+	__u8 uname_pad[6];
 };
 
 struct {
@@ -1697,6 +1700,13 @@ struct {
 	__type(value, __u64);
 } uname_buf SEC(".maps");
 
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct new_utsname_spoof);
+} uname_scratch SEC(".maps");
+
 SEC("kprobe/__arm64_sys_newuname")
 int BPF_KPROBE(xenoid_k_newuname, void *pregs)
 {
@@ -1716,17 +1726,17 @@ int BPF_KPROBE(xenoid_k_newuname, void *pregs)
 SEC("kretprobe/__arm64_sys_newuname")
 int BPF_KRETPROBE(xenoid_kret_newuname, long ret)
 {
-	struct new_utsname_spoof u = {
-		.sysname = "Linux",
-		.nodename = "localhost",
-		.release = "5.10.107-android13-4-00001-g6f2c7c7f0f0e-ab9012097",
-		.version = "#1 SMP PREEMPT Wed Oct 5 04:00:00 UTC 2022",
-		.machine = "aarch64",
-		.domainname = "",
-	};
+	static const char k_sysname[65] = "Linux";
+	static const char k_nodename[65] = "localhost";
+	static const char k_release[65] = "5.10.107-android13-4-00001-g6f2c7c7f0f0e-ab9012097";
+	static const char k_version[65] = "#1 SMP PREEMPT Wed Oct 5 04:00:00 UTC 2022";
+	static const char k_machine[65] = "aarch64";
 	__u32 pid = bpf_get_current_pid_tgid();
+	__u32 zero = 0;
 	__u64 *bp;
 	__u64 address;
+	struct new_utsname_spoof *u;
+	struct task_struct *task;
 
 	bp = bpf_map_lookup_elem(&uname_buf, &pid);
 	if (!bp)
@@ -1735,6 +1745,32 @@ int BPF_KRETPROBE(xenoid_kret_newuname, long ret)
 	bpf_map_delete_elem(&uname_buf, &pid);
 	if (ret < 0)
 		return 0;
-	bpf_probe_write_user((void *)address, &u, sizeof(u));
+	u = bpf_map_lookup_elem(&uname_scratch, &zero);
+	if (!u)
+		return 0;
+	__builtin_memset(u, 0, sizeof(*u));
+	__builtin_memcpy(u->sysname, k_sysname, sizeof(u->sysname));
+	__builtin_memcpy(u->nodename, k_nodename, sizeof(u->nodename));
+	__builtin_memcpy(u->release, k_release, sizeof(u->release));
+	__builtin_memcpy(u->version, k_version, sizeof(u->version));
+	__builtin_memcpy(u->machine, k_machine, sizeof(u->machine));
+	task = (struct task_struct *)bpf_get_current_task_btf();
+	if (task) {
+		struct net *net = BPF_CORE_READ(task, nsproxy, net_ns);
+		if (net) {
+			__u64 net_cookie = BPF_CORE_READ(net, net_cookie);
+			struct xenoid_runtime_scope *scope =
+				bpf_map_lookup_elem(&runtime_scopes, &net_cookie);
+			if (scope) {
+				if (scope->uname_release[0] != 0)
+					__builtin_memcpy(u->release, scope->uname_release,
+							 sizeof(u->release));
+				if (scope->uname_version[0] != 0)
+					__builtin_memcpy(u->version, scope->uname_version,
+							 sizeof(u->version));
+			}
+		}
+	}
+	bpf_probe_write_user((void *)address, u, sizeof(*u));
 	return 0;
 }

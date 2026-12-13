@@ -34,8 +34,8 @@ def load_build(path: Path) -> dict[str, Any]:
     profile = document.get("profile", document)
     if not isinstance(profile, dict) or profile.get("schema") != "dev.xenoid.fingerprint/v1":
         raise ValueError("unsupported device profile schema")
-    build = profile.get("build")
-    if not isinstance(build, dict):
+    build = dict(profile.get("build") or {})
+    if not build:
         raise ValueError("profile.build is required")
     for key in (
         "brand", "manufacturer", "model", "device", "product", "board", "platform",
@@ -48,6 +48,12 @@ def load_build(path: Path) -> dict[str, Any]:
     for key in ("abilist32", "dalvik_isa_arm"):
         if not isinstance(build.get(key), str):
             raise ValueError(f"profile.build.{key} is required")
+    kernel = profile.get("kernel")
+    if isinstance(kernel, dict) and isinstance(kernel.get("release"), str) and kernel["release"]:
+        build["_kernel_release"] = kernel["release"]
+    display = profile.get("display")
+    if isinstance(display, dict) and display.get("defaultRefreshRateHz") in (60, 90, 120):
+        build["_display_refresh_hz"] = str(display["defaultRefreshRateHz"])
     return build
 
 
@@ -114,8 +120,12 @@ def generated_partition_lines(build: dict[str, Any]) -> dict[str, list[str]]:
         # Present in every stock raven build.prop; redroid's build system
         # does not emit it, and its absence is itself a platform anomaly.
         "ro.build.selinux=1",
-        "persist.sys.display.refresh=120",
+        f"persist.sys.display.refresh={build.get('_display_refresh_hz', '120')}",
     ]
+    kernel_release = build.get(
+        "_kernel_release",
+        "5.10.107-android13-4-00001-g6f2c7c7f0f0e-ab9012097",
+    )
     generated["vendor_build.prop"] += [
         f"ro.hardware={build['hardware']}",
         f"ro.boot.hardware={build['hardware']}",
@@ -129,8 +139,8 @@ def generated_partition_lines(build: dict[str, Any]) -> dict[str, list[str]]:
         f"ro.vendor.build.security_patch={build['security_patch']}",
         f"ro.bionic.arch={build['bionic_arch']}",
         "ro.radio.noril=no",
-        "vendor.rild.libpath=/vendor/lib64/libril-gs101.so",
-        "ro.kernel.version=5.10.107-android13-4-00001-g6f2c7c7f0f0e-ab9012097",
+        f"vendor.rild.libpath=/vendor/lib64/libril-{build['platform']}.so",
+        f"ro.kernel.version={kernel_release}",
         "ro.opengles.version=196610",
     ]
     return generated

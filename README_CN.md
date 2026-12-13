@@ -16,7 +16,7 @@ Xenoid 是面向移动安全工作的受控 Android 13 ARM64 运行时，支持 
 
 - 基于 redroid `64only` 的持久化 Android 13 `arm64-v8a` 实例。
 - 内容寻址、幂等且可恢复的 artifact、镜像和运行时收敛。
-- Pixel 6 Pro（`raven`）画像；framework、property、HAL、procfs、sysfs、文件系统、蜂窝和 raw syscall 表面保持一致。
+- 多机型原生 AOSP Android 13 硬件原型（`pixel-6-pro`/`raven`、`pixel-6`/`oriole`、`pixel-7`/`panther`、`pixel-7-pro`/`cheetah`）：framework、property、HAL、procfs、sysfs、CPU `midr_el1`/ISA、GL/Vulkan、文件系统、蜂窝和 raw syscall 表面全面自洽。
 - 可配置 guest/DRM 图形后端、CPU/内存/PID 限制，以及应用级 Mali-G78 GLES/Vulkan 查询身份。
 - 动态 Tensor telemetry、触控联动 IMU、audio/GNSS/fingerprint HAL，以及 Camera2 自动对焦与 LIMITED 能力。
 - 设备端 H.264/Opus 流媒体、认证的零依赖 **Xenoid Workbench**、低延迟输入与无常驻无障碍服务的 selector 自动化。

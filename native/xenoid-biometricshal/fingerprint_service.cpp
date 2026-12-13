@@ -9,6 +9,7 @@
 #include <sys/random.h>
 
 #include <condition_variable>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -192,7 +193,22 @@ public:
         component.componentId = "fingerprintSensor";
         component.softwareVersion = "2";
         props.sensorType = fp::FingerprintSensorType::UNDER_DISPLAY_OPTICAL;
-        props.sensorLocations.push_back({0, 720, 2436, 105, ""});
+        FILE* wf = std::fopen("/data/local/tmp/xenoid-profile/display_width", "re");
+        FILE* hf = std::fopen("/data/local/tmp/xenoid-profile/display_height", "re");
+        long dw = 0, dh = 0;
+        if (wf) { (void)std::fscanf(wf, "%ld", &dw); std::fclose(wf); }
+        if (hf) { (void)std::fscanf(hf, "%ld", &dh); std::fclose(hf); }
+        if (dw >= 320 && dw <= 2880 && dh >= 480 && dh <= 6240 && (dw != 1440 || dh != 3120)) {
+            props.sensorLocations.push_back({
+                0,
+                static_cast<int32_t>(dw / 2),
+                static_cast<int32_t>((dh * 2436L) / 3120L),
+                static_cast<int32_t>((dw * 105L) / 1440L),
+                "",
+            });
+        } else {
+            props.sensorLocations.push_back({0, 720, 2436, 105, ""});
+        }
         return ndk::ScopedAStatus::ok();
     }
 

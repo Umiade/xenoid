@@ -813,6 +813,7 @@ class RuntimeImageBuilder:
         artifact_builder: ArtifactBuilder | None = None,
         runner: Callable[..., Any] | None = None,
         engine_lock: Any = None,
+        archetype: str = "pixel-6-pro",
     ) -> None:
         try:
             root = Path(project_root).expanduser().resolve(strict=True)
@@ -830,6 +831,9 @@ class RuntimeImageBuilder:
         self.artifact_builder = artifact_builder or ArtifactBuilder(root, environment=self.docker_env)
         self._runner = runner
         self._engine_lock = engine_lock
+        from .archetypes import normalize_archetype_id
+
+        self.archetype = normalize_archetype_id(archetype)
         self._cache_root = root / ".xenoid" / "cache" / "runtime-images"
         self._local_lock_root = root / ".xenoid" / "locks" / "runtime-images"
         self._ensure_private_directory(self._cache_root)
@@ -1213,6 +1217,12 @@ class RuntimeImageBuilder:
         for relative in _CONTEXT_INPUT_PATHS:
             path = self.project_root / relative
             files.append({"path": relative, "sha256": self._hash_context_file(path)})
+        if getattr(self, "archetype", "pixel-6-pro") != "pixel-6-pro":
+            from .archetypes import resolve_archetype_path
+
+            arch_path = resolve_archetype_path(self.archetype, self.project_root)
+            rel_arch = arch_path.relative_to(self.project_root).as_posix()
+            files.append({"path": rel_arch, "sha256": self._hash_context_file(arch_path)})
         runtime_root = self.project_root / "runtime" / "redroid"
         try:
             root_info = runtime_root.lstat()
@@ -1740,6 +1750,12 @@ class RuntimeImageBuilder:
                     )
                 except Exception as exc:
                     raise RuntimeImageError("runtime_image_google_input_invalid") from exc
+            if getattr(self, "archetype", "pixel-6-pro") != "pixel-6-pro":
+                from .archetypes import resolve_archetype_path
+
+                environment["XENOID_ARCHETYPE_PROFILE"] = str(
+                    resolve_archetype_path(self.archetype, self.project_root)
+                )
             command = (str(self.project_root / "scripts" / "make-runtime-context.sh"), base_tag, str(destination))
             result = self._run(command, env=environment, cwd=self.project_root)
             if result.returncode != 0:

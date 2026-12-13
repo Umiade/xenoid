@@ -44,6 +44,7 @@ RUNTIME_RESOURCE_FIELDS = (
 _INIT_RUNTIME_OVERRIDE_FIELDS = frozenset(RUNTIME_RESOURCE_FIELDS) | {
     "google_services_provider",
     "google_services_release",
+    "device_archetype",
 }
 INSTANCE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 RESOURCE_TAG_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -383,6 +384,7 @@ class XenoidConfig:
     docker_context: str = ""
     google_services_provider: str = DEFAULT_GOOGLE_SERVICES_PROVIDER
     google_services_release: str = DEFAULT_GOOGLE_SERVICES_RELEASE
+    device_archetype: str = "pixel-6-pro"
     network_dns_servers: list[str] = field(
         default_factory=lambda: ["1.1.1.1", "8.8.8.8"]
     )
@@ -433,6 +435,12 @@ def _validate_config(cfg: XenoidConfig) -> None:
     from .google_services import validate_provider_release
 
     validate_provider_release(cfg.google_services_provider, cfg.google_services_release)
+    from .archetypes import ARCHETYPE_ALIASES, ARCHETYPE_ID_RE
+
+    if not isinstance(cfg.device_archetype, str) or not (
+        cfg.device_archetype in ARCHETYPE_ALIASES or ARCHETYPE_ID_RE.fullmatch(cfg.device_archetype)
+    ):
+        raise InstanceError("archetype_invalid", "invalid device_archetype")
     if type(cfg.android_adb_port) is not int or not 1024 <= cfg.android_adb_port <= 65535:
         raise InstanceError("resource_conflict", "invalid Android ADB port")
     if cfg.gpu_mode not in ("auto", "drm", "guest"):
@@ -444,8 +452,8 @@ def _validate_config(cfg: XenoidConfig) -> None:
         )
         if node is None or not 128 <= int(node[1]) <= 255:
             raise InstanceError("resource_conflict", "gpu_render_node must be empty or /dev/dri/renderD<N> (128-255)")
-    if type(cfg.display_refresh_hz) is not int or cfg.display_refresh_hz not in (60, 120):
-        raise InstanceError("resource_conflict", "display_refresh_hz must be 60 or 120")
+    if type(cfg.display_refresh_hz) is not int or cfg.display_refresh_hz not in (60, 90, 120):
+        raise InstanceError("resource_conflict", "display_refresh_hz must be 60, 90, or 120")
     if type(cfg.cpus) not in (int, float) or not 1.0 <= cfg.cpus <= 64.0:
         raise InstanceError("resource_conflict", "cpus must be a number between 1 and 64")
     for name, minimum, maximum in (
@@ -899,10 +907,16 @@ def _write_instance_transaction(
                 {key: legacy[key] for key in sorted(_LEGACY_IDENTITY_FIELDS) if key in legacy},
             )
         if initialize_identity:
+            from .archetypes import ArchetypeError, load_archetype
             from .device_identity import DeviceIdentityStore
             from .location import DEFAULT_COUNTRY, LocationStateStore
 
-            DeviceIdentityStore(context).initialize()
+            imei_tac = None
+            try:
+                imei_tac = load_archetype(cfg.device_archetype, context.project_root).imei_tac
+            except ArchetypeError:
+                imei_tac = None
+            DeviceIdentityStore(context).initialize(imei_tac=imei_tac)
             location_store = LocationStateStore(context.state_root, cfg.network_dns_servers)
             location_state, _ = location_store.ensure(
                 context.instance_id,

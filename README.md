@@ -16,7 +16,7 @@ A successful `up` means the runtime, daemon, device profile, protection, storage
 
 - Persistent Android 13 `arm64-v8a` instances backed by redroid `64only`.
 - Idempotent, resumable convergence with content-addressed artifacts and runtime images.
-- Coherent Pixel 6 Pro (`raven`) identity across framework, property, HAL, procfs, sysfs, filesystem, cellular, and raw-syscall surfaces.
+- Multi-device AOSP Android 13 hardware archetypes (`pixel-6-pro`/`raven`, `pixel-6`/`oriole`, `pixel-7`/`panther`, `pixel-7-pro`/`cheetah`) with coherent identity across framework, property, HAL, procfs, sysfs, CPU `midr_el1`/ISA, GL/Vulkan, filesystem, cellular, and raw-syscall surfaces.
 - Configurable guest/DRM graphics, CPU/memory/PID limits, and app-scoped Mali-G78 GLES/Vulkan query identity.
 - Dynamic Tensor telemetry, touch-coupled IMU, audio/GNSS/fingerprint HALs, and Camera2 autofocus/LIMITED support.
 - On-device H.264/Opus streaming with the authenticated zero-dependency **Xenoid Workbench**, low-latency input, and selector automation without a persistent `AccessibilityService`.
@@ -88,7 +88,8 @@ This section covers the everyday subset. The [command reference](docs/commands.m
 
 ```bash
 ./xenoid instance list
-./xenoid instance create phone-a --country US --no-google-services
+./xenoid device archetypes
+./xenoid instance create phone-a --archetype pixel-7 --country US --no-google-services
 ./xenoid instance clone phone-a phone-b --snapshot clean-baseline
 ./xenoid --instance phone-a up
 ./xenoid instance delete phone-a --dry-run
