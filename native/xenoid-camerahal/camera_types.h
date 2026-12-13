@@ -130,7 +130,7 @@ inline const std::array<CameraProfile, 2>& activeCameraProfiles() {
     static std::array<CameraProfile, 2> active = kCameraProfiles;
     static std::once_flag once;
     std::call_once(once, []() {
-        FILE* f = std::fopen("/data/local/tmp/xenoid-profile/camera_profiles.tsv", "re");
+        FILE* f = std::fopen("/data/misc/camera/profiles.tsv", "re");
         if (!f) return;
         char line[256];
         while (std::fgets(line, sizeof(line), f)) {

@@ -9375,6 +9375,7 @@ cat >/dev/null
         )
         builder._runner = self._run_runtime_image_command
         builder._engine_lock = self._runtime_image_engine_lock
+        builder.archetype = _runtime_archetype(self).archetype_id
         builder._cache_root = (
             self.context.project_root / ".xenoid" / "cache" / "runtime-images"
         )

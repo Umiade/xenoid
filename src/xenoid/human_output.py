@@ -333,20 +333,28 @@ def _render_fleet_status(data: Mapping[str, Any]) -> str:
             continue
         res = r.get("result") if isinstance(r.get("result"), Mapping) else {}
         rt = res.get("runtime") if isinstance(res.get("runtime"), Mapping) else {}
+        state_val = rt.get("state") or res.get("state")
+        if not state_val:
+            running_flag = rt.get("running") if "running" in rt else res.get("running")
+            if running_flag is True:
+                state_val = "running"
+            elif running_flag is False:
+                state_val = "stopped"
         rows.append([
             str(r.get("instance") or "-"),
             "OK" if r.get("ok") else "FAIL",
-            str(rt.get("state") or res.get("state") or "-"),
+            str(state_val or "-"),
             str(r.get("error") or ""),
         ])
     return _table(["INSTANCE", "OK", "STATE", "ERROR"], rows)
 
 
-def _render_lifecycle(data: Mapping[str, Any], action: str) -> str:
+def _render_lifecycle(data: Mapping[str, Any], action: str, default_instance: Optional[str] = None) -> str:
     if data.get("ok") is not True:
         return _render_error(data)
     inst = data.get("instance")
-    name = inst.get("instanceName") if isinstance(inst, Mapping) else (inst or "default")
+    fallback = default_instance or os.environ.get("XENOID_INSTANCE") or "default"
+    name = inst.get("instanceName") if isinstance(inst, Mapping) else (inst or fallback)
     if action == "init":
         lines = [f"Initialized instance '{name}'."]
         if data.get("stagedCountry"):
@@ -403,7 +411,8 @@ def emit_result(
             print(_render_error(data))
             return
         if view in {"init", "up", "stop", "delete", "setup"}:
-            print(_render_lifecycle(data, view))
+            req_inst = getattr(args, "instance", None) if args is not None else None
+            print(_render_lifecycle(data, view, default_instance=req_inst))
             return
         renderer = _RENDERERS.get(view or "")
         if renderer is not None:

@@ -7,9 +7,10 @@
 #include <aidl/android/hardware/biometrics/fingerprint/ISessionCallback.h>
 #include <android/log.h>
 #include <sys/random.h>
+#include <sys/system_properties.h>
 
 #include <condition_variable>
-#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -193,11 +194,14 @@ public:
         component.componentId = "fingerprintSensor";
         component.softwareVersion = "2";
         props.sensorType = fp::FingerprintSensorType::UNDER_DISPLAY_OPTICAL;
-        FILE* wf = std::fopen("/data/local/tmp/xenoid-profile/display_width", "re");
-        FILE* hf = std::fopen("/data/local/tmp/xenoid-profile/display_height", "re");
-        long dw = 0, dh = 0;
-        if (wf) { (void)std::fscanf(wf, "%ld", &dw); std::fclose(wf); }
-        if (hf) { (void)std::fscanf(hf, "%ld", &dh); std::fclose(hf); }
+        char wbuf[PROP_VALUE_MAX] = {};
+        char hbuf[PROP_VALUE_MAX] = {};
+        long dw = (__system_property_get("ro.boot.redroid_width", wbuf) > 0)
+                      ? std::strtol(wbuf, nullptr, 10)
+                      : 0;
+        long dh = (__system_property_get("ro.boot.redroid_height", hbuf) > 0)
+                      ? std::strtol(hbuf, nullptr, 10)
+                      : 0;
         if (dw >= 320 && dw <= 2880 && dh >= 480 && dh <= 6240 && (dw != 1440 || dh != 3120)) {
             props.sensorLocations.push_back({
                 0,

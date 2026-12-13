@@ -1839,6 +1839,17 @@ static int apply(void) {
     printf("display_refresh_hz=fail\n");
     fail++;
   }
+  {
+    char *cam_tsv = read_all(PROFILE_DIR "/camera_profiles.tsv");
+    if (cam_tsv) {
+      if (ensure_dir("/data/misc") == 0 && ensure_dir("/data/misc/camera") == 0) {
+        (void)chmod("/data/misc/camera", 0700);
+        (void)write_text("/data/misc/camera/profiles.tsv", cam_tsv);
+        (void)chmod("/data/misc/camera/profiles.tsv", 0644);
+      }
+      free(cam_tsv);
+    }
+  }
   int impulse = xenoid_touch_open(XENOID_PROFILE_DIR, O_RDWR | O_CREAT);
   if (impulse < 0) { printf("touch_impulse=fail\n"); fail++; }
   else close(impulse);

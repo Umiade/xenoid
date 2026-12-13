@@ -43,12 +43,12 @@ class CameraProvider final : public camera::provider::BnCameraProvider {
 public:
     CameraProvider()
         : backDevice_(ndk::SharedRefBase::make<CameraDevice>(
-                  kCameraProfiles[0],
+                  activeCameraProfiles()[0],
                   [this](bool inUse, bool on) {
                       reportRearTorch(inUse, on);
                   })),
           frontDevice_(ndk::SharedRefBase::make<CameraDevice>(
-                  kCameraProfiles[1],
+                  activeCameraProfiles()[1],
                   std::function<void(bool, bool)>{})) {}
 
     ScopedAStatus setCallback(

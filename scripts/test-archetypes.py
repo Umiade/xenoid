@@ -161,6 +161,22 @@ def test_runtime_image_context_hash_distinct_per_archetype() -> None:
     }
     require(len(digests) == 4, "runtime image context hashes must be distinct per archetype")
 
+    # Ensure object.__new__ fast path in backend._observe_desired_runtime_image carries archetype
+    backend_src = (ROOT / "src/xenoid/backend.py").read_text(encoding="utf-8")
+    require("builder.archetype = _runtime_archetype(self).archetype_id" in backend_src, "missing archetype on fast-path builder")
+
+    # Ensure gzipped seed leaves stay tiny (< 4 KiB base64) so colima ssh argv never hits MAX_ARG_STRLEN
+    import base64, io, tarfile
+    doc = json.loads((ROOT / "data/archetypes/pixel-7-pro.json").read_text(encoding="utf-8"))
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tf:
+        for k, v in doc["gpu"].items():
+            raw = (str(v) + "\n").encode("utf-8")
+            ti = tarfile.TarInfo(name=f"gpu_{k}")
+            ti.size = len(raw)
+            tf.addfile(ti, io.BytesIO(raw))
+    require(len(base64.b64encode(buf.getvalue())) < 4096, "gzipped leaf seed unexpectedly large")
+
 
 def main() -> int:
     cases = [

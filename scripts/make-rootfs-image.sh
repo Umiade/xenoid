@@ -118,7 +118,7 @@ for cam in (doc.get("cameras") or [])[:4]:
 if c_rows:
     leaves["camera_profiles.tsv"] = "\n".join(c_rows) + "\n"
 buf = io.BytesIO()
-with tarfile.open(fileobj=buf, mode="w") as tf:
+with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tf:
     for name in sorted(leaves):
         data = leaves[name].encode("utf-8")
         ti = tarfile.TarInfo(name=name)
@@ -467,8 +467,15 @@ prepare_seed_dir() {
       chown 0:0 "\$seed_dir/local/tmp/xenoid-profile/effective.json"
       chmod 0600 "\$seed_dir/local/tmp/xenoid-profile/effective.json"
       if [ "\$seed_leaves_tar_b64" != - ]; then
-        printf '%s' "\$seed_leaves_tar_b64" | base64 -d | tar -xf - -C "\$seed_dir/local/tmp/xenoid-profile"
+        printf '%s' "\$seed_leaves_tar_b64" | base64 -d | tar -xzf - -C "\$seed_dir/local/tmp/xenoid-profile"
         chown -R 0:0 "\$seed_dir/local/tmp/xenoid-profile"
+        if [ -f "\$seed_dir/local/tmp/xenoid-profile/camera_profiles.tsv" ]; then
+          mkdir -p "\$seed_dir/misc/camera"
+          chown 0:0 "\$seed_dir/misc" && chmod 0771 "\$seed_dir/misc"
+          chown 0:0 "\$seed_dir/misc/camera" && chmod 0700 "\$seed_dir/misc/camera"
+          cp "\$seed_dir/local/tmp/xenoid-profile/camera_profiles.tsv" "\$seed_dir/misc/camera/profiles.tsv"
+          chown 0:0 "\$seed_dir/misc/camera/profiles.tsv" && chmod 0644 "\$seed_dir/misc/camera/profiles.tsv"
+        fi
       fi
     fi
   fi
