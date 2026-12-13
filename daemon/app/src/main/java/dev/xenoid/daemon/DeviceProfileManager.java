@@ -159,8 +159,8 @@ final class DeviceProfileManager {
             long physicalPpiVal = requiredLong(display, "physicalPpi", 1, 2000);
             long defaultRefreshVal = requiredLong(display, "defaultRefreshRateHz", 60, 120);
             long peakRefreshVal = requiredLong(display, "peakRefreshRateHz", defaultRefreshVal, 120);
-            if ((defaultRefreshVal != 60 && defaultRefreshVal != 120)
-                    || (peakRefreshVal != 60 && peakRefreshVal != 120)) {
+            if ((defaultRefreshVal != 60 && defaultRefreshVal != 90 && defaultRefreshVal != 120)
+                    || (peakRefreshVal != 60 && peakRefreshVal != 90 && peakRefreshVal != 120)) {
                 throw new IllegalArgumentException("display_refresh_rate_unsupported");
             }
             validateDisplayExtras(display);
@@ -173,8 +173,22 @@ final class DeviceProfileManager {
             stagedFiles.put("display_physicalPpi", String.valueOf(physicalPpiVal));
             stagedFiles.put("display_defaultRefreshRateHz", String.valueOf(defaultRefreshVal));
             stagedFiles.put("display_peakRefreshRateHz", String.valueOf(peakRefreshVal));
+            if (display.has("fbName") && !display.isNull("fbName")) {
+                stagedFiles.put("display_fb_name", requiredString(display, "fbName"));
+            }
             stagedFiles.put("input_width", displayWidth);
             stagedFiles.put("input_height", displayHeight);
+            stagedFiles.put("device_manufacturer", requiredString(build, "manufacturer"));
+            stagedFiles.put("device_model", expectedModel);
+            stagedFiles.put("device_hardware", requiredString(build, "hardware"));
+            stagedFiles.put("device_platform", requiredString(build, "platform"));
+            stagedFiles.put("device_sku", requiredString(build, "sku"));
+            if (build.has("kernel_version_date") && !build.isNull("kernel_version_date")) {
+                stagedFiles.put("kernel_version_date", requiredString(build, "kernel_version_date"));
+            }
+            if (build.has("kernel_tty") && !build.isNull("kernel_tty")) {
+                stagedFiles.put("kernel_tty", requiredString(build, "kernel_tty"));
+            }
 
             if (!profile.has("input") || profile.isNull("input")) {
                 throw new IllegalArgumentException("input_profile_required");
@@ -765,6 +779,30 @@ final class DeviceProfileManager {
             fields.put(prefix + "model", model);
             fields.put(prefix + "minimumFrequencyKhz", String.valueOf(minimum));
             fields.put(prefix + "maximumFrequencyKhz", String.valueOf(maximum));
+            if (core.has("variant") && !core.isNull("variant")) {
+                fields.put(prefix + "variant", String.valueOf(requiredLong(core, "variant", 0, 15)));
+            }
+            if (core.has("revision") && !core.isNull("revision")) {
+                fields.put(prefix + "revision", String.valueOf(requiredLong(core, "revision", 0, 15)));
+            }
+            if (core.has("capacity") && !core.isNull("capacity")) {
+                fields.put(prefix + "capacity", String.valueOf(requiredLong(core, "capacity", 1, 1024)));
+            }
+        }
+        if (cpu.has("allowedFeatures") && !cpu.isNull("allowedFeatures")) {
+            fields.put("cpu_allowed_features", requiredString(cpu, "allowedFeatures"));
+        }
+        JSONObject gpu = profile.optJSONObject("gpu");
+        if (gpu != null) {
+            for (String gkey : new String[]{
+                "vendor", "renderer", "glVersion", "glVersion31", "glslVersion", "glslVersion31",
+                "vkDriverName", "vkDriverInfo", "vkVendorId", "vkDeviceId", "vkDriverId",
+                "vkDriverVersionMajor", "vkDriverVersionMinor"
+            }) {
+                if (gpu.has(gkey) && !gpu.isNull(gkey)) {
+                    fields.put("gpu_" + gkey, requiredString(gpu, gkey));
+                }
+            }
         }
         for (int index = 0; index < cores.length(); index++) {
             int leader = index < 4 ? 0 : (index < 6 ? 4 : 6);
@@ -799,14 +837,20 @@ final class DeviceProfileManager {
         String mountSource = requiredString(storage, "mountSource");
         String technology = requiredString(storage, "technology");
         String filesystem = requiredString(storage, "filesystem");
+        boolean capacityMatchesVariant =
+                ("128GB".equals(variant) && capacityBytes == 128_000_000_000L)
+                || ("256GB".equals(variant) && capacityBytes == 256_000_000_000L)
+                || ("512GB".equals(variant) && capacityBytes == 512_000_000_000L);
+        boolean mountSourceValid =
+                mountSource.startsWith("/dev/block/platform/")
+                && mountSource.endsWith("/by-name/userdata")
+                && !mountSource.contains("..");
         if (sectorCount > Long.MAX_VALUE / sectorSizeBytes
                 || capacityBytes != sectorSizeBytes * sectorCount
-                || capacityBytes != 128_000_000_000L
+                || !capacityMatchesVariant
                 || sectorSizeBytes != 512
-                || sectorCount != 250_000_000
-                || !"128GB".equals(variant)
                 || !"sda".equals(blockDevice)
-                || !"/dev/block/platform/14700000.ufs/by-name/userdata".equals(mountSource)
+                || !mountSourceValid
                 || !"UFS 3.1".equals(technology)
                 || !"f2fs".equals(filesystem)
                 || !requiredBoolean(storage, "sparse")

@@ -55,7 +55,7 @@ static void check_gl(void *public_library, void *private_library) {
         assert(eglGetProcAddress("glGetString") == raw_proc("glGetString"));
         GLint n = 0;
         glGetIntegerv(GL_NUM_EXTENSIONS, &n);
-        assert(n == 6);
+        assert(n == 8);
         eq(glGetStringi(GL_EXTENSIONS, 0), "GL_Google_debug");
     }
 
@@ -154,7 +154,14 @@ static void check_properties(const VkPhysicalDeviceProperties *props, int app,
     assert(props->limits.maxImageDimension2D == max_image_dimension);
     assert(props->limits.nonCoherentAtomSize == 128);
     assert(props->sparseProperties.residencyStandard2DBlockShape == VK_TRUE);
-    assert(props->pipelineCacheUUID[VK_UUID_SIZE - 1] == 0xfa);
+    if (!app) {
+        assert(props->pipelineCacheUUID[VK_UUID_SIZE - 1] == 0xfa);
+    } else {
+        int any_nonzero = 0;
+        for (size_t i = 0; i < VK_UUID_SIZE; i++) any_nonzero |= props->pipelineCacheUUID[i] != 0;
+        assert(any_nonzero);
+        assert((props->pipelineCacheUUID[6] & 0xf0u) == 0x40u);
+    }
     eq(props->deviceName, app ? "Mali-G78" : "SwiftShader");
     assert(props->vendorID == (app ? 0x13b5u : 123u));
     assert(props->deviceID == (app ? 0x90910010u : 456u));
@@ -173,8 +180,14 @@ static void check_query(PFN_vkGetPhysicalDeviceProperties2 query, int app, uint3
     assert(query);
     query((VkPhysicalDevice)(uintptr_t)42, &out.props);
     assert(out.props.pNext == &ids && out.props.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
-    assert(ids.deviceUUID[VK_UUID_SIZE - 1] == 0xab);
-    assert(ids.driverUUID[VK_UUID_SIZE - 1] == (uint8_t)dimension);
+    if (!app) {
+        assert(ids.deviceUUID[VK_UUID_SIZE - 1] == 0xab);
+        assert(ids.driverUUID[VK_UUID_SIZE - 1] == (uint8_t)dimension);
+    } else {
+        assert((ids.deviceUUID[6] & 0xf0u) == 0x40u);
+        assert((ids.driverUUID[6] & 0xf0u) == 0x40u);
+        assert(memcmp(ids.deviceUUID, ids.driverUUID, VK_UUID_SIZE) != 0);
+    }
     assert(out.canary == UINT64_C(0xbadc0ffee0ddf00d));
     check_properties(&out.props.properties, app, dimension);
 }
@@ -221,7 +234,25 @@ static void check_vk(void *library) {
     vkGetPhysicalDeviceProperties(device, &props);
     check_properties(&props, 0, 8192);
 
+    uint32_t priv_ext_count = 0;
+    assert(vkEnumerateDeviceExtensionProperties(device, NULL, &priv_ext_count, NULL) == VK_SUCCESS);
+    assert(priv_ext_count == 4);
+
     fake_graphics_set_uid(10000);
+    uint32_t app_ext_count = 0;
+    assert(vkEnumerateDeviceExtensionProperties(device, NULL, &app_ext_count, NULL) == VK_SUCCESS);
+    assert(app_ext_count == 2);
+    VkExtensionProperties one_ext[1];
+    uint32_t one_cap = 1;
+    assert(vkEnumerateDeviceExtensionProperties(device, NULL, &one_cap, one_ext) == VK_INCOMPLETE);
+    assert(one_cap == 1 && strcmp(one_ext[0].extensionName, "VK_KHR_swapchain") == 0);
+    VkExtensionProperties all_exts[4];
+    uint32_t all_cap = 4;
+    assert(vkEnumerateDeviceExtensionProperties(device, NULL, &all_cap, all_exts) == VK_SUCCESS);
+    assert(all_cap == 2);
+    eq(all_exts[0].extensionName, "VK_KHR_swapchain");
+    eq(all_exts[1].extensionName, "VK_EXT_debug_utils");
+
     vkGetPhysicalDeviceProperties(device, &props);
     check_properties(&props, 1, 8192);
     check_query(vkGetPhysicalDeviceProperties2, 1, 8192);

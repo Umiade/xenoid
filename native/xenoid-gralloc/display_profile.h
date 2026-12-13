@@ -27,15 +27,22 @@ static inline int raven_initial_refresh_hz(void) {
     char fps[PROP_VALUE_MAX];
     if (__system_property_get("ro.boot.redroid_fps", fps) > 0) {
         if (strcmp(fps, "60") == 0) return 60;
+        if (strcmp(fps, "90") == 0) return 90;
         if (strcmp(fps, "120") == 0) return 120;
     }
 #endif
-    return raven_profile_int("display_defaultRefreshRateHz", 120, 60, 120) == 60 ? 60 : 120;
+    int hz = raven_profile_int("display_defaultRefreshRateHz", 120, 60, 120);
+    if (hz == 60) return 60;
+    if (hz == 90) return 90;
+    return 120;
 }
 
 static inline int raven_display_period_us(void) {
     static int period_us;
-    if (period_us == 0) period_us = raven_initial_refresh_hz() == 120 ? 8333 : 16666;
+    if (period_us == 0) {
+        int hz = raven_initial_refresh_hz();
+        period_us = hz == 120 ? 8333 : (hz == 90 ? 11111 : 16666);
+    }
     return period_us;
 }
 

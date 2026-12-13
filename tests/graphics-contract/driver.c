@@ -23,8 +23,9 @@ GLenum glGetError(void) {
 static const char *const tokens[] = {
     "GL_Google_debug", "GL_EXT_alpha", "GL_SwiftShader_trace", "GL_OES_beta",
     "GL_ANDROID_goldfish_private", "GL_fake_Emulator_trace",
+    "GL_ANGLE_framebuffer_blit", "GL_MESA_shader_integer_functions",
 };
-static GLint extension_count(void) { return context == 1 ? 6 : 1; }
+static GLint extension_count(void) { return context == 1 ? 8 : 1; }
 
 static const GLubyte *driver_get_string(GLenum name) {
     if (!context) {
@@ -45,7 +46,8 @@ static const GLubyte *driver_get_string(GLenum name) {
             break;
         case GL_EXTENSIONS:
             value = context == 1 ? "GL_Google_debug  GL_EXT_alpha\tGL_SwiftShader_trace GL_OES_beta "
-                                   "GL_ANDROID_goldfish_private GL_fake_Emulator_trace " :
+                                   "GL_ANDROID_goldfish_private GL_fake_Emulator_trace "
+                                   "GL_ANGLE_framebuffer_blit GL_MESA_shader_integer_functions " :
                     context == 2 ? "GL_OVR_real" :
                     context == 3 ? "GL_Google_debug GL_EXT_es2" : "GL_Google_debug";
             break;
@@ -101,7 +103,7 @@ static const char *driver_query_string(EGLDisplay display, EGLint name) {
     switch (name) {
         case EGL_VENDOR: return "Google";
         case EGL_VERSION: return "1.4";
-        case EGL_EXTENSIONS: return "EGL_KHR_image EGL_Google_debug";
+        case EGL_EXTENSIONS: return "EGL_KHR_image EGL_Google_debug EGL_ANGLE_surface_d3d_texture_2d_share_handle EGL_MESA_configless_context";
         case EGL_CLIENT_APIS: return "OpenGL_ES";
         default: return NULL;
     }
@@ -158,6 +160,34 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice device, VkPhysicalDeviceProp
 }
 void vkGetPhysicalDeviceProperties2(VkPhysicalDevice device, VkPhysicalDeviceProperties2 *out) {
     vk_properties2(device, out, 8192);
+}
+
+static VkResult driver_vk_dev_exts(VkPhysicalDevice device, const char *layer,
+                                   uint32_t *count, VkExtensionProperties *props) {
+    static const char *const kExts[] = {
+        "VK_KHR_swapchain",
+        "VK_GOOGLE_display_timing",
+        "VK_EXT_debug_utils",
+        "VK_MESA_fake_internal",
+    };
+    (void)layer;
+    if (device != (VkPhysicalDevice)(uintptr_t)42 || !count) abort();
+    const uint32_t total = (uint32_t)(sizeof(kExts) / sizeof(kExts[0]));
+    if (!props) { *count = total; return VK_SUCCESS; }
+    uint32_t cap = *count;
+    uint32_t n = cap < total ? cap : total;
+    for (uint32_t i = 0; i < n; i++) {
+        memset(&props[i], 0, sizeof(props[i]));
+        strcpy(props[i].extensionName, kExts[i]);
+        props[i].specVersion = 1;
+    }
+    *count = n;
+    return n < total ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice device, const char *layer,
+                                              uint32_t *count, VkExtensionProperties *props) {
+    return driver_vk_dev_exts(device, layer, count, props);
 }
 
 // Exported Properties2 is deliberately not the same function as the instance
@@ -242,6 +272,8 @@ static PFN_vkVoidFunction driver_vk_proc(VkInstance instance, const char *name) 
         return active->api_version >= VK_API_VERSION_1_1 ? (PFN_vkVoidFunction)vk_layer_props2 : NULL;
     if (strcmp(name, "vkGetPhysicalDeviceProperties2KHR") == 0)
         return (PFN_vkVoidFunction)active->khr_props;
+    if (strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0)
+        return (PFN_vkVoidFunction)driver_vk_dev_exts;
     if (strcmp(name, "vkUnmodifiedEXT") == 0) return (PFN_vkVoidFunction)unmodified_proc;
     return NULL;
 }

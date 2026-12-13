@@ -35,7 +35,7 @@ def overlay_cpu_checks() -> dict[str, bool]:
     with tempfile.TemporaryDirectory(prefix="xenoid-cpu-owner-") as temporary:
         root = pathlib.Path(temporary)
         cpuinfo = root / "kernel-cpuinfo"
-        cpuinfo.write_text("processor : 9\nFeatures\t: fp asimd aes hypervisor crc32\n")
+        cpuinfo.write_text("processor : 9\nFeatures\t: fp asimd aes hypervisor afp rpres bf16 crc32\n")
         source = (ROOT / "native/xenoid-hide/xenoid_overlay.c").read_text()
         source = source.replace("#include <sys/system_properties.h>",
             "static int __system_property_get(const char *key, char *value) { (void)key; value[0] = 0; return 0; }")
@@ -68,10 +68,13 @@ static int fixture_mount(const char *s, const char *t, const char *f, unsigned l
 }
 static int fixture_umount(const char *t, int flags) { (void)t; (void)flags; abort(); }
 int main(void) {
-    char *features = read_cpu_features();
-    assert(features && !strcmp(features, "fp asimd aes hypervisor crc32"));
     struct cpu_profile_view view;
     load_cpu_profile(&view);
+    assert(compute_midr_el1(&view, 0) == 0x00000000412fd050ULL);
+    assert(compute_midr_el1(&view, 4) == 0x00000000414fd0b0ULL);
+    assert(compute_midr_el1(&view, 6) == 0x00000000411fd440ULL);
+    char *features = read_cpu_features(view.allowed_features);
+    assert(features && !strcmp(features, "fp asimd aes crc32"));
     FILE *out = tmpfile();
     assert(out && write_cpuinfo(out, "2,5-6,9\n", features, &view) == 0);
     rewind(out);
@@ -84,7 +87,7 @@ int main(void) {
             assert(index < 4 && cpu == expected[index++]);
         }
         if (!strncmp(line, "Features", 8)) {
-            assert(!strcmp(line, "Features\t: fp asimd aes hypervisor crc32\n"));
+            assert(!strcmp(line, "Features\t: fp asimd aes crc32\n"));
             feature_rows++;
         }
     }

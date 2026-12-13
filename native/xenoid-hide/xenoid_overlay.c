@@ -46,12 +46,15 @@ static int xenoid_refresh_hz(void) {
   const char *value = getenv("XENOID_TEST_DISPLAY_REFRESH_HZ");
 #else
   char value[16];
+  value[0] = '\0';
   __system_property_get("persist.sys.display.refresh", value);
 #endif
 #ifdef __APPLE__
   if (value == NULL) return 120;
 #endif
-  return !strcmp(value, "60") ? 60 : 120;
+  if (!strcmp(value, "60")) return 60;
+  if (!strcmp(value, "90")) return 90;
+  return 120;
 }
 
 static int ensure_dir(const char *p) {
@@ -298,8 +301,11 @@ static int status_json(void) {
 static void unmark_mounted(const char *target);
 static int cleanup_legacy_cpu_detail_mounts(const char *mi) {
   static const char *leaves[] = {
+    "regs/identification/midr_el1", "regs/identification/revidr_el1",
+    "cpu_capacity",
+    "topology/cluster_id", "topology/cluster_cpus", "topology/cluster_cpus_list",
     "topology/core_id", "topology/physical_package_id",
-    "topology/thread_siblings_list", "topology/core_siblings_list",
+    "topology/thread_siblings_list", "topology/core_siblings", "topology/core_siblings_list",
     "cpufreq/cpuinfo_max_freq", "cpufreq/cpuinfo_min_freq",
     "cpufreq/scaling_cur_freq", "cpufreq/scaling_governor",
     NULL
@@ -726,20 +732,60 @@ static int overlay_kernel_virtualization_texts(void) {
   fail += overlay_text_optional("proc_ioports", "/proc/ioports", "");
   return fail ? -1 : 0;
 }
+static void read_profile_token(const char *leaf, const char *fallback, char *out, size_t out_size) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), PROFILE_DIR "/%s", leaf);
+  char *value = first_or_default(path, fallback);
+  value[strcspn(value, "\r\n")] = 0;
+  snprintf(out, out_size, "%s", value[0] ? value : fallback);
+  free(value);
+}
+
 static int overlay_devicetree_identity(void) {
   int fail = 0;
   char *serial = first_or_default(PROFILE_DIR "/serial", "3A4940E5EDFA\n");
-  const char *model = "Google Pixel 6 Pro\n";
-  static const char compatible[] = "google,raven\0google,gs101\0";
-  const char *name = "raven\n";
-  const char *bootargs = "console=ttySAC0 androidboot.hardware=raven androidboot.hardware.sku=G8V0U androidboot.verifiedbootstate=green androidboot.veritymode=enforcing\n";
+  char manufacturer[64], model_raw[96], hw[64], platform[64], sku[64], tty[32];
+  read_profile_token("device_manufacturer", "Google", manufacturer, sizeof(manufacturer));
+  read_profile_token("device_model", "Pixel 6 Pro", model_raw, sizeof(model_raw));
+  read_profile_token("device_hardware", "raven", hw, sizeof(hw));
+  read_profile_token("device_platform", "gs101", platform, sizeof(platform));
+  read_profile_token("device_sku", "G8V0U", sku, sizeof(sku));
+  read_profile_token("kernel_tty", "ttySAC0", tty, sizeof(tty));
+
+  char model[160], name[80], bootargs[512], compatible[192];
+  snprintf(model, sizeof(model), "%s %s\n", manufacturer, model_raw);
+  snprintf(name, sizeof(name), "%s\n", hw);
+  snprintf(bootargs, sizeof(bootargs),
+           "console=%s androidboot.hardware=%s androidboot.hardware.sku=%s "
+           "androidboot.verifiedbootstate=green androidboot.veritymode=enforcing\n",
+           tty, hw, sku);
+  char brand_lower[64];
+  size_t bl = 0;
+  for (; manufacturer[bl] && bl + 1 < sizeof(brand_lower); bl++) {
+    char c = manufacturer[bl];
+    brand_lower[bl] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+  }
+  brand_lower[bl] = '\0';
+  int c1 = snprintf(compatible, sizeof(compatible), "%s,%s", brand_lower, hw);
+  size_t clen = 0;
+  if (c1 > 0 && (size_t)(c1 + 2) < sizeof(compatible)) {
+    clen = (size_t)c1 + 1;
+    int c2 = snprintf(compatible + clen, sizeof(compatible) - clen, "%s,%s", brand_lower, platform);
+    if (c2 > 0 && clen + (size_t)c2 + 1 <= sizeof(compatible)) clen += (size_t)c2 + 1;
+  }
+  if (clen == 0) {
+    static const char fallback_compat[] = "google,raven\0google,gs101\0";
+    memcpy(compatible, fallback_compat, sizeof(fallback_compat) - 1);
+    clen = sizeof(fallback_compat) - 1;
+  }
+
   fail += overlay_text_optional("proc_dt_model", "/proc/device-tree/model", model) != 0;
-  fail += overlay_bytes_optional("proc_dt_compatible", "/proc/device-tree/compatible", compatible, sizeof(compatible) - 1) != 0;
+  fail += overlay_bytes_optional("proc_dt_compatible", "/proc/device-tree/compatible", compatible, clen) != 0;
   fail += overlay_text_optional("proc_dt_name", "/proc/device-tree/name", name) != 0;
   fail += overlay_text_optional("proc_dt_serial", "/proc/device-tree/serial-number", serial) != 0;
   fail += overlay_text_optional("proc_dt_bootargs", "/proc/device-tree/chosen/bootargs", bootargs) != 0;
   fail += overlay_text_optional("fw_dt_model", "/sys/firmware/devicetree/base/model", model) != 0;
-  fail += overlay_bytes_optional("fw_dt_compatible", "/sys/firmware/devicetree/base/compatible", compatible, sizeof(compatible) - 1) != 0;
+  fail += overlay_bytes_optional("fw_dt_compatible", "/sys/firmware/devicetree/base/compatible", compatible, clen) != 0;
   fail += overlay_text_optional("fw_dt_name", "/sys/firmware/devicetree/base/name", name) != 0;
   fail += overlay_text_optional("fw_dt_serial", "/sys/firmware/devicetree/base/serial-number", serial) != 0;
   fail += overlay_text_optional("fw_dt_bootargs", "/sys/firmware/devicetree/base/chosen/bootargs", bootargs) != 0;
@@ -749,12 +795,20 @@ static int overlay_devicetree_identity(void) {
 
 static int overlay_dmi_hypervisor(void) {
   int fail = 0;
-  fail += overlay_text_optional("dmi_product_name", "/sys/class/dmi/id/product_name", "Google Pixel 6 Pro\n") != 0;
-  fail += overlay_text_optional("dmi_sys_vendor", "/sys/class/dmi/id/sys_vendor", "Google\n") != 0;
-  fail += overlay_text_optional("dmi_board_vendor", "/sys/class/dmi/id/board_vendor", "Google\n") != 0;
-  fail += overlay_text_optional("dmi_board_name", "/sys/class/dmi/id/board_name", "raven\n") != 0;
-  fail += overlay_text_optional("virtual_dmi_product_name", "/sys/devices/virtual/dmi/id/product_name", "Google Pixel 6 Pro\n") != 0;
-  fail += overlay_text_optional("virtual_dmi_sys_vendor", "/sys/devices/virtual/dmi/id/sys_vendor", "Google\n") != 0;
+  char manufacturer[64], model_raw[96], hw[64];
+  read_profile_token("device_manufacturer", "Google", manufacturer, sizeof(manufacturer));
+  read_profile_token("device_model", "Pixel 6 Pro", model_raw, sizeof(model_raw));
+  read_profile_token("device_hardware", "raven", hw, sizeof(hw));
+  char full_model[160], vendor_line[80], board_line[80];
+  snprintf(full_model, sizeof(full_model), "%s %s\n", manufacturer, model_raw);
+  snprintf(vendor_line, sizeof(vendor_line), "%s\n", manufacturer);
+  snprintf(board_line, sizeof(board_line), "%s\n", hw);
+  fail += overlay_text_optional("dmi_product_name", "/sys/class/dmi/id/product_name", full_model) != 0;
+  fail += overlay_text_optional("dmi_sys_vendor", "/sys/class/dmi/id/sys_vendor", vendor_line) != 0;
+  fail += overlay_text_optional("dmi_board_vendor", "/sys/class/dmi/id/board_vendor", vendor_line) != 0;
+  fail += overlay_text_optional("dmi_board_name", "/sys/class/dmi/id/board_name", board_line) != 0;
+  fail += overlay_text_optional("virtual_dmi_product_name", "/sys/devices/virtual/dmi/id/product_name", full_model) != 0;
+  fail += overlay_text_optional("virtual_dmi_sys_vendor", "/sys/devices/virtual/dmi/id/sys_vendor", vendor_line) != 0;
   fail += overlay_text_optional("hypervisor_type", "/sys/hypervisor/type", "\n") != 0;
   return fail ? -1 : 0;
 }
@@ -791,16 +845,19 @@ static int load_storage_profile(struct storage_profile_view *view) {
   struct stat block_stat;
   int path_written = snprintf(
       block_path, sizeof(block_path), "/dev/block/%s", block_device);
+  int capacity_ok = (capacity == 128000000000L || capacity == 256000000000L || capacity == 512000000000L);
+  int mount_source_ok = !strncmp(mount_source, "/dev/block/platform/", 20)
+      && strstr(mount_source, "/by-name/userdata") != NULL
+      && strstr(mount_source, "..") == NULL;
   int valid = capacity > 0 && sector_size > 0 && sector_count > 0
       && (unsigned long long)sector_count
           <= ~0ULL / (unsigned long long)sector_size
       && (unsigned long long)capacity
           == (unsigned long long)sector_size * (unsigned long long)sector_count
-      && capacity == 128000000000L
+      && capacity_ok
       && sector_size == 512
-      && sector_count == 250000000
       && !strcmp(block_device, "sda")
-      && !strcmp(mount_source, "/dev/block/platform/14700000.ufs/by-name/userdata")
+      && mount_source_ok
       && !strcmp(filesystem, "f2fs")
       && path_written > 0 && (size_t)path_written < sizeof(block_path)
       && stat(block_path, &block_stat) == 0 && S_ISBLK(block_stat.st_mode);
@@ -1167,19 +1224,41 @@ static int overlay_proc_identity_tables(void) {
   return fail ? -1 : 0;
 }
 
+#define XENOID_DEFAULT_ARMV82_FEATURES \
+  "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp"
+
 struct cpu_profile_view {
   char implementer[16];
+  char hardware[64];
+  char allowed_features[512];
   char part[8][16];
   char model[8][65];
+  unsigned int variant[8];
+  unsigned int revision[8];
+  unsigned int capacity[8];
+  unsigned int cluster[8];
 };
 
 static void profile_line_value(const char *leaf, const char *fallback, char *out, size_t out_size) {
-  char path[PATH_MAX];
-  snprintf(path, sizeof(path), PROFILE_DIR "/%s", leaf);
-  char *value = first_or_default(path, fallback);
-  value[strcspn(value, "\r\n")] = 0;
-  snprintf(out, out_size, "%s", value[0] ? value : fallback);
-  free(value);
+  read_profile_token(leaf, fallback, out, out_size);
+}
+
+static void default_core_geometry(const char *part, int cpu,
+                                  unsigned int *variant, unsigned int *revision,
+                                  unsigned int *capacity, unsigned int *cluster) {
+  if (!strcasecmp(part, "0xd05")) {
+    *variant = 2u; *revision = 0u; *capacity = 159u; *cluster = 0u;
+  } else if (!strcasecmp(part, "0xd0b")) {
+    *variant = 4u; *revision = 0u; *capacity = 561u; *cluster = 1u;
+  } else if (!strcasecmp(part, "0xd41")) {
+    *variant = 1u; *revision = 1u; *capacity = 632u; *cluster = 1u;
+  } else if (!strcasecmp(part, "0xd44")) {
+    *variant = 1u; *revision = 0u; *capacity = 1024u; *cluster = 2u;
+  } else {
+    *variant = 1u; *revision = 0u;
+    *capacity = cpu < 4 ? 159u : (cpu < 6 ? 561u : 1024u);
+    *cluster = cpu < 4 ? 0u : (cpu < 6 ? 1u : 2u);
+  }
 }
 
 static void load_cpu_profile(struct cpu_profile_view *view) {
@@ -1191,14 +1270,84 @@ static void load_cpu_profile(struct cpu_profile_view *view) {
     "Cortex-A76", "Cortex-A76", "Cortex-X1", "Cortex-X1"
   };
   char leaf[96];
+  char path[PATH_MAX];
   memset(view, 0, sizeof(*view));
   profile_line_value("cpu_implementer", "0x41", view->implementer, sizeof(view->implementer));
+  profile_line_value("device_hardware", "raven", view->hardware, sizeof(view->hardware));
+  profile_line_value("cpu_allowed_features", XENOID_DEFAULT_ARMV82_FEATURES,
+                     view->allowed_features, sizeof(view->allowed_features));
   for (int cpu = 0; cpu < 8; cpu++) {
     snprintf(leaf, sizeof(leaf), "cpu_%d_part", cpu);
     profile_line_value(leaf, fallback_parts[cpu], view->part[cpu], sizeof(view->part[cpu]));
     snprintf(leaf, sizeof(leaf), "cpu_%d_model", cpu);
     profile_line_value(leaf, fallback_models[cpu], view->model[cpu], sizeof(view->model[cpu]));
+    unsigned int dv = 0, dr = 0, dc = 0, dcl = 0;
+    default_core_geometry(view->part[cpu], cpu, &dv, &dr, &dc, &dcl);
+    snprintf(path, sizeof(path), PROFILE_DIR "/cpu_%d_variant", cpu);
+    long v = read_long_default(path, (long)dv);
+    snprintf(path, sizeof(path), PROFILE_DIR "/cpu_%d_revision", cpu);
+    long r = read_long_default(path, (long)dr);
+    snprintf(path, sizeof(path), PROFILE_DIR "/cpu_%d_capacity", cpu);
+    long c = read_long_default(path, (long)dc);
+    view->variant[cpu] = (v >= 0 && v <= 15) ? (unsigned int)v : dv;
+    view->revision[cpu] = (r >= 0 && r <= 15) ? (unsigned int)r : dr;
+    view->capacity[cpu] = (c >= 1 && c <= 1024) ? (unsigned int)c : dc;
+    view->cluster[cpu] = dcl;
   }
+}
+
+static unsigned long long compute_midr_el1(const struct cpu_profile_view *view, size_t slot) {
+  unsigned long impl = strtoul(view->implementer, NULL, 0) & 0xffUL;
+  unsigned long part = strtoul(view->part[slot], NULL, 0) & 0xfffUL;
+  unsigned long var = view->variant[slot] & 0xfUL;
+  unsigned long rev = view->revision[slot] & 0xfUL;
+  return ((unsigned long long)impl << 24)
+       | ((unsigned long long)var << 20)
+       | (0xfULL << 16)
+       | ((unsigned long long)part << 4)
+       | (unsigned long long)rev;
+}
+
+static unsigned int parse_online_mask(const char *online) {
+  unsigned int mask = 0u;
+  if (!online) return 0u;
+  const char *p = online;
+  while (*p >= '0' && *p <= '9') {
+    char *end = NULL;
+    unsigned long first = strtoul(p, &end, 10), last = first;
+    if (*end == '-') {
+      p = end + 1;
+      if (*p < '0' || *p > '9') break;
+      last = strtoul(p, &end, 10);
+    }
+    for (unsigned long cpu = first; cpu <= last && cpu < 8; cpu++) {
+      mask |= (1u << cpu);
+    }
+    p = end;
+    if (*p != ',') break;
+    p++;
+  }
+  return mask;
+}
+
+static void format_cpu_list(unsigned int mask, char *out, size_t out_size) {
+  size_t pos = 0;
+  out[0] = '\0';
+  for (unsigned int cpu = 0; cpu < 8; ) {
+    if (!(mask & (1u << cpu))) { cpu++; continue; }
+    unsigned int start = cpu;
+    while (cpu + 1 < 8 && (mask & (1u << (cpu + 1)))) cpu++;
+    int n;
+    if (start == cpu) {
+      n = snprintf(out + pos, out_size - pos, "%s%u", pos ? "," : "", start);
+    } else {
+      n = snprintf(out + pos, out_size - pos, "%s%u-%u", pos ? "," : "", start, cpu);
+    }
+    if (n <= 0 || pos + (size_t)n >= out_size) break;
+    pos += (size_t)n;
+    cpu++;
+  }
+  if (pos + 1 < out_size) { out[pos++] = '\n'; out[pos] = '\0'; }
 }
 
 static int restore_cpu_sysfs(const char *mountinfo) {
@@ -1209,7 +1358,21 @@ static int restore_cpu_sysfs(const char *mountinfo) {
   return access(targets[0], R_OK);
 }
 
-static char *read_cpu_features(void) {
+static int token_in_list(const char *list, const char *token) {
+  if (!list || !*list || !token || !*token) return 1;
+  size_t tlen = strlen(token);
+  const char *p = list;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (!*p) break;
+    const char *start = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    if ((size_t)(p - start) == tlen && memcmp(start, token, tlen) == 0) return 1;
+  }
+  return 0;
+}
+
+static char *read_cpu_features(const char *allowed_features) {
   FILE *source = fopen("/proc/cpuinfo", "re");
   if (!source) return NULL;
   char *line = NULL;
@@ -1223,6 +1386,7 @@ static char *read_cpu_features(void) {
     char *save;
     for (char *token = strtok_r(value + 1, " \t\r\n", &save); token;
          token = strtok_r(NULL, " \t\r\n", &save)) {
+      if (!token_in_list(allowed_features, token)) continue;
       size_t length = strlen(token);
       if (out != line) *out++ = ' ';
       memmove(out, token, length);
@@ -1257,8 +1421,13 @@ static int write_cpuinfo(FILE *out, const char *online, const char *features,
       size_t slot = cpu % (sizeof(view->part) / sizeof(view->part[0]));
       fprintf(out, "processor\t: %lu\nmodel name\t: %s\n", cpu, view->model[slot]);
       if (features && *features) fprintf(out, "Features\t: %s\n", features);
-      fprintf(out, "CPU implementer\t: %s\nCPU architecture: 8\nCPU part\t: %s\n\n",
-              view->implementer, view->part[slot]);
+      fprintf(out,
+              "CPU implementer\t: %s\n"
+              "CPU architecture: 8\n"
+              "CPU variant\t: 0x%x\n"
+              "CPU part\t: %s\n"
+              "CPU revision\t: %u\n\n",
+              view->implementer, view->variant[slot], view->part[slot], view->revision[slot]);
       if (cpu == last) break;
     }
     p = end;
@@ -1266,10 +1435,66 @@ static int write_cpuinfo(FILE *out, const char *online, const char *features,
     p++;
   } while (1);
   if (*p && strcmp(p, "\n")) goto invalid;
-  return fputs("Hardware\t: raven\n", out) == EOF || ferror(out) ? -1 : 0;
+  return fprintf(out, "Hardware\t: %s\n", view->hardware) < 0 || ferror(out) ? -1 : 0;
 invalid:
   errno = EINVAL;
   return -1;
+}
+
+/* Single-file bind-mounts staged under OVERLAY_DIR (automatically hidden in
+   app mountinfo by xenoid_kmod and exempted by BPF LSM tmpfs staging rule).
+   Keeps /sys/devices/system/cpu/{online,possible,present} 100% live kernel-owned. */
+static int overlay_cpu_sysfs_identity(const char *online, const struct cpu_profile_view *view) {
+  unsigned int online_mask = parse_online_mask(online);
+  int fail = 0;
+  for (unsigned int cpu = 0; cpu < 8; cpu++) {
+    if (!(online_mask & (1u << cpu))) continue;
+    unsigned int cl = view->cluster[cpu];
+    unsigned int cl_mask = 0u;
+    for (unsigned int other = 0; other < 8; other++) {
+      if ((online_mask & (1u << other)) && view->cluster[other] == cl)
+        cl_mask |= (1u << other);
+    }
+    char name[64], target[PATH_MAX], content[64];
+
+    snprintf(name, sizeof(name), "cpu%u_midr_el1", cpu);
+    snprintf(target, sizeof(target), "/sys/devices/system/cpu/cpu%u/regs/identification/midr_el1", cpu);
+    snprintf(content, sizeof(content), "0x%016llx\n", compute_midr_el1(view, cpu));
+    fail += overlay_text_optional(name, target, content) != 0;
+
+    snprintf(name, sizeof(name), "cpu%u_revidr_el1", cpu);
+    snprintf(target, sizeof(target), "/sys/devices/system/cpu/cpu%u/regs/identification/revidr_el1", cpu);
+    fail += overlay_text_optional(name, target, "0x0000000000000000\n") != 0;
+
+    snprintf(name, sizeof(name), "cpu%u_capacity", cpu);
+    snprintf(target, sizeof(target), "/sys/devices/system/cpu/cpu%u/cpu_capacity", cpu);
+    snprintf(content, sizeof(content), "%u\n", view->capacity[cpu]);
+    fail += overlay_text_optional(name, target, content) != 0;
+
+    snprintf(name, sizeof(name), "cpu%u_cluster_id", cpu);
+    snprintf(target, sizeof(target), "/sys/devices/system/cpu/cpu%u/topology/cluster_id", cpu);
+    snprintf(content, sizeof(content), "%u\n", cl);
+    fail += overlay_text_optional(name, target, content) != 0;
+
+    snprintf(content, sizeof(content), "%02x\n", cl_mask);
+    snprintf(name, sizeof(name), "cpu%u_cluster_cpus", cpu);
+    snprintf(target, sizeof(target), "/sys/devices/system/cpu/cpu%u/topology/cluster_cpus", cpu);
+    fail += overlay_text_optional(name, target, content) != 0;
+
+    snprintf(name, sizeof(name), "cpu%u_core_siblings", cpu);
+    snprintf(target, sizeof(target), "/sys/devices/system/cpu/cpu%u/topology/core_siblings", cpu);
+    fail += overlay_text_optional(name, target, content) != 0;
+
+    format_cpu_list(cl_mask, content, sizeof(content));
+    snprintf(name, sizeof(name), "cpu%u_cluster_cpus_list", cpu);
+    snprintf(target, sizeof(target), "/sys/devices/system/cpu/cpu%u/topology/cluster_cpus_list", cpu);
+    fail += overlay_text_optional(name, target, content) != 0;
+
+    snprintf(name, sizeof(name), "cpu%u_core_siblings_list", cpu);
+    snprintf(target, sizeof(target), "/sys/devices/system/cpu/cpu%u/topology/core_siblings_list", cpu);
+    fail += overlay_text_optional(name, target, content) != 0;
+  }
+  return fail ? -1 : 0;
 }
 
 static int overlay_cpuinfo(const char *mountinfo) {
@@ -1279,9 +1504,9 @@ static int overlay_cpuinfo(const char *mountinfo) {
 
   char *online = read_all("/sys/devices/system/cpu/online");
   if (!online) return -1;
-  char *features = read_cpu_features(); /* No synthetic ISA when unavailable. */
   struct cpu_profile_view view;
   load_cpu_profile(&view);
+  char *features = read_cpu_features(view.allowed_features); /* Host ∩ SoC ISA allowlist. */
   const char *stage = OVERLAY_DIR "/cpuinfo";
   FILE *out = fopen(stage, "we");
   int rc = -1;
@@ -1290,26 +1515,33 @@ static int overlay_cpuinfo(const char *mountinfo) {
     if (fclose(out)) rc = -1;
     if (rc == 0 && (chmod(stage, 0444) || bind_file(stage, target))) rc = -1;
   }
+  if (rc == 0 && overlay_cpu_sysfs_identity(online, &view) != 0) rc = -1;
   free(features);
   free(online);
   return rc;
 }
 static int overlay_version(void) {
+  char date_str[64];
+  read_profile_token("kernel_version_date", "Wed Oct 5 04:00:00 UTC 2022", date_str, sizeof(date_str));
   char version[256];
   int written = snprintf(version, sizeof(version),
       "Linux version %s (android-build@abfarm) (Android (9352603) clang version 14.0.7) "
-      "#1 SMP PREEMPT Wed Oct 5 04:00:00 UTC 2022\n", xenoid_kernel_release());
+      "#1 SMP PREEMPT %s\n", xenoid_kernel_release(), date_str);
   if (written < 0 || (size_t)written >= sizeof(version)) return -1;
   return overlay_text("version", "/proc/version", version);
 }
 static int overlay_cmdline(void) {
   char *serial = first_or_default(PROFILE_DIR "/serial", "3A4940E5EDFA\n");
   serial[strcspn(serial, "\r\n")] = 0;
+  char hw[64], sku[64], tty[32];
+  read_profile_token("device_hardware", "raven", hw, sizeof(hw));
+  read_profile_token("device_sku", "G8V0U", sku, sizeof(sku));
+  read_profile_token("kernel_tty", "ttySAC0", tty, sizeof(tty));
   char cmdline[1024];
   snprintf(cmdline, sizeof(cmdline),
-           "console=ttySAC0 androidboot.hardware=raven androidboot.hardware.sku=G8V0U "
+           "console=%s androidboot.hardware=%s androidboot.hardware.sku=%s "
            "androidboot.verifiedbootstate=green androidboot.veritymode=enforcing "
-           "androidboot.serialno=%s\n", serial);
+           "androidboot.serialno=%s\n", tty, hw, sku, serial);
   free(serial);
   return overlay_text("cmdline", "/proc/cmdline", cmdline);
 }
@@ -1319,16 +1551,27 @@ static int overlay_framebuffer(void) {
   long width = read_long_default(PROFILE_DIR "/display_width", 1440);
   long height = read_long_default(PROFILE_DIR "/display_height", 3120);
   long default_refresh = read_long_default(PROFILE_DIR "/display_defaultRefreshRateHz", 120);
+  long peak_refresh = read_long_default(PROFILE_DIR "/display_peakRefreshRateHz", default_refresh);
   if (width < 320) width = 1440;
   if (height < 480) height = 3120;
-  if (default_refresh != 60 && default_refresh != 120) default_refresh = 120;
-  char buf[128];
-  fail += overlay_text_optional("proc_fb", "/proc/fb", "0 msmfb\n") != 0;
-  fail += overlay_text_optional("fb0_name", "/sys/class/graphics/fb0/name", "msmfb\n") != 0;
+  if (default_refresh != 60 && default_refresh != 90 && default_refresh != 120) default_refresh = 120;
+  if (peak_refresh != 60 && peak_refresh != 90 && peak_refresh != 120) peak_refresh = default_refresh;
+  char fb_name[64], fb_proc[96], fb_sys[96], buf[128];
+  read_profile_token("display_fb_name", "exynos-drm", fb_name, sizeof(fb_name));
+  snprintf(fb_proc, sizeof(fb_proc), "0 %s\n", fb_name);
+  snprintf(fb_sys, sizeof(fb_sys), "%s\n", fb_name);
+  fail += overlay_text_optional("proc_fb", "/proc/fb", fb_proc) != 0;
+  fail += overlay_text_optional("fb0_name", "/sys/class/graphics/fb0/name", fb_sys) != 0;
   snprintf(buf, sizeof(buf), "%ld,%ld\n", width, height);
   fail += overlay_text_optional("fb0_virtual_size", "/sys/class/graphics/fb0/virtual_size", buf) != 0;
   fail += overlay_text_optional("fb0_bits_per_pixel", "/sys/class/graphics/fb0/bits_per_pixel", "32\n") != 0;
-  snprintf(buf, sizeof(buf), "U:%ldx%ldp-60\nU:%ldx%ldp-120\n", width, height, width, height);
+  if (peak_refresh == 90) {
+    snprintf(buf, sizeof(buf), "U:%ldx%ldp-60\nU:%ldx%ldp-90\n", width, height, width, height);
+  } else if (peak_refresh == 60) {
+    snprintf(buf, sizeof(buf), "U:%ldx%ldp-60\n", width, height);
+  } else {
+    snprintf(buf, sizeof(buf), "U:%ldx%ldp-60\nU:%ldx%ldp-120\n", width, height, width, height);
+  }
   fail += overlay_text_optional("fb0_modes", "/sys/class/graphics/fb0/modes", buf) != 0;
   long_line(buf, sizeof(buf), default_refresh);
   fail += overlay_text_optional("fb0_refresh_rate", "/sys/class/graphics/fb0/refresh_rate", buf) != 0;
@@ -1591,7 +1834,8 @@ static int apply(void) {
   } else if (errno != EEXIST) {
     return 2;
   }
-  if (write_text(PROFILE_DIR "/display_refresh_hz", xenoid_refresh_hz() == 60 ? "60\n" : "120\n")) {
+  int hz = xenoid_refresh_hz();
+  if (write_text(PROFILE_DIR "/display_refresh_hz", hz == 60 ? "60\n" : (hz == 90 ? "90\n" : "120\n"))) {
     printf("display_refresh_hz=fail\n");
     fail++;
   }

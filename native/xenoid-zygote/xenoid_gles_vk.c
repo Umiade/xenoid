@@ -17,14 +17,87 @@
 #include <GLES3/gl32.h>
 #include <vulkan/vulkan.h>
 
-static const char kVendor[] = "ARM";
-static const char kRenderer[] = "Mali-G78";
-static const char kGlVersion[] = "OpenGL ES 3.2 v1.r32p1-01eac0.c6926092e54f8a1b7d3c2e10";
-static const char kGlVersion31[] = "OpenGL ES 3.1 v1.r32p1-01eac0.c6926092e54f8a1b7d3c2e10";
-static const char kGlslVersion[] = "OpenGL ES GLSL ES 3.20";
-static const char kGlslVersion31[] = "OpenGL ES GLSL ES 3.10";
-static const char kVkDriverName[] = "ARM Mali-G78";
-static const char kVkDriverInfo[] = "Mali-G78 r32p1-01eac0 Android 13 Raven";
+struct xenoid_gpu_profile {
+  char vendor[64];
+  char renderer[128];
+  char gl_version[128];
+  char gl_version31[128];
+  char glsl_version[64];
+  char glsl_version31[64];
+  char vk_driver_name[128];
+  char vk_driver_info[128];
+  uint32_t vk_vendor_id;
+  uint32_t vk_device_id;
+  uint32_t vk_driver_id;
+  uint32_t vk_driver_version;
+};
+
+/* Static defaults match Pixel 6 Pro (raven / Mali-G78). In production,
+   xenoid_gpu_profile_ctor() loads archetype overrides once while running as
+   uid=0 inside Zygote so forked app / isolated_app processes inherit them via
+   CoW memory without ever touching BPF-hidden /data/local/tmp/xenoid-* paths. */
+static struct xenoid_gpu_profile g_gpu = {
+  "ARM",
+  "Mali-G78",
+  "OpenGL ES 3.2 v1.r32p1-01eac0.c6926092e54f8a1b7d3c2e10",
+  "OpenGL ES 3.1 v1.r32p1-01eac0.c6926092e54f8a1b7d3c2e10",
+  "OpenGL ES GLSL ES 3.20",
+  "OpenGL ES GLSL ES 3.10",
+  "ARM Mali-G78",
+  "Mali-G78 r32p1-01eac0 Android 13 Raven",
+  0x13B5u,
+  0x90910010u,
+  (uint32_t)VK_DRIVER_ID_ARM_PROPRIETARY,
+  VK_MAKE_VERSION(32, 1, 0),
+};
+
+#ifndef XENOID_GRAPHICS_TEST
+static void load_gpu_field(const char *leaf, char *dst, size_t dst_size) {
+  char path[256];
+  int written = snprintf(path, sizeof(path), "/data/local/tmp/xenoid-profile/%s", leaf);
+  if (written <= 0 || (size_t)written >= sizeof(path)) return;
+  FILE *f = fopen(path, "re");
+  if (!f) return;
+  char buf[192];
+  if (fgets(buf, sizeof(buf), f)) {
+    buf[strcspn(buf, "\r\n")] = '\0';
+    if (buf[0]) snprintf(dst, dst_size, "%s", buf);
+  }
+  fclose(f);
+}
+
+static int load_gpu_u32(const char *leaf, uint32_t *out) {
+  char buf[64];
+  buf[0] = '\0';
+  load_gpu_field(leaf, buf, sizeof(buf));
+  if (!buf[0]) return 0;
+  char *end = NULL;
+  unsigned long v = strtoul(buf, &end, 0);
+  if (!end || *end != '\0') return 0;
+  *out = (uint32_t)v;
+  return 1;
+}
+
+__attribute__((constructor)) static void xenoid_gpu_profile_ctor(void) {
+  if (getuid() != 0) return;
+  load_gpu_field("gpu_vendor", g_gpu.vendor, sizeof(g_gpu.vendor));
+  load_gpu_field("gpu_renderer", g_gpu.renderer, sizeof(g_gpu.renderer));
+  load_gpu_field("gpu_glVersion", g_gpu.gl_version, sizeof(g_gpu.gl_version));
+  load_gpu_field("gpu_glVersion31", g_gpu.gl_version31, sizeof(g_gpu.gl_version31));
+  load_gpu_field("gpu_glslVersion", g_gpu.glsl_version, sizeof(g_gpu.glsl_version));
+  load_gpu_field("gpu_glslVersion31", g_gpu.glsl_version31, sizeof(g_gpu.glsl_version31));
+  load_gpu_field("gpu_vkDriverName", g_gpu.vk_driver_name, sizeof(g_gpu.vk_driver_name));
+  load_gpu_field("gpu_vkDriverInfo", g_gpu.vk_driver_info, sizeof(g_gpu.vk_driver_info));
+  (void)load_gpu_u32("gpu_vkVendorId", &g_gpu.vk_vendor_id);
+  (void)load_gpu_u32("gpu_vkDeviceId", &g_gpu.vk_device_id);
+  (void)load_gpu_u32("gpu_vkDriverId", &g_gpu.vk_driver_id);
+  uint32_t maj = 0, min = 0;
+  if (load_gpu_u32("gpu_vkDriverVersionMajor", &maj) &&
+      load_gpu_u32("gpu_vkDriverVersionMinor", &min)) {
+    g_gpu.vk_driver_version = VK_MAKE_VERSION(maj, min, 0);
+  }
+}
+#endif
 
 #ifdef XENOID_GRAPHICS_TEST
 #define XENOID_PUBLIC_DLSYM xenoid_test_dlsym
@@ -68,9 +141,13 @@ static EGLContext (*real_egl_current)(void);
 static __eglMustCastToProperFunctionPointerType (*real_egl_proc)(const char *);
 static void (*real_vk_props)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
 static void (*real_vk_props2)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
+static VkResult (*real_vk_dev_exts)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
 static PFN_vkVoidFunction (*real_vk_instance_proc)(VkInstance, const char *);
 static void (*real_vk_destroy)(VkInstance, const VkAllocationCallbacks *);
 static PFN_vkVoidFunction real_vk_global_proc;
+#ifndef XENOID_GRAPHICS_TEST
+static int (*real_prop_get_raw)(const char *, char *);
+#endif
 
 static void *next_symbol(void *handle, const char *name) {
 #ifdef XENOID_GRAPHICS_TEST
@@ -99,7 +176,9 @@ static int caller_is_platform_graphics(const void *addr) {
       || !strncmp(p, "/vendor/lib64/hw/vulkan.", 24)
       || !strncmp(p, "/vendor/lib/hw/vulkan.", 22)
       || !strcmp(p, "/system/lib64/libhwui.so")
-      || !strcmp(p, "/system/lib/libhwui.so");
+      || !strcmp(p, "/system/lib/libhwui.so")
+      || !strcmp(p, "/system/lib64/libvulkan.so")
+      || !strcmp(p, "/system/lib/libvulkan.so");
 #endif
 }
 
@@ -120,8 +199,12 @@ static void resolve_graphics(void) {
   real_vk_instance_proc = (PFN_vkVoidFunction (*)(VkInstance, const char *))next_symbol(RTLD_NEXT, "vkGetInstanceProcAddr");
   real_vk_props = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties *))next_symbol(RTLD_NEXT, "vkGetPhysicalDeviceProperties");
   real_vk_props2 = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *))next_symbol(RTLD_NEXT, "vkGetPhysicalDeviceProperties2");
+  real_vk_dev_exts = (VkResult (*)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *))next_symbol(RTLD_NEXT, "vkEnumerateDeviceExtensionProperties");
   real_vk_destroy = (void (*)(VkInstance, const VkAllocationCallbacks *))next_symbol(RTLD_NEXT, "vkDestroyInstance");
-  if (!real_vk_instance_proc || !real_vk_props || !real_vk_props2 || !real_vk_destroy) {
+#ifndef XENOID_GRAPHICS_TEST
+  real_prop_get_raw = (int (*)(const char *, char *))next_symbol(RTLD_NEXT, "__system_property_get");
+#endif
+  if (!real_vk_instance_proc || !real_vk_props || !real_vk_props2 || !real_vk_dev_exts || !real_vk_destroy) {
     void *loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (loader) {
       if (!real_vk_instance_proc)
@@ -130,6 +213,8 @@ static void resolve_graphics(void) {
         real_vk_props = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties *))next_symbol(loader, "vkGetPhysicalDeviceProperties");
       if (!real_vk_props2)
         real_vk_props2 = (void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *))next_symbol(loader, "vkGetPhysicalDeviceProperties2");
+      if (!real_vk_dev_exts)
+        real_vk_dev_exts = (VkResult (*)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *))next_symbol(loader, "vkEnumerateDeviceExtensionProperties");
       if (!real_vk_destroy)
         real_vk_destroy = (void (*)(VkInstance, const VkAllocationCallbacks *))next_symbol(loader, "vkDestroyInstance");
     }
@@ -146,7 +231,9 @@ static void copy_text(char *target, size_t size, const char *source) {
 }
 static int hidden_graphics_token(const char *token) {
   return token && (strcasestr(token, "SwiftShader") || strcasestr(token, "google")
-      || strcasestr(token, "emulator") || strcasestr(token, "android_goldfish"));
+      || strcasestr(token, "emulator") || strcasestr(token, "android_goldfish")
+      || strcasestr(token, "angle") || strcasestr(token, "mesa")
+      || strcasestr(token, "llvmpipe") || strcasestr(token, "lavapipe"));
 }
 
 static const char *filtered_extensions(const char *actual, char *output, size_t capacity) {
@@ -196,19 +283,19 @@ const GLubyte *glGetString(GLenum name) {
       name != GL_SHADING_LANGUAGE_VERSION && name != GL_EXTENSIONS)
     return actual;
   if (!spoof_for_caller(caller)) return actual;
-  if (name == GL_VENDOR) return (const GLubyte *)kVendor;
-  if (name == GL_RENDERER) return (const GLubyte *)kRenderer;
+  if (name == GL_VENDOR) return (const GLubyte *)g_gpu.vendor;
+  if (name == GL_RENDERER) return (const GLubyte *)g_gpu.renderer;
   if (name == GL_VERSION) {
     if (!strncmp((const char *)actual, "OpenGL ES 3.2", 13))
-      return (const GLubyte *)kGlVersion;
+      return (const GLubyte *)g_gpu.gl_version;
     if (!strncmp((const char *)actual, "OpenGL ES 3.1", 13) && software_banner((const char *)actual))
-      return (const GLubyte *)kGlVersion31;
+      return (const GLubyte *)g_gpu.gl_version31;
   }
   if (name == GL_SHADING_LANGUAGE_VERSION) {
     if (!strncmp((const char *)actual, "OpenGL ES GLSL ES 3.20", 22))
-      return (const GLubyte *)kGlslVersion;
+      return (const GLubyte *)g_gpu.glsl_version;
     if (!strncmp((const char *)actual, "OpenGL ES GLSL ES 3.10", 22) && software_banner((const char *)actual))
-      return (const GLubyte *)kGlslVersion31;
+      return (const GLubyte *)g_gpu.glsl_version31;
   }
   if (name == GL_EXTENSIONS) {
     struct graphics_ext_tls *tls = get_ext_tls();
@@ -308,7 +395,7 @@ const char *eglQueryString(EGLDisplay display, EGLint name) {
   if (!actual) return actual;
   if (name != EGL_VENDOR && name != EGL_EXTENSIONS) return actual;
   if (!spoof_for_caller(caller)) return actual;
-  if (name == EGL_VENDOR) return kVendor;
+  if (name == EGL_VENDOR) return g_gpu.vendor;
   if (name == EGL_EXTENSIONS) {
     struct graphics_ext_tls *tls = get_ext_tls();
     if (!tls) return "";
@@ -318,14 +405,59 @@ const char *eglQueryString(EGLDisplay display, EGLint name) {
   return actual;
 }
 
+static uint64_t splitmix64_step(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+static void derive_uuid16(const char *domain, const char *salt, uint8_t out[VK_UUID_SIZE]) {
+  uint64_t h1 = 0xcbf29ce484222325ULL;
+  uint64_t h2 = 0x84222325cbf29ce4ULL;
+  for (const unsigned char *p = (const unsigned char *)domain; p && *p; p++) {
+    h1 = (h1 ^ *p) * 0x100000001b3ULL;
+    h2 = (h2 ^ (uint64_t)(*p + 31u)) * 0x100000001b3ULL;
+  }
+  h1 ^= 0xffULL; h2 ^= 0x55ULL;
+  for (const unsigned char *p = (const unsigned char *)salt; p && *p; p++) {
+    h1 = (h1 ^ *p) * 0x100000001b3ULL;
+    h2 = (h2 ^ (uint64_t)(*p + 17u)) * 0x100000001b3ULL;
+  }
+  uint64_t lo = splitmix64_step(h1 ^ (uint64_t)g_gpu.vk_device_id);
+  uint64_t hi = splitmix64_step(h2 ^ ((uint64_t)g_gpu.vk_driver_version << 16));
+  for (int i = 0; i < 8; i++) {
+    out[i] = (uint8_t)((lo >> (i * 8)) & 0xffu);
+    out[8 + i] = (uint8_t)((hi >> (i * 8)) & 0xffu);
+  }
+  out[6] = (uint8_t)((out[6] & 0x0fu) | 0x40u);
+  out[8] = (uint8_t)((out[8] & 0x3fu) | 0x80u);
+}
+
+static void read_instance_device_seed(char *out, size_t out_size) {
+#ifndef XENOID_GRAPHICS_TEST
+  if (real_prop_get_raw) {
+    char raw[92];
+    raw[0] = '\0';
+    int n = real_prop_get_raw("persist.xenoid.drm.id", raw);
+    if (n > 0 && raw[0]) {
+      snprintf(out, out_size, "%s", raw);
+      return;
+    }
+  }
+#endif
+  snprintf(out, out_size, "xenoid-gpu-%08x-%08x", g_gpu.vk_vendor_id, g_gpu.vk_device_id);
+}
+
 static void normalize_properties(VkPhysicalDeviceProperties *properties) {
   if (!app_reader()) return;
-  properties->vendorID = 0x13B5;
-  properties->deviceID = 0x90910010;
+  properties->vendorID = g_gpu.vk_vendor_id;
+  properties->deviceID = g_gpu.vk_device_id;
   properties->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-  copy_text(properties->deviceName, sizeof(properties->deviceName), kRenderer);
-  properties->driverVersion = VK_MAKE_VERSION(32, 1, 0);
+  copy_text(properties->deviceName, sizeof(properties->deviceName), g_gpu.renderer);
+  properties->driverVersion = g_gpu.vk_driver_version;
   if (properties->apiVersion > VK_API_VERSION_1_1) properties->apiVersion = VK_API_VERSION_1_1;
+  derive_uuid16("xenoid-vk-pipeline-cache/v1", g_gpu.vk_driver_info, properties->pipelineCacheUUID);
 }
 static VkBaseOutStructure *find_chain(void *root, VkStructureType type) {
   VkBaseOutStructure *current = (VkBaseOutStructure *)root;
@@ -341,10 +473,69 @@ static void normalize_properties2(VkPhysicalDeviceProperties2 *properties) {
   VkBaseOutStructure *base = find_chain(properties, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES);
   if (base) {
     VkPhysicalDeviceDriverProperties *driver = (VkPhysicalDeviceDriverProperties *)base;
-    driver->driverID = VK_DRIVER_ID_ARM_PROPRIETARY;
-    copy_text(driver->driverName, sizeof(driver->driverName), kVkDriverName);
-    copy_text(driver->driverInfo, sizeof(driver->driverInfo), kVkDriverInfo);
+    driver->driverID = (VkDriverId)g_gpu.vk_driver_id;
+    copy_text(driver->driverName, sizeof(driver->driverName), g_gpu.vk_driver_name);
+    copy_text(driver->driverInfo, sizeof(driver->driverInfo), g_gpu.vk_driver_info);
   }
+  VkBaseOutStructure *id_base = find_chain(properties, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES);
+  if (id_base) {
+    VkPhysicalDeviceIDProperties *ids = (VkPhysicalDeviceIDProperties *)id_base;
+    char seed[96];
+    read_instance_device_seed(seed, sizeof(seed));
+    derive_uuid16("xenoid-vk-device-uuid/v1", seed, ids->deviceUUID);
+    derive_uuid16("xenoid-vk-driver-uuid/v1", g_gpu.vk_driver_info, ids->driverUUID);
+  }
+}
+
+static VkResult filter_vk_device_extensions(
+    VkResult (*fn)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *),
+    VkPhysicalDevice device, const char *layer, uint32_t *count,
+    VkExtensionProperties *props, const void *caller) {
+  if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+  if (!count || !spoof_for_caller(caller)) return fn(device, layer, count, props);
+  uint32_t total = 0;
+  VkResult qr = fn(device, layer, &total, NULL);
+  if (qr != VK_SUCCESS) return qr;
+  if (total == 0) {
+    *count = 0;
+    return VK_SUCCESS;
+  }
+  VkExtensionProperties *all = (VkExtensionProperties *)calloc(total, sizeof(*all));
+  if (!all) return fn(device, layer, count, props);
+  uint32_t fetched = total;
+  qr = fn(device, layer, &fetched, all);
+  if (qr != VK_SUCCESS && qr != VK_INCOMPLETE) {
+    free(all);
+    return qr;
+  }
+  uint32_t visible = 0;
+  if (!props) {
+    for (uint32_t i = 0; i < fetched; i++) {
+      if (!hidden_graphics_token(all[i].extensionName)) visible++;
+    }
+    *count = visible;
+    free(all);
+    return VK_SUCCESS;
+  }
+  uint32_t cap = *count;
+  uint32_t copied = 0;
+  for (uint32_t i = 0; i < fetched; i++) {
+    if (hidden_graphics_token(all[i].extensionName)) continue;
+    visible++;
+    if (copied < cap) props[copied++] = all[i];
+  }
+  *count = copied;
+  free(all);
+  return copied < visible ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VkResult vkEnumerateDeviceExtensionProperties(
+    VkPhysicalDevice device, const char *pLayerName,
+    uint32_t *pPropertyCount, VkExtensionProperties *pProperties) {
+  const void *caller = __builtin_return_address(0);
+  prepare();
+  return filter_vk_device_extensions(
+      real_vk_dev_exts, device, pLayerName, pPropertyCount, pProperties, caller);
 }
 
 void vkGetPhysicalDeviceProperties(VkPhysicalDevice device, VkPhysicalDeviceProperties *properties) {
@@ -376,6 +567,7 @@ void vkGetPhysicalDeviceProperties2(VkPhysicalDevice device, VkPhysicalDevicePro
 #define VK_KIND_PROPS 1
 #define VK_KIND_PROPS2 2
 #define VK_KIND_DESTROY 3
+#define VK_KIND_DEV_EXTS 4
 
 struct vk_props_slot {
   void (*target)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
@@ -383,6 +575,10 @@ struct vk_props_slot {
 };
 struct vk_props2_slot {
   void (*target)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *);
+  uint32_t refs;
+};
+struct vk_dev_exts_slot {
+  VkResult (*target)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
   uint32_t refs;
 };
 struct vk_destroy_slot {
@@ -397,6 +593,7 @@ struct vk_inst_binding {
 
 static struct vk_props_slot vk_props_slots[VK_PROPS_SLOTS];
 static struct vk_props2_slot vk_props2_slots[VK_PROPS_SLOTS];
+static struct vk_dev_exts_slot vk_dev_exts_slots[VK_PROPS_SLOTS];
 static struct vk_destroy_slot vk_destroy_slots[VK_DESTROY_SLOTS];
 static struct vk_inst_binding *vk_bindings;
 static size_t vk_binding_count;
@@ -415,6 +612,8 @@ static void release_instance_bindings(VkInstance instance) {
         vk_props_slots[slot].refs--;
       else if (kind == VK_KIND_PROPS2 && slot < VK_PROPS_SLOTS && vk_props2_slots[slot].refs > 0)
         vk_props2_slots[slot].refs--;
+      else if (kind == VK_KIND_DEV_EXTS && slot < VK_PROPS_SLOTS && vk_dev_exts_slots[slot].refs > 0)
+        vk_dev_exts_slots[slot].refs--;
       else if (kind == VK_KIND_DESTROY && slot < VK_DESTROY_SLOTS && vk_destroy_slots[slot].refs > 0)
         vk_destroy_slots[slot].refs--;
       vk_bindings[i] = vk_bindings[--vk_binding_count];
@@ -466,6 +665,12 @@ static int record_instance_binding_locked(VkInstance instance, uint8_t kind, uin
     void (*fn)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *) = __atomic_load_n(&vk_props2_slots[IDX].target, __ATOMIC_ACQUIRE); \
     if (fn && p) { fn(d, p); if (spoof_for_caller(caller)) normalize_properties2(p); } \
   }
+#define VK_SLOT_FN_DEV_EXTS(IDX, TAG) \
+  static VkResult vk_dev_exts_tramp_##TAG(VkPhysicalDevice d, const char *l, uint32_t *c, VkExtensionProperties *p) { \
+    const void *caller = __builtin_return_address(0); \
+    VkResult (*fn)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *) = __atomic_load_n(&vk_dev_exts_slots[IDX].target, __ATOMIC_ACQUIRE); \
+    return filter_vk_device_extensions(fn, d, l, c, p, caller); \
+  }
 #define VK_SLOT_FN_DESTROY(IDX, TAG) \
   static void vk_destroy_tramp_##TAG(VkInstance inst, const VkAllocationCallbacks *alloc) { \
     void (*fn)(VkInstance, const VkAllocationCallbacks *) = __atomic_load_n(&vk_destroy_slots[IDX].target, __ATOMIC_ACQUIRE); \
@@ -474,10 +679,12 @@ static int record_instance_binding_locked(VkInstance instance, uint8_t kind, uin
   }
 #define VK_SLOT_PTR_PROPS(IDX, TAG) vk_props_tramp_##TAG,
 #define VK_SLOT_PTR_PROPS2(IDX, TAG) vk_props2_tramp_##TAG,
+#define VK_SLOT_PTR_DEV_EXTS(IDX, TAG) vk_dev_exts_tramp_##TAG,
 #define VK_SLOT_PTR_DESTROY(IDX, TAG) vk_destroy_tramp_##TAG,
 
 VK_DO_128(VK_SLOT_FN_PROPS)
 VK_DO_128(VK_SLOT_FN_PROPS2)
+VK_DO_128(VK_SLOT_FN_DEV_EXTS)
 VK_DO_8(VK_SLOT_FN_DESTROY)
 
 static void (*const vk_props_tramps[VK_PROPS_SLOTS])(VkPhysicalDevice, VkPhysicalDeviceProperties *) = {
@@ -486,14 +693,19 @@ static void (*const vk_props_tramps[VK_PROPS_SLOTS])(VkPhysicalDevice, VkPhysica
 static void (*const vk_props2_tramps[VK_PROPS_SLOTS])(VkPhysicalDevice, VkPhysicalDeviceProperties2 *) = {
   VK_DO_128(VK_SLOT_PTR_PROPS2)
 };
+static VkResult (*const vk_dev_exts_tramps[VK_PROPS_SLOTS])(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *) = {
+  VK_DO_128(VK_SLOT_PTR_DEV_EXTS)
+};
 static void (*const vk_destroy_tramps[VK_DESTROY_SLOTS])(VkInstance, const VkAllocationCallbacks *) = {
   VK_DO_8(VK_SLOT_PTR_DESTROY)
 };
 
 #undef VK_SLOT_PTR_DESTROY
+#undef VK_SLOT_PTR_DEV_EXTS
 #undef VK_SLOT_PTR_PROPS2
 #undef VK_SLOT_PTR_PROPS
 #undef VK_SLOT_FN_DESTROY
+#undef VK_SLOT_FN_DEV_EXTS
 #undef VK_SLOT_FN_PROPS2
 #undef VK_SLOT_FN_PROPS
 #undef VK_DO_8
@@ -552,6 +764,27 @@ static PFN_vkVoidFunction wrap_vk_props2_slot(VkInstance instance, PFN_vkVoidFun
   return (PFN_vkVoidFunction)vk_props2_tramps[slot];
 }
 
+static PFN_vkVoidFunction wrap_vk_dev_exts_slot(VkInstance instance, PFN_vkVoidFunction real) {
+  VkResult (*target)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *) =
+      (VkResult (*)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *))real;
+  pthread_mutex_lock(&vk_slot_lock);
+  int slot = -1;
+  int free_empty = -1;
+  int free_zero = -1;
+  for (int i = 0; i < VK_PROPS_SLOTS; i++) {
+    if (vk_dev_exts_slots[i].target == target) { slot = i; break; }
+    if (!vk_dev_exts_slots[i].target && free_empty < 0) free_empty = i;
+    if (vk_dev_exts_slots[i].refs == 0 && free_zero < 0) free_zero = i;
+  }
+  if (slot < 0) slot = free_empty >= 0 ? free_empty : free_zero;
+  if (slot < 0) { pthread_mutex_unlock(&vk_slot_lock); return real; }
+  __atomic_store_n(&vk_dev_exts_slots[slot].target, target, __ATOMIC_RELEASE);
+  int added = record_instance_binding_locked(instance, VK_KIND_DEV_EXTS, (uint16_t)slot);
+  if (added > 0) vk_dev_exts_slots[slot].refs++;
+  pthread_mutex_unlock(&vk_slot_lock);
+  return (PFN_vkVoidFunction)vk_dev_exts_tramps[slot];
+}
+
 static PFN_vkVoidFunction wrap_vk_destroy_slot(VkInstance instance, PFN_vkVoidFunction real) {
   if (real == (PFN_vkVoidFunction)real_vk_destroy) return (PFN_vkVoidFunction)vkDestroyInstance;
   void (*target)(VkInstance, const VkAllocationCallbacks *) =
@@ -588,6 +821,11 @@ static PFN_vkVoidFunction wrap_vk_proc(VkInstance instance, const char *name, PF
   }
   if (!strcmp(name, "vkGetPhysicalDeviceProperties2KHR")) {
     return wrap_vk_props2_slot(instance, real);
+  }
+  if (!strcmp(name, "vkEnumerateDeviceExtensionProperties")) {
+    if (real == (PFN_vkVoidFunction)real_vk_dev_exts)
+      return (PFN_vkVoidFunction)vkEnumerateDeviceExtensionProperties;
+    return wrap_vk_dev_exts_slot(instance, real);
   }
   if (!strcmp(name, "vkDestroyInstance")) {
     return wrap_vk_destroy_slot(instance, real);
@@ -632,6 +870,7 @@ static int is_graphics_symbol(const char *name) {
       || !strcmp(name, "vkGetInstanceProcAddr")
       || !strcmp(name, "vkGetPhysicalDeviceProperties")
       || !strcmp(name, "vkGetPhysicalDeviceProperties2")
+      || !strcmp(name, "vkEnumerateDeviceExtensionProperties")
       || !strcmp(name, "vkDestroyInstance");
 }
 

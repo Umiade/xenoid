@@ -209,8 +209,7 @@ static inline void xenoid_update_memory_sample(
     unsigned long long swap_bytes)
 {
     struct xenoid_memory_sample *sample = &history->sample;
-    unsigned long long model_pages = xenoid_min_ull(
-        total_pages, XENOID_MEMORY_TOTAL_BYTES / XENOID_MEMORY_PAGE_BYTES);
+    unsigned long long model_pages = total_pages;
     unsigned long long low = (model_pages * 29 + 119) / 120;
     unsigned long long high = model_pages * 44 / 120;
     unsigned long long available_low = (model_pages * 58 + 119) / 120;

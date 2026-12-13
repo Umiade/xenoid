@@ -184,7 +184,7 @@ public class DeviceProfileManagerTest {
             {"densityDpi", 50},
             {"physicalPpi", "512ppi"},
             {"defaultRefreshRateHz", "120hz"},
-            {"defaultRefreshRateHz", 90},
+            {"defaultRefreshRateHz", 75},
             {"peakRefreshRateHz", 60},
         };
         for (Object[] tc : badDisplayCases) {
