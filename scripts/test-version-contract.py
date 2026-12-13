@@ -103,7 +103,7 @@ def remote_service_version_sourced() -> None:
 
 @contract_case("release_label_must_match_package")
 def release_label_must_match_package() -> None:
-    parsed = build_parser().parse_args(["package-release"])
+    parsed = build_parser().parse_args(["maint", "package-release"])
     require(
         parsed.version == __version__,
         "package-release default drifted from package version",

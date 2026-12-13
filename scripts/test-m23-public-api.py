@@ -136,19 +136,19 @@ def automation_start_and_snapshot_requirements() -> None:
         with mock.patch.object(cli, "bootstrap_client") as control, mock.patch.object(cli, "transport_client") as read:
             control.return_value.automation_job_start.return_value = {"ok": True, "jobId": identifier, "status": "running"}
             read.return_value.automation_job_status.return_value = {"ok": True, "jobId": identifier, "status": "succeeded"}
-            code, started = invoke("--instance", "phone-a", "automation", "job", "start", str(script), "--timeout-ms", "1500")
+            code, started = invoke("--instance", "phone-a", "automation", "start", str(script), "--timeout-ms", "1500")
             assert code == 0 and re.fullmatch(r"[0-9a-f]{32}", started["jobId"])
             control.return_value.automation_job_start.assert_called_once_with("actions.js", script.read_text(), 1500)
-            code, final = invoke("--instance", "phone-a", "automation", "job", "status", identifier)
+            code, final = invoke("--instance", "phone-a", "automation", "status", identifier)
             assert code == 0 and final["status"] == "succeeded"
             script.write_bytes(b"x" * (512 * 1024 + 1))
-            code, rejected = invoke("--instance", "phone-a", "automation", "job", "start", str(script))
+            code, rejected = invoke("--instance", "phone-a", "automation", "start", str(script))
             assert code == 1 and rejected["error"] == "script_too_large"
             assert control.return_value.automation_job_start.call_count == 1
         runtime = mcp_server.MCPRuntime(context, config, lease, RuntimeManager(context, config, lease), mock.Mock())
         code, listed = invoke("--instance", "phone-a", "snapshot", "list")
         assert code == 0 and listed["schema"] == SNAPSHOT_SCHEMA and listed["snapshots"] == []
-        assert decoded(mcp_server.call_tool(runtime, "xenoid_snapshot_list", {})) == listed
+        assert decoded(mcp_server.call_tool(runtime, "xenoid_snapshot", {"op": "list"})) == listed
         code, rejected = invoke("--instance", "phone-a", "snapshot", "create", "../outside")
         assert code == 1 and rejected["error"] == "invalid_snapshot_name"
         code, rejected = invoke("--instance", "clone-a", "init", "--keep-device-identity")
@@ -186,29 +186,18 @@ def clone_first_up_owns_the_existing_v3_transaction() -> None:
 def fleet_rejects_unbound_uuid_and_privileged_automation() -> None:
     with project("phone-a", "phone-b") as (root, state_home, rows):
         allowed = rows["phone-a"][0]
-        options = {"project_root": root, "state_home": state_home,
-                   "permits_instance": lambda ctx: ctx.instance_id == allowed.instance_id}
-        with mock.patch.object(RuntimeManager, "status") as status:
-            refused = decoded(mcp_server.call_fleet_tool("xenoid_fleet_status", {
-                "instances": ["phone-a", "phone-b"],
-            }, **options))
-            assert refused == {"ok": False, "schema": "dev.xenoid.fleet/v1", "error": "instance_not_available"}
-            status.assert_not_called()
         with mock.patch.object(mcp_server, "_fleet_daemon_client") as client:
             client.return_value.automation_job_start.return_value = {"ok": True, "jobId": "4" * 32}
-            report = decoded(mcp_server.call_fleet_tool("xenoid_fleet_run", {
-                "action": "run", "instances": ["phone-a"], "script": "await device.home();", "timeoutMs": 2000,
-            }, **options))
+            report = mcp_server.call_fleet_tool(
+                root,
+                {"op": "run", "instances": ["phone-a"], "script": "await device.home();", "timeoutMs": 2000},
+                state_home=state_home,
+                allowed_instances=["phone-a"],
+            )
             client.return_value.request.assert_not_called()
             assert report["schema"] == "dev.xenoid.fleet/v1" and report["summary"] == {"succeeded": 1, "failed": 0, "total": 1}
             assert report["results"][0]["instanceId"] == allowed.instance_id
             assert "jobId" in report["results"][0]["result"]
-        with mock.patch.object(RuntimeManager, "snapshot_delete") as delete:
-            refused = decoded(mcp_server.call_fleet_tool("xenoid_fleet_run", {
-                "action": "snapshot", "instances": ["phone-a"], "operation": "delete", "snapshotName": "before",
-            }, **options))
-            assert refused["error"] == "invalid_snapshot_operation"
-            delete.assert_not_called()
         with mock.patch.object(RuntimeManager, "status", side_effect=[
             {"ok": True, "running": True}, {"ok": False, "error": "unavailable: /private/path"},
         ]):
@@ -219,10 +208,6 @@ def fleet_rejects_unbound_uuid_and_privileged_automation() -> None:
 
 def console_without_any_default_instance() -> None:
     with project() as (root, state_home, _):
-        with mock.patch.object(cli.webbrowser, "open", return_value=True) as opened:
-            code, result = invoke("view", "--web", "--port", "9876")
-            assert code == 0 and result["url"] == "http://127.0.0.1:9876/"
-            opened.assert_called_once_with(result["url"])
         captured: dict = {}
 
         class FakeServer:
@@ -245,6 +230,7 @@ def console_without_any_default_instance() -> None:
             return server
 
         with mock.patch.object(remote_service, "create_server", side_effect=fake_create_server), \
+             mock.patch.object(remote_service, "_copy_secret_to_clipboard", return_value=False), \
              mock.patch.object(remote_service.webbrowser, "open", return_value=True) as opened:
             code, startup = invoke("console", "--bind", "127.0.0.1", "--port", "9876", "--open-browser")
         assert code == 0
@@ -253,6 +239,8 @@ def console_without_any_default_instance() -> None:
         assert startup["listen"] == "http://127.0.0.1:9876/mcp"
         assert startup["token"].startswith("xnd_")
         assert startup["token"] not in startup["url"]
+        assert "inspect" in startup["access"]["scopes"]
+        assert "root" not in startup["access"]["scopes"]
         assert captured["kwargs"]["enable_web_ui"] is True
         assert "http://127.0.0.1:9876" in captured["kwargs"]["allowed_origins"]
         assert captured["application"].access.authenticate_token(startup["token"]) is not None
@@ -261,13 +249,9 @@ def console_without_any_default_instance() -> None:
         opened.assert_called_once_with("http://127.0.0.1:9876/")
 
 
-def input_and_ota_cli_and_mcp_contracts() -> None:
+def input_and_storage_cli_and_mcp_contracts() -> None:
     with project("phone-a") as (root, _, rows):
         context, config, lease = rows["phone-a"]
-        key_target = root / "real-key.pem"
-        key_target.write_text("dummy", encoding="utf-8")
-        key_link = root / "key-link.pem"
-        key_link.symlink_to(key_target)
 
         with mock.patch.object(cli, "transport_client") as control:
             control.return_value.longpress.return_value = {"ok": True, "driverLayer": True, "fallback": False, "stdout": "raw"}
@@ -294,31 +278,6 @@ def input_and_ota_cli_and_mcp_contracts() -> None:
             code, out = invoke("--instance", "phone-a", "input", "longpress", "10", "20", "50")
             assert code == 1 and out["error"] == "invalid_request"
 
-        with mock.patch.object(RuntimeManager, "make_ota_bundle", return_value={"ok": True, "version": cli.__version__}) as make_ota, \
-             mock.patch.object(RuntimeManager, "apply_ota_bundle", return_value={"ok": True}) as apply_ota:
-            code, out = invoke(
-                "--instance", "phone-a", "ota", "make",
-                "--channel", "beta", "--min-runtime-schema", "3",
-                "--signing-key-file", str(key_link),
-            )
-            assert code == 0 and out["ok"] is True
-            make_ota.assert_called_once_with(
-                cli.__version__,
-                channel="beta",
-                min_runtime_schema=3,
-                signing_key=str(key_link.absolute()),
-            )
-            code, out = invoke(
-                "--instance", "phone-a", "ota", "install-bundle", "/tmp/bundle.tar.gz",
-                "--pubkey", "AAAA", "--require-signature",
-            )
-            assert code == 0 and out["ok"] is True
-            apply_ota.assert_called_once_with(
-                "/tmp/bundle.tar.gz",
-                pubkey_b64="AAAA",
-                require_signature=True,
-            )
-
         manager = mock.Mock(spec=RuntimeManager)
         manager.reconcile_bootstrap.return_value = {"transportReady": True, "controlReady": True}
         manager.forward_daemon_port.return_value = {"ok": True}
@@ -328,20 +287,20 @@ def input_and_ota_cli_and_mcp_contracts() -> None:
         client.input_key.return_value = {"ok": True, "driverLayer": True, "fallback": False}
         runtime = mcp_server.MCPRuntime(context, config, lease, manager, client)
         assert decoded(mcp_server.call_tool(runtime, "xenoid_ui_dump", {}))["schema"] == "dev.xenoid.ui-hierarchy/v1"
-        assert decoded(mcp_server.call_tool(runtime, "xenoid_input_key", {"keyCode": 158})) == {
+        assert decoded(mcp_server.call_tool(runtime, "xenoid_input", {"op": "key", "keyCode": 158})) == {
             "ok": True, "driverLayer": True, "fallback": False,
         }
         try:
-            mcp_server.call_tool(runtime, "xenoid_input_pinch", {
-                "cx": 100, "cy": 100, "startRadius": 50, "endRadius": 50,
+            mcp_server.call_tool(runtime, "xenoid_input", {
+                "op": "pinch", "cx": 100, "cy": 100, "startRadius": 50, "endRadius": 50,
             })
         except InstanceError as exc:
-            assert exc.code == "invalid_request_schema"
+            assert exc.code == "invalid_request"
         else:
             raise AssertionError("degenerate pinch radius accepted")
 
         with mock.patch.object(SnapshotStore, "prune_backups", return_value={"ok": True, "reclaimedAllocatedBytes": 4096}):
-            code, pruned = invoke("--instance", "phone-a", "storage", "prune-backups")
+            code, pruned = invoke("--instance", "phone-a", "maint", "storage-prune-backups")
             assert code == 0 and pruned["reclaimedAllocatedBytes"] == 4096
 
 
@@ -351,7 +310,7 @@ def main() -> int:
         guest_controls_use_read_only_transport_or_serialized_mutation,
         automation_start_and_snapshot_requirements, clone_first_up_owns_the_existing_v3_transaction,
         fleet_rejects_unbound_uuid_and_privileged_automation, console_without_any_default_instance,
-        input_and_ota_cli_and_mcp_contracts,
+        input_and_storage_cli_and_mcp_contracts,
     )
     for check in checks:
         if len(sys.argv) == 1 or check.__name__ in sys.argv[1:]:

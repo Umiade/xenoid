@@ -209,8 +209,8 @@ xenoid_a proxy status --check >/dev/null 2>&1 || log "proxy check on $INSTANCE_A
 xenoid_b proxy status --check >/dev/null 2>&1 || log "proxy check on $INSTANCE_B returned non-zero (may be off)"
 
 log "verifying both instances share one exact protection deployment"
-xenoid_a ebpf status > "$TMP/a-protection.json" || fail "$INSTANCE_A protection status failed"
-xenoid_b ebpf status > "$TMP/b-protection.json" || fail "$INSTANCE_B protection status failed"
+xenoid_a maint ebpf status > "$TMP/a-protection.json" || fail "$INSTANCE_A protection status failed"
+xenoid_b maint ebpf status > "$TMP/b-protection.json" || fail "$INSTANCE_B protection status failed"
 read -r A_ENGINE A_PROTECTION <<< "$(python3 - "$TMP/a-protection.json" <<'PY'
 import json,sys
 v=json.load(open(sys.argv[1], encoding="utf-8"))
@@ -245,7 +245,7 @@ fi
 log "stopping $INSTANCE_A and verifying $INSTANCE_B remains ready"
 xenoid_a stop >/dev/null 2>&1 || fail "stop $INSTANCE_A failed"
 xenoid_b status >/dev/null 2>&1 || fail "$INSTANCE_B not running after stopping $INSTANCE_A"
-xenoid_b ebpf smoke >/dev/null 2>&1 || fail "$INSTANCE_B app/isolated protection failed after stopping $INSTANCE_A"
+xenoid_b maint ebpf smoke >/dev/null 2>&1 || fail "$INSTANCE_B app/isolated protection failed after stopping $INSTANCE_A"
 
 log "restarting $INSTANCE_A and verifying data"
 xenoid_a up --skip-build >/dev/null 2>&1 || fail "up $INSTANCE_A failed"
@@ -257,8 +257,8 @@ fi
 
 log "stopping $INSTANCE_B and verifying $INSTANCE_A remains protected"
 xenoid_b stop >/dev/null 2>&1 || fail "stop $INSTANCE_B failed"
-xenoid_a ebpf smoke >/dev/null 2>&1 || fail "$INSTANCE_A app/isolated protection failed after stopping $INSTANCE_B"
-xenoid_a ebpf status > "$TMP/a-protection-after.json" || fail "shared protection disappeared"
+xenoid_a maint ebpf smoke >/dev/null 2>&1 || fail "$INSTANCE_A app/isolated protection failed after stopping $INSTANCE_B"
+xenoid_a maint ebpf status > "$TMP/a-protection-after.json" || fail "shared protection disappeared"
 python3 - "$TMP/a-protection-after.json" "$A_ENGINE" "$A_PROTECTION" <<'PY' || fail "shared protection identity changed"
 import json,sys
 v=json.load(open(sys.argv[1], encoding="utf-8"))

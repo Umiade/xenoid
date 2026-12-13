@@ -241,7 +241,7 @@ public class DaemonHttpServerTest {
         try (Fixture fixture = new Fixture(router)) {
             CompletionService<Reply> replies = new ExecutorCompletionService<>(workers);
             String[] paths = {"/camera/source", "/camera/self-test/start", "/keybox/source",
-                    "/automation/run", "/keybox/status"};
+                    "/app/install", "/keybox/status"};
             for (int index = 0; index < 13; index++) {
                 final String path = paths[index % paths.length];
                 replies.submit(() -> fixture.request("POST", path, "/keybox/status".equals(path) ? "" : "{}"));

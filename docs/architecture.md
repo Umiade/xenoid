@@ -107,11 +107,11 @@ call `xenoid_up` when full convergence is required. Network results pass through
 a redaction boundary before serialization, and the remote catalog excludes
 unrestricted host inputs even when equivalent trusted-local CLI/MCP tools exist.
 
-The HTTP adapter is stateless MCP 2026-07-28 at one `/mcp` POST endpoint. Its
-outer trust boundary requires a bearer grant, exact Host/Origin policy, bounded
-body/concurrency/rate and connection limits, short TLS/header deadlines, closed
-HTTP connections, absolute external-command budgets, and matching
-protocol/method/name/instance headers.
+The HTTP adapter is standard MCP Streamable HTTP (`2025-06-18` / `2025-03-26`)
+at `/mcp`. Its outer trust boundary requires a bearer grant, exact Host/Origin
+policy, bounded body/concurrency/rate and connection limits, short TLS/header
+deadlines, absolute external-command budgets, and dynamic per-scope tool and
+operation pruning.
 Non-loopback listeners require TLS by default. An explicit test-only insecure
 HTTP opt-in retains authentication and Host/Origin guards but cannot provide
 transport confidentiality. See

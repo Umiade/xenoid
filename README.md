@@ -19,13 +19,13 @@ A successful `up` means the runtime, daemon, device profile, protection, storage
 - Coherent Pixel 6 Pro (`raven`) identity across framework, property, HAL, procfs, sysfs, filesystem, cellular, and raw-syscall surfaces.
 - Configurable guest/DRM graphics, CPU/memory/PID limits, and app-scoped Mali-G78 GLES/Vulkan query identity.
 - Dynamic Tensor telemetry, touch-coupled IMU, audio/GNSS/fingerprint HALs, and Camera2 autofocus/LIMITED support.
-- On-device H.264/Opus streaming with an authenticated zero-dependency Web Console, low-latency input, and selector automation.
-- Crash-safe data snapshots/clones, transactional signed OTA, and bounded multi-instance fleet orchestration.
-- App/logcat/JDWP debugging, host network conditioning, CI instrumentation, zero-footprint PCAP, reversible system CA, and opt-in Frida sessions with verified cleanup.
+- On-device H.264/Opus streaming with the authenticated zero-dependency **Xenoid Workbench**, low-latency input, and selector automation without a persistent `AccessibilityService`.
+- Crash-safe data & identity snapshots, single-command instance cloning, and bounded multi-instance fleet orchestration.
+- App/logcat/JDWP debugging, host network conditioning, zero-footprint PCAP, reversible system CA overlay, and opt-in Frida sessions with verified cleanup.
 - Independent country, locale, timezone, SIM, carrier, APN, and LTE-cell profiles.
 - Fail-closed global proxying for SOCKS5, HTTP(S), Clash, URI lists, and subscriptions.
-- Token-gated root operations without an application-visible `su` path.
-- KeyMint/keybox, camera media injection, sensor, radio, input, application, automation, OTA, Frida, and MCP controls.
+- Token-gated root operations without an application-visible `su` path and zero in-guest settings UI.
+- Standard MCP (stdio + Streamable HTTP `2025-06-18` / `2025-03-26`) with a compact 24+1 domain tool catalog for AI agents and automation.
 - Engine-scoped kmod/eBPF protection shared safely across multiple instances.
 - Image-bound composite microG runtime enabled by default for new instances.
 
@@ -51,26 +51,16 @@ Xenoid supports one production architecture: an ARM64 host running Android 13 `6
 
 ## Quick Start
 
-### macOS
+`./xenoid init` auto-detects macOS (`colima-docker`) vs Linux ARM64 (`linux-docker`), and `./xenoid setup` installs runtime dependencies with live terminal progress (pass `--with-build-tools` when compiling from source):
 
 ```bash
-./xenoid install-runtime
-./xenoid init --config examples/config-macos-colima.json
-```
-
-### Linux ARM64
-
-```bash
-sudo ./scripts/setup-linux-binderfs.sh
-./xenoid init --config examples/config-linux-arm.json
-```
-
-New instances enable Google services by default. The first `up` downloads the exact pinned third-party assets over HTTPS, verifies all release, hash, certificate, package, signer, SDK, and ABI contracts, and keeps the bytes only in ignored `.xenoid/` state:
-
-```bash
+./xenoid setup
+./xenoid init --country US
 ./xenoid up
-./xenoid view
+./xenoid console
 ```
+
+Interactive terminals display compact human-readable tables, status cards, and live phase progress; pipes, CI scripts, and `--json` always emit canonical machine-readable JSON.
 
 Run `init` once per instance. Later calls to `up` reuse healthy artifacts, images, storage, and containers.
 
@@ -98,11 +88,11 @@ This section covers the everyday subset. The [command reference](docs/commands.m
 
 ```bash
 ./xenoid instance list
-./xenoid --instance phone-a init --config examples/config-macos-colima.json --no-google-services
+./xenoid instance create phone-a --country US --no-google-services
+./xenoid instance clone phone-a phone-b --snapshot clean-baseline
 ./xenoid --instance phone-a up
-./xenoid --instance phone-a status
-./xenoid --instance phone-a delete --dry-run
-./xenoid --instance phone-a delete
+./xenoid instance delete phone-a --dry-run
+./xenoid instance delete phone-a
 ```
 
 Without `--instance`, Xenoid selects `default`. `delete` irreversibly
@@ -134,29 +124,28 @@ deleting.
 ./xenoid proxy off
 
 chmod 600 /path/to/proxy-source
-./xenoid proxy import /path/to/proxy-source
+./xenoid proxy set /path/to/proxy-source --no-ipv6
 ```
 
 Secrets do not belong in command arguments. Proxy failure retains quarantine instead of silently exposing direct egress.
 
-### Web Console, Snapshots, Fleet, and Debugging
+### Xenoid Workbench, Snapshots, Fleet, and Debugging
 
 ```bash
-# Built-in zero-dependency Web Console (fleet matrix wall + 60fps H.264 workbench)
-./xenoid console --bind 127.0.0.1 --port 8765 --open-browser
+# Launch Xenoid Workbench (opens browser, copies ephemeral session token to clipboard via stdin)
+./xenoid console --instance default
 
 # Fast screenshots, selector UI automation, snapshots, and data-bearing clones
 ./xenoid screenshot --out /tmp/screen.png
 ./xenoid ui dump
 ./xenoid snapshot create clean-baseline
-./xenoid --instance phone-b init --from default --clone-data
+./xenoid instance clone default phone-b --snapshot clean-baseline
 ./xenoid fleet status --all --concurrency 4
 
-# Developer debugging, host network shaping, and CI instrumentation
+# Developer debugging and zero-footprint host network shaping
 ./xenoid app list --third-party
 ./xenoid logcat --package com.example.app --lines 200
-./xenoid network profile lte-poor
-./xenoid test instrument app.apk test.apk --junit-out /tmp/junit.xml
+./xenoid net-shape profile lte-poor
 
 # Zero-footprint host PCAP, reversible system CA, and opt-in Frida
 ./xenoid capture start --bpf "tcp port 443"
@@ -185,16 +174,18 @@ Secrets do not belong in command arguments. Proxy failure retains quarantine ins
 New instances default to `microg` release `microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0`; use `init --no-google-services` to disable it explicitly. The first `up` securely acquires and verifies the pinned assets; details and manual fallback commands are in [operations](docs/operations.md#google-play-services-default).
 
 
-### MCP, Build, and Verification
+### Standard MCP, Remote Service, Build, and Verification
 
 ```bash
-./xenoid mcp-config
-./xenoid-mcp
+./xenoid mcp config
+./xenoid mcp serve
+./xenoid service token create --name agent --all-instances --scope read --scope control
+./xenoid service serve --bind 127.0.0.1 --port 8765
 
-./xenoid build all
+./xenoid maint build all
 ./scripts/verify.sh --fresh
-./xenoid package-release --version 0.9.4
-./xenoid verify-release dist/release/xenoid-0.9.4.tar.gz
+./xenoid maint package-release --version 0.9.4
+./xenoid maint verify-release dist/release/xenoid-0.9.4.tar.gz
 ```
 
 Detailed contracts:

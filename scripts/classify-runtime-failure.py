@@ -14,15 +14,15 @@ if 'boot_completed' in failed:
         actions+=['./xenoid doctor','./xenoid up','docker ps | grep xenoid-android']
 if 'daemon_health' in failed:
     if category=='unknown': category='daemon-down'
-    actions+=['./xenoid daemon start','adb forward tcp:18765 tcp:18765','./xenoid daemon health']
+    actions+=['./xenoid up','./xenoid maint daemon ensure','./xenoid maint daemon health']
 if 'root_status' in failed and 'daemon_health' not in failed:
-    category='root-unavailable'; actions+=['adb root','./xenoid root status']
+    category='root-unavailable'; actions+=['./xenoid up','./xenoid root status']
 if 'frida_status' in failed and 'daemon_health' not in failed:
     actions+=['./xenoid frida install','./xenoid frida start']
 if 'input_tap' in failed and 'daemon_health' not in failed:
-    actions+=['./xenoid input deploy native/xenoid-input/xenoid-input']
+    actions+=['./xenoid up','./xenoid maint input-deploy native/xenoid-input/xenoid-input']
 if 'profile_status' in failed and 'daemon_health' not in failed:
-    actions+=['./xenoid profile deploy-helper native/xenoid-profile/xenoid-profile']
+    actions+=['./xenoid up','./xenoid maint profile deploy-helper native/xenoid-profile/xenoid-profile']
 if not actions and not data.get('ok'):
     actions=['./xenoid doctor --full --require-runtime']
 out={'ok': data.get('ok') is True, 'category': category, 'failedChecks': failed, 'nextActions': list(dict.fromkeys(actions))}

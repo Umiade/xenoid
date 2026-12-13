@@ -22,23 +22,6 @@ final class JsBridgeAutomationEngine {
     private static final int MAX_SYNC_STEP_CHARS = 256 * 1024;
     private static final Jobs JOBS = new Jobs();
 
-    static Map<String, Object> run(Context context, String name, String rawScript) {
-        Map<String, Object> result;
-        try {
-            Object source = new JSONObject(rawScript).opt("script");
-            if (!(source instanceof String) || ((String) source).trim().isEmpty()) {
-                throw new IllegalArgumentException();
-            }
-            result = runSource(context, (String) source, deadline(TIMEOUT_MS), true, null);
-        } catch (JSONException | IllegalArgumentException invalid) {
-            result = error("automation_script_invalid");
-        }
-        result.put("taskId", UUID.randomUUID().toString());
-        result.put("name", name);
-        result.put("language", "js-webview-bridge");
-        return result;
-    }
-
     static Map<String, Object> startJob(Context context, String name, String source, long timeoutMs) {
         return startJob(context, name, source, timeoutMs, true);
     }

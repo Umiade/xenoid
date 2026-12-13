@@ -123,10 +123,9 @@ final class DaemonHttpServer implements Closeable {
 
     private static boolean longOperation(String path) {
         return "/camera/source".equals(path) || "/camera/self-test/start".equals(path)
-                || "/keybox/source".equals(path) || "/automation/run".equals(path)
+                || "/keybox/source".equals(path)
                 || "/fingerprint/apply".equals(path) || "/hide/apply".equals(path)
                 || "/app/install".equals(path) || "/root/exec".equals(path)
-                || "/ota/apply".equals(path)
                 || "/google-identity/online-checkin".equals(path);
     }
 

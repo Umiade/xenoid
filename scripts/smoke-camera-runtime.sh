@@ -163,7 +163,7 @@ cleanup() {
   if [[ "$MUTATED" == 1 ]]; then
     "$XENOID_BIN" camera clear all >/dev/null 2>&1 || failed=1
     "$XENOID_BIN" camera mode "$INITIAL_MODE" >/dev/null 2>&1 || failed=1
-    "$XENOID_BIN" camera apply >/dev/null 2>&1 || failed=1
+    "$XENOID_BIN" maint camera-apply >/dev/null 2>&1 || failed=1
     if camera_status "$TMP/cleanup-status.json" >/dev/null 2>&1; then
       python3 - "$TMP/cleanup-status.json" "$INITIAL_MODE" <<'PY' >/dev/null 2>&1 || failed=1
 import json, sys
@@ -980,7 +980,7 @@ if [[ "$MODE" == full ]]; then
   validate_status "$TMP/clear-start.json" || die destructive-clear
   assert_staging_clean || die destructive-clear-staging
   assert_host_config_unchanged || die destructive-clear-host-config
-  "$XENOID_BIN" camera apply > "$TMP/apply-source-free.json" \
+  "$XENOID_BIN" maint camera-apply > "$TMP/apply-source-free.json" \
     || die source-free-apply
   validate_status "$TMP/apply-source-free.json" || die source-free-apply
   assert_source_free "$TMP/apply-source-free.json" || die source-free-state
@@ -1196,8 +1196,8 @@ PY
     || die persistence-before
   "$ADB_BIN" -s "$ADB_TARGET" shell am force-stop dev.xenoid.daemon \
     >/dev/null || die daemon-restart
-  "$XENOID_BIN" daemon ensure > "$TMP/daemon-restart.json" || die daemon-restart
-  "$XENOID_BIN" camera apply > "$TMP/restart-apply.json" \
+  "$XENOID_BIN" maint daemon ensure > "$TMP/daemon-restart.json" || die daemon-restart
+  "$XENOID_BIN" maint camera-apply > "$TMP/restart-apply.json" \
     || die persistence-apply
   validate_status "$TMP/restart-apply.json" || die persistence-apply
   assert_staging_clean || die persistence-staging
@@ -1328,7 +1328,7 @@ PY
     "$TMP/final-mode-fresh.json" || die final-mode
   record_json final-mode true \
     "{\"mode\":\"$INITIAL_MODE\",\"responseMatchesFresh\":true}" || die final-mode
-  "$XENOID_BIN" camera apply > "$TMP/final-apply.json" || die final-apply
+  "$XENOID_BIN" maint camera-apply > "$TMP/final-apply.json" || die final-apply
   validate_status "$TMP/final-apply.json" || die final-apply
   assert_source_free "$TMP/final-apply.json" "$INITIAL_MODE" \
     || die final-source-state

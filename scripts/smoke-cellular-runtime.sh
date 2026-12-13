@@ -20,7 +20,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-./xenoid cellular status > "$EXPECTED"
+./xenoid location status --verbose > "$EXPECTED"
 python3 - "$EXPECTED" <<'PY'
 import json
 import sys

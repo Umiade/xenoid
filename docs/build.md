@@ -40,7 +40,7 @@ No external Python dependencies are required.
 The remote service is also Python 3.9 standard-library only. Its runtime-free
 contracts cover access-store permissions, token/instance ACLs, scope-filtered
 catalogs, fresh instance resolution, same-instance locking, cross-instance
-parallelism, CLI/stdio lock sharing, MCP 2026-07-28 HTTP headers, Host/Origin
+parallelism, CLI/stdio lock sharing, standard MCP Streamable HTTP (`initialize`, `ping`, `tools/list`, `tools/call`), Host/Origin
 checks, redaction, bounded command execution, connection/request admission,
 short-body rejection, deferred TLS handshakes, default non-loopback TLS guards,
 and the explicit insecure-HTTP test opt-in:

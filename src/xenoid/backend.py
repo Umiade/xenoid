@@ -10980,7 +10980,14 @@ cat >/dev/null
             "observationSchema": observation.get("schema"),
         }
 
-    def adb(self, args: list[str], timeout: Optional[float] = None, output_limit: Optional[int] = None) -> dict[str, Any]:
+    def adb(
+        self,
+        args: list[str],
+        timeout: Optional[float] = None,
+        output_limit: Optional[int] = None,
+        *,
+        interactive: bool = False,
+    ) -> dict[str, Any]:
         adb_bin = which("adb")
         if adb_bin is None:
             return {"ok": False, "error": "adb not found"}
@@ -11014,8 +11021,22 @@ cat >/dev/null
             cmd = [adb_bin, *args]
         else:
             cmd = [adb_bin, "-s", self.adb_target, *args]
+        if interactive:
+            try:
+                completed = subprocess.run(cmd, check=False)
+            except Exception as e:
+                return {"ok": False, "error": str(e), "command": cmd}
+            return {
+                "ok": completed.returncode == 0,
+                "returncode": completed.returncode,
+                "command": cmd,
+            }
+        effective_timeout = timeout
+        if effective_timeout is None:
+            sub = args[0] if args else ""
+            effective_timeout = 300 if sub in {"install", "install-multiple", "push", "pull", "backup", "restore"} else 15
         try:
-            proc = run(cmd, timeout=15 if timeout is None else timeout, output_limit=output_limit)
+            proc = run(cmd, timeout=effective_timeout, output_limit=output_limit)
         except Exception as e:
             return {"ok": False, "error": str(e), "command": cmd}
         stdout = proc.stdout
@@ -13518,426 +13539,6 @@ cat >/dev/null
         """Converge rootfs while preserving the committed instance data image."""
         return self.ensure_instance_storage()
 
-    def make_ota_bundle(
-        self, version: Optional[str] = None, *, channel: str = "stable",
-        min_runtime_schema: int = 1, signing_key: Optional[str] = None,
-    ) -> dict[str, Any]:
-        from . import __version__, ota
-
-        try:
-            version = validate_release_version(__version__ if version is None else version)
-        except ValueError:
-            return {"ok": False, "code": "release_version_invalid", "error": "release_version_invalid"}
-        try:
-            ota.validate_ota_channel(channel)
-        except ota.OtaVerificationError:
-            return {"ok": False, "code": "ota_channel_invalid", "error": "ota_channel_invalid"}
-        if type(min_runtime_schema) is not int or not 1 <= min_runtime_schema <= ota.MAX_RUNTIME_SCHEMA:
-            return {"ok": False, "code": "ota_runtime_schema_invalid", "error": "ota_runtime_schema_invalid"}
-        try:
-            with self.instance_operation_lock():
-                return self._ota_make_locked(version, channel, min_runtime_schema, signing_key)
-        except (ota.OtaVerificationError, InstanceError, OSError, RuntimeError) as exc:
-            code = getattr(exc, "code", "ota_bundle_creation_failed")
-            return {"ok": False, "code": code, "error": code}
-
-    def _ota_make_locked(
-        self, version: str, channel: str, min_runtime_schema: int, signing_key: Optional[str],
-    ) -> dict[str, Any]:
-        from . import ota
-
-        env = self.docker_env()
-        env["XENOID_OTA_OUTPUT_ROOT"] = str(self.context.state_root / "ota" / "bundles")
-        env["XENOID_ARTIFACT_ROOT"] = str(self._artifact_consumer_root(ota.OTA_TARGET_ORDER))
-        if signing_key is not None:
-            env.pop(ota.OTA_SIGNING_KEY_FILE_ENV, None)
-            env[ota.OTA_SIGNING_KEY_ENV] = signing_key
-        seed = ota.load_signing_key_from_env(env)
-        public_key = base64.b64encode(ota.ed25519_public_key_from_seed(seed)).decode("ascii") if seed else None
-        proc = run([
-            str(self.context.project_root / "scripts/make-ota-bundle.sh"), version,
-            "--channel", channel, "--min-runtime-schema", str(min_runtime_schema),
-        ], env=env)
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return {"ok": False, "error": "ota_bundle_creation_failed", "returncode": proc.returncode}
-        bundle = Path(proc.stdout.strip().splitlines()[-1])
-        verified = ota.verify_ota_bundle(
-            bundle, pubkey_b64=public_key, require_signature=seed is not None,
-            current_runtime_schema=min_runtime_schema, require_all_targets=True, check_sensitive=True,
-        )
-        if (verified["version"], verified["channel"], verified["minRuntimeSchema"]) != (version, channel, min_runtime_schema):
-            raise ota.OtaVerificationError("ota_bundle_creation_failed", "Builder manifest differs from requested release")
-        self._ota_fsync_host(bundle)
-        return {
-            "ok": True, "bundle": str(bundle), "version": version, "channel": channel,
-            "minRuntimeSchema": min_runtime_schema, "sha256": verified["bundleSha256"],
-            "signatureVerified": verified["signatureVerified"],
-        }
-
-    def apply_ota_bundle(
-        self, bundle_path: str, *, pubkey_b64: Optional[str] = None,
-        require_signature: bool = False, current_runtime_schema: Optional[int] = None,
-    ) -> dict[str, Any]:
-        from . import ota
-        # An empty CLI key must not silently disable an operator-configured trust key.
-        pubkey_b64 = pubkey_b64 or os.environ.get(ota.OTA_PUBKEY_ENV)
-
-        try:
-            with self.instance_operation_lock():
-                return self._ota_apply_locked(
-                    Path(bundle_path).expanduser(), pubkey_b64, require_signature, current_runtime_schema,
-                )
-        except (ota.OtaVerificationError, InstanceError, OSError) as exc:
-            code = getattr(exc, "code", "ota_install_failed")
-            return {"ok": False, "code": code, "error": code}
-
-    @staticmethod
-    def _ota_require(result: Mapping[str, Any], code: str) -> None:
-        from .ota import OtaVerificationError
-
-        if result.get("ok") is not True:
-            raise OtaVerificationError(code, code)
-
-    @staticmethod
-    def _ota_fsync_host(path: Path) -> None:
-        for target in (path, path.parent):
-            descriptor = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-
-    def _ota_shell(self, command: str, code: str) -> Mapping[str, Any]:
-        result = self.docker_exec(["sh", "-c", "set -eu; " + command], timeout=120)
-        self._ota_require(result, code)
-        return result
-
-    def _ota_copy(self, source: str, destination: str) -> None:
-        # Docker copies as container root, unlike adbd's unprivileged shell UID.
-        copied = run([*self.docker_base_cmd(), "cp", source, destination], env=self.docker_env(), timeout=120)
-        self._ota_require({"ok": copied.returncode == 0}, "ota_copy_failed")
-
-    def _ota_upload_file(self, local: str, remote: str) -> None:
-        owned, _ = self._owned_container_record()
-        self._ota_require({"ok": isinstance(owned, Mapping)}, "ota_runtime_identity_invalid")
-        self._ota_copy(local, str(owned["Id"]) + ":" + remote)
-
-    def _ota_same_identity(self, actual: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
-        return actual.get("ok") is True and all(actual.get(key) == expected.get(key) for key in ("sha256", "size"))
-
-    def _ota_snapshot_file(
-        self, remote: str, backup_remote: str, backup_local: Path,
-    ) -> dict[str, Any]:
-        quoted = shlex.quote(remote)
-        probe = self._ota_shell(
-            f"test ! -L {quoted}; if [ -e {quoted} ]; then test -f {quoted}; "
-            f"printf present; else printf absent; fi", "ota_backup_failed",
-        )
-        present = str(probe.get("stdout") or "").strip()
-        if present == "absent":
-            return {"present": False, "remotePath": remote}
-        if present != "present":
-            self._ota_require({"ok": False}, "ota_backup_failed")
-        identity = self._remote_file_identity(remote, require_arm64_elf=False)
-        self._ota_require(identity, "ota_backup_failed")
-        backup = shlex.quote(backup_remote)
-        self._ota_shell(
-            f"test ! -e {backup}; cp -p {quoted} {backup}; chmod 600 {backup}; sync",
-            "ota_backup_failed",
-        )
-        copied = self._remote_file_identity(backup_remote, require_arm64_elf=False)
-        if not self._ota_same_identity(copied, identity):
-            self._ota_require({"ok": False}, "ota_backup_digest_mismatch")
-        owned, _ = self._owned_container_record()
-        self._ota_require({"ok": isinstance(owned, Mapping)}, "ota_runtime_identity_invalid")
-        self._ota_copy(str(owned["Id"]) + ":" + backup_remote, str(backup_local))
-        backup_local.chmod(0o600)
-        if not self._ota_same_identity(self._local_deploy_identity(backup_local, require_arm64_elf=False), identity):
-            self._ota_require({"ok": False}, "ota_backup_digest_mismatch")
-        self._ota_fsync_host(backup_local)
-        return {"present": True, "remotePath": remote, "localPath": str(backup_local), **identity}
-
-    def _ota_replace_file(self, staged: str, remote: str, mode: int) -> None:
-        source, destination = shlex.quote(staged), shlex.quote(remote)
-        parent = shlex.quote(str(Path(remote).parent))
-        self._ota_shell(
-            f"test ! -L {parent}; mkdir -p {parent}; test ! -L {destination}; "
-            f"test -f {source}; test ! -L {source}; chown 0:0 {source}; "
-            f"chmod {mode:04o} {source}; sync; mv -f {source} {destination}; sync",
-            "ota_replace_failed",
-        )
-
-    def _ota_stop_rootd(self) -> None:
-        deadline = time.monotonic() + 15.0
-        owned, state = self._rootd_owned_process(deadline=deadline)
-        if owned is not None:
-            if not self._terminate_rootd_process(owned, deadline=deadline):
-                self._ota_require({"ok": False}, "ota_rootd_stop_failed")
-        elif state not in {"absent", "stale"}:
-            self._ota_require({"ok": False}, "ota_rootd_identity_invalid")
-        self._ota_shell(f"rm -f {shlex.quote(_ROOTD_PROCESS_RECORD)}; sync", "ota_rootd_stop_failed")
-
-    def _ota_start_rootd(self, container_id: str, digest: str) -> None:
-        deadline = time.monotonic() + 30.0
-        client = self.daemon_client(timeout=5.0)
-        owned, state = self._rootd_owned_process(deadline=deadline)
-        if owned is not None and owned.get("digest") == digest:
-            if self._rootd_authentication(client, deadline=deadline) == "ok":
-                return
-        self._ota_stop_rootd()
-        if self._rootd_remote_digest(_ROOTD_REMOTE_PATH, deadline=deadline) != digest:
-            self._ota_require({"ok": False}, "ota_rootd_digest_mismatch")
-        token = client.read_private_token(force=True, timeout=5.0)
-        if token is None or not self._launch_rootd_with_token(container_id, token, 10.0):
-            self._ota_require({"ok": False}, "ota_rootd_start_failed")
-        while time.monotonic() < deadline:
-            owned, state = self._rootd_owned_process(deadline=deadline)
-            if owned is not None and owned.get("digest") == digest:
-                if self._rootd_authentication(client, deadline=deadline) == "ok":
-                    return
-            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
-        self._ota_require({"ok": False}, "ota_rootd_start_failed")
-
-    def _ota_bootstrap(self, container_id: str, rootd_digest: str) -> None:
-        # The ordinary bootstrap selects host artifacts; OTA must retain its verified rootd.
-        self._ota_require(self.wait_daemon_transport(30.0), "ota_daemon_transport_failed")
-        self._ota_require(self.ensure_daemon_runtime_permissions(), "ota_daemon_permissions_failed")
-        self._ota_start_rootd(container_id, rootd_digest)
-        deadline = time.monotonic() + 120.0
-        epoch = self._daemon_runtime_epoch(deadline=deadline)
-        if epoch is None:
-            self._ota_require({"ok": False}, "ota_runtime_epoch_unavailable")
-        client = self.daemon_client(timeout=5.0)
-        status = client.bootstrap_reconcile(self.context.instance_id, epoch, BOOTSTRAP_WORKER_TIMEOUT_MS)
-        generation = status.get("generation")
-        if type(generation) is not int or generation <= 0:
-            self._ota_require({"ok": False}, "ota_bootstrap_failed")
-        try:
-            while time.monotonic() < deadline:
-                if status.get("runtimeEpoch") != epoch or status.get("generation") != generation:
-                    self._ota_require({"ok": False}, "ota_bootstrap_generation_conflict")
-                if status.get("state") in {"ready", "degraded", "failed"}:
-                    self._ota_require(self._bootstrap_terminal_result(status), "ota_bootstrap_failed")
-                    return
-                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
-                status = client.bootstrap_status(timeout=min(5.0, max(0.001, deadline - time.monotonic())))
-            self._ota_require({"ok": False}, "ota_bootstrap_timeout")
-        finally:
-            if status.get("state") not in {"ready", "degraded", "failed"}:
-                client.bootstrap_cancel(generation, timeout=2.0)
-
-    def _ota_reconcile_runtime(self, container_id: str, rootd_digest: str) -> None:
-        self._ota_bootstrap(container_id, rootd_digest)
-        self._ota_require(self._cleanup_host_generated_frida_scripts(), "ota_inspection_cleanup_failed")
-        client = self.daemon_client(timeout=10.0)
-        inspection = client.inspection_status(timeout=10.0)
-        self._ota_require(inspection, "ota_inspection_status_failed")
-        if any(inspection.get(key) is True for key in ("processesActive", "artifactsPresent", "caOverlayPresent")):
-            self._ota_require(client.frida_stop(), "ota_inspection_cleanup_failed")
-            inspection = client.inspection_status(timeout=10.0)
-            self._ota_require(inspection, "ota_inspection_status_failed")
-        if inspection.get("restartRequired") is True:
-            self._ota_require(self.quiesce_owned_container(expected_container_id=container_id), "ota_restart_stop_failed")
-            self._ota_require(self.start_owned_container(expected_container_id=container_id, wait=True), "ota_restart_start_failed")
-            self._ota_bootstrap(container_id, rootd_digest)
-            inspection = self.daemon_client(timeout=10.0).inspection_status(timeout=10.0)
-        if inspection.get("ok") is not True or inspection.get("inspectionClean") is not True:
-            self._ota_require({"ok": False}, "inspection_artifacts_present")
-        sentinel = self.data_sentinel(create=False)
-        if sentinel.get("ok") is not True:
-            self._ota_require(self.data_sentinel(create=True), "storage_sentinel_create_failed")
-            sentinel = self.data_sentinel(create=False)
-        self._ota_require(sentinel, "storage_sentinel_unverified")
-        self._ota_require(self.record_control_plane_ready(), "ota_control_plane_record_failed")
-        self._ota_require(self.reconcile_proxy_desired(), "ota_proxy_reconcile_failed")
-
-    def _ota_apply_locked(
-        self, bundle: Path, pubkey_b64: Optional[str], require_signature: bool,
-        current_runtime_schema: Optional[int],
-    ) -> dict[str, Any]:
-        from . import ota
-        from .live_observe import LiveAcceptance
-
-        # Verify before interacting with the guest; keep symlink checks on the supplied path.
-        verified = ota.verify_ota_bundle(
-            bundle, pubkey_b64=pubkey_b64, require_signature=require_signature,
-            current_runtime_schema=ota.MAX_RUNTIME_SCHEMA, check_sensitive=True,
-        )
-        container, _ = self._owned_container_record()
-        if not isinstance(container, Mapping) or container.get("State", {}).get("Running") is not True:
-            raise ota.OtaVerificationError("ota_runtime_not_running", "OTA requires an owned running runtime")
-        container_id = str(container.get("Id") or "")
-        if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
-            raise ota.OtaVerificationError("ota_runtime_identity_invalid", "Invalid runtime identity")
-        labels = container.get("Config", {}).get("Labels") or {}
-        schema_raw = labels.get(_RUNTIME_SCHEMA_LABEL, "1") if current_runtime_schema is None else current_runtime_schema
-        if isinstance(schema_raw, str) and re.fullmatch(r"[1-9][0-9]{0,3}", schema_raw):
-            schema_raw = int(schema_raw)
-        ota.validate_ota_manifest(verified["manifest"], current_runtime_schema=schema_raw)
-        rootd_before = self._remote_file_identity(_ROOTD_REMOTE_PATH, require_arm64_elf=True)
-        self._ota_require(rootd_before, "ota_rootd_identity_invalid")
-        txn = secrets.token_hex(12)
-        work_root = self.context.state_root / "ota" / "transactions"
-        work_root.mkdir(parents=True, mode=0o700, exist_ok=True)
-        if any(work_root.glob("*/transaction.json")):
-            raise ota.OtaVerificationError("ota_recovery_required", "A previous OTA transaction requires recovery")
-        work = Path(tempfile.mkdtemp(prefix=txn + "-", dir=work_root))
-        plan: dict[str, Any] = {}
-        backups: dict[str, dict[str, Any]] = {}
-        attempted: list[str] = []
-        staging_created = False
-        preserve_recovery = False
-        interrupted: Optional[BaseException] = None
-        result: dict[str, Any] = {"ok": False, "txnId": txn, "version": verified["version"], "steps": {}}
-        try:
-            extracted = ota.extract_verified_bundle(
-                bundle, work / "payloads", pubkey_b64=pubkey_b64,
-                require_signature=require_signature, current_runtime_schema=schema_raw, check_sensitive=True,
-            )
-            plan = ota.build_ota_apply_plan(extracted, txn_id=txn)
-            for step in plan["applySteps"]:
-                identity = self._local_deploy_identity(Path(step["localPath"]), require_arm64_elf=step["target"] != "daemon")
-                if not self._ota_same_identity(identity, step):
-                    raise ota.OtaVerificationError("ota_payload_architecture_invalid", "Invalid payload architecture or identity")
-            staging_created = True
-            stage, backup = shlex.quote(plan["stagingDir"]), shlex.quote(plan["backupDir"])
-            self._ota_shell(
-                f"test ! -L /data/local/tmp; test ! -e {stage}; mkdir {stage}; "
-                f"chmod 700 {stage}; chown 0:0 {stage}; mkdir {backup}; chmod 700 {backup}; sync",
-                "ota_staging_failed",
-            )
-            for step in plan["applySteps"]:
-                self._ota_upload_file(step["localPath"], step["stagedRemotePath"])
-                staged = self._remote_file_identity(step["stagedRemotePath"], require_arm64_elf=step["target"] != "daemon")
-                if not self._ota_same_identity(staged, step):
-                    raise ota.OtaVerificationError("ota_upload_digest_mismatch", "Staged payload differs")
-            # Snapshot all targets and daemon OTA state before the first live mutation.
-            for step in plan["applySteps"]:
-                remote = step.get("remotePath")
-                if step["target"] == "daemon":
-                    package = self.adb(["shell", "pm", "path", "dev.xenoid.daemon"], timeout=15)
-                    self._ota_require(package, "ota_daemon_backup_failed")
-                    paths = [line[8:].strip() for line in str(package.get("stdout") or "").splitlines() if line.startswith("package:/")]
-                    if len(paths) != 1 or not paths[0].startswith(("/data/app/", "/system/", "/product/")):
-                        raise ota.OtaVerificationError("ota_daemon_backup_failed", "Installed APK identity unavailable")
-                    remote = paths[0]
-                backups[step["target"]] = self._ota_snapshot_file(remote, step["backupRemotePath"], work / (step["target"] + ".backup"))
-                if step["target"] == "daemon" and not backups["daemon"]["present"]:
-                    raise ota.OtaVerificationError("ota_daemon_backup_failed", "Installed APK missing")
-            for name in ("manifest.json", "state.json", "pubkey.b64"):
-                backups[name] = self._ota_snapshot_file(
-                    "/data/local/tmp/xenoid-ota/" + name, plan["backupDir"] + "/" + name,
-                    work / (name + ".backup"),
-                )
-            journal = work / "transaction.json"
-            def persist(phase: str) -> None:
-                temporary = work / ".transaction.tmp"
-                temporary.write_text(json.dumps({
-                    "schema": "dev.xenoid.ota-transaction/v1", "containerId": container_id,
-                    "phase": phase, "plan": plan, "backups": backups, "attempted": attempted,
-                }, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii")
-                temporary.chmod(0o600)
-                self._ota_fsync_host(temporary)
-                temporary.replace(journal)
-                self._ota_fsync_host(journal)
-            persist("backed_up")
-            for step in plan["applySteps"]:
-                name = step["target"]
-                attempted.append(name)
-                persist("applying")
-                if name == "daemon":
-                    installed = self.install_daemon(step["localPath"])
-                    self._ota_require(installed, "ota_daemon_install_failed")
-                else:
-                    if name == "rootd":
-                        self._ota_stop_rootd()
-                    self._ota_replace_file(step["stagedRemotePath"], step["remotePath"], int(step["mode"], 8))
-                    actual = self._remote_file_identity(step["remotePath"], require_arm64_elf=True)
-                    if not self._ota_same_identity(actual, step) or actual.get("mode") != int(step["mode"], 8):
-                        raise ota.OtaVerificationError("ota_install_digest_mismatch", "Installed payload differs")
-                result["steps"][name] = {"ok": True, "sha256": step["sha256"]}
-            rootd_digest = extracted["targets"].get("rootd", rootd_before)["sha256"]
-            self._ota_reconcile_runtime(container_id, rootd_digest)
-            # Publish the same verified canonical manifest used by the host.
-            for name in ("manifest.json", "pubkey.b64"):
-                attempted.append(name)
-                persist("publishing")
-                local = work / name
-                if name == "manifest.json":
-                    local.write_bytes(ota.canonical_manifest_bytes(extracted["manifest"]) + b"\n")
-                else:
-                    effective_key = pubkey_b64 if pubkey_b64 is not None else os.environ.get(ota.OTA_PUBKEY_ENV)
-                    if not effective_key:
-                        self._ota_shell("rm -f /data/local/tmp/xenoid-ota/pubkey.b64; sync", "ota_state_publish_failed")
-                        continue
-                    local.write_text(base64.b64encode(ota.parse_ed25519_public_key(effective_key)).decode("ascii") + "\n", encoding="ascii")
-                staged = plan["stagingDir"] + "/" + name
-                self._ota_upload_file(str(local), staged)
-                self._ota_replace_file(staged, "/data/local/tmp/xenoid-ota/" + name, 0o644)
-            attempted.append("state.json")
-            persist("accepting")
-            self._ota_require(self.daemon_client(timeout=30.0).ota_apply(extracted["channel"]), "ota_state_apply_failed")
-            acceptance = LiveAcceptance(self).observe(self, {"containerId": container_id}, "ota", time.monotonic() + 300.0, None)
-            result["acceptance"] = acceptance
-            self._ota_require(acceptance, "ota_live_acceptance_failed")
-            persist("committed")
-            result.update(ok=True, signatureVerified=extracted["signatureVerified"], sha256=extracted["bundleSha256"])
-        except BaseException as exc:
-            # Transaction rollback also runs on cancellation and unexpected execution errors.
-            if not isinstance(exc, (ota.OtaVerificationError, InstanceError, OSError, RuntimeError)):
-                interrupted = exc
-            code = getattr(exc, "code", "ota_install_failed")
-            result.update(error=code, code=code)
-            if attempted:
-                failures: list[str] = []
-                for name in reversed(attempted):
-                    try:
-                        old = backups[name]
-                        if name == "rootd":
-                            self._ota_stop_rootd()
-                        if name == "daemon":
-                            self._ota_require(self.adb(["install", "-r", "-d", old["localPath"]], timeout=120), "ota_daemon_rollback_failed")
-                            self._ota_require(self.adb(["shell", "am", "force-stop", "dev.xenoid.daemon"], timeout=15), "ota_daemon_rollback_failed")
-                            if not self._ota_same_identity(self._installed_daemon_apk_identity(), old):
-                                raise ota.OtaVerificationError("ota_daemon_rollback_failed", "Rollback APK differs")
-                        elif old["present"]:
-                            staged = plan["stagingDir"] + "/rollback-" + name
-                            self._ota_upload_file(old["localPath"], staged)
-                            if not self._ota_same_identity(self._remote_file_identity(staged, require_arm64_elf=False), old):
-                                raise ota.OtaVerificationError("ota_rollback_digest_mismatch", "Rollback payload differs")
-                            self._ota_replace_file(staged, old["remotePath"], old["mode"])
-                            if not self._ota_same_identity(self._remote_file_identity(old["remotePath"], require_arm64_elf=False), old):
-                                raise ota.OtaVerificationError("ota_rollback_digest_mismatch", "Restored file differs")
-                        else:
-                            self._ota_shell("rm -f " + shlex.quote(old["remotePath"]) + "; sync", "ota_rollback_failed")
-                    except (ota.OtaVerificationError, InstanceError, OSError, RuntimeError):
-                        failures.append(name)
-                try:
-                    self._ota_reconcile_runtime(container_id, rootd_before["sha256"])
-                    rollback_acceptance = LiveAcceptance(self).observe(self, {"containerId": container_id}, "ota-rollback", time.monotonic() + 300.0, None)
-                    self._ota_require(rollback_acceptance, "ota_rollback_acceptance_failed")
-                except (ota.OtaVerificationError, InstanceError, OSError, RuntimeError):
-                    failures.append("runtime")
-                result["rollback"] = {"ok": not failures, "failures": failures}
-                preserve_recovery = bool(failures)
-                if preserve_recovery:
-                    result["recoveryPath"] = str(work)
-        finally:
-            if staging_created:
-                try:
-                    cleanup = self.docker_exec(["sh", "-c", "rm -rf -- " + shlex.quote(plan["stagingDir"]) + "; sync"], timeout=30)
-                    cleanup_ok = cleanup.get("ok") is True
-                except (OSError, RuntimeError, InstanceError):
-                    cleanup_ok = False
-                result["cleanup"] = {"ok": cleanup_ok}
-                if not cleanup_ok:
-                    result.update(ok=False, error="ota_cleanup_failed")
-            if not preserve_recovery:
-                shutil.rmtree(work)
-        if interrupted is not None:
-            raise interrupted
-        return result
-
     def deploy_frida(self, frida_server_path: str, remote_path: str = "/data/system/.core/svc.bin") -> dict[str, Any]:
         p = Path(frida_server_path).expanduser().resolve()
         if not p.exists():
@@ -14113,23 +13714,6 @@ cat >/dev/null
             out["ok"] = False; out["error"] = str(e)
         return out
 
-    def deploy_frida_scripts(self, scripts_dir: str = "frida/scripts", remote_dir: str = "/data/local/tmp/xenoid-frida") -> dict[str, Any]:
-        src = Path(scripts_dir).expanduser().resolve()
-        if not src.exists():
-            return {"ok": False, "error": f"frida scripts dir not found: {src}"}
-        # Image COPY leaves scripts root:root 644; adb push as shell cannot overwrite.
-        # Prepare via rootd (preferred) or docker exec so push can replace files.
-        prep_cmd = (
-            f"mkdir -p {remote_dir} && chmod 777 {remote_dir} && "
-            f"rm -f {remote_dir}/*.js && chown shell:shell {remote_dir} 2>/dev/null || true"
-        )
-        prep = self.docker_exec(["sh", "-c", prep_cmd])
-        mkdir = self.adb(["shell", "mkdir", "-p", remote_dir])
-        results = []
-        for script in sorted(src.glob("*.js")):
-            results.append({"script": str(script), "push": self.adb(["push", str(script), f"{remote_dir}/{script.name}"])})
-        ok = bool(prep.get("ok")) and mkdir.get("ok") and all(r["push"].get("ok") for r in results)
-        return {"ok": bool(ok), "remoteDir": remote_dir, "prep": prep, "mkdir": mkdir, "scripts": results}
 
     def load_frida_script(self, package: str, script_path: str, spawn: bool = False, oneshot: bool = False) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_.]+", package or ""):
@@ -14187,68 +13771,6 @@ cat >/dev/null
         result["selfTest"] = st[-1].strip() if st else None
         result["hooksProven"] = any("fileHit=true" in line and "propHit=true" in line for line in st)
         return result
-
-    def generate_profile_frida(self, profile_path: str, out: Optional[str] = None, keep_unique: bool = False) -> dict[str, Any]:
-        script = self.context.project_root / "scripts" / "generate-profile-frida.py"
-        output = self._instance_output_path(out, "frida/generated-profile.js")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [str(script), profile_path, "--out", str(output)]
-        if keep_unique:
-            cmd.append("--keep-unique")
-        proc = run(cmd)
-        data: dict[str, Any] = {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout.strip(), "stderr": proc.stderr.strip(), "command": cmd}
-        try:
-            data.update(json.loads(proc.stdout))
-        except Exception:
-            pass
-        return data
-
-    def automation_plan(self, script_path: str) -> dict[str, Any]:
-        script = self.context.project_root / "scripts" / "automation-plan.py"
-        proc = run([str(script), script_path])
-        data: dict[str, Any] = {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout.strip(), "stderr": proc.stderr.strip()}
-        try:
-            data.update(json.loads(proc.stdout))
-        except Exception:
-            pass
-        return data
-
-    def automation_run_host(self, script_path: str, execute: bool = False, endpoint: Optional[str] = None) -> dict[str, Any]:
-        node = which("node")
-        runner = self.context.project_root / "scripts" / "xenoid-js-runner.mjs"
-        if node is None:
-            return {"ok": False, "error": "node_unavailable"}
-        expected_endpoint = f"http://127.0.0.1:{self.lease.host_daemon_port}"
-        if endpoint is not None and endpoint != expected_endpoint:
-            return {
-                "ok": False,
-                "error": "resource_conflict",
-                "message": "automation endpoint does not match instance daemon",
-            }
-        cmd = [node, str(runner), str(Path(script_path).resolve()), f"--endpoint={expected_endpoint}"]
-        token = self.daemon_client().read_private_token() if execute else None
-        if execute and token is None:
-            return {"ok": False, "error": "automation_auth_unavailable"}
-        if execute:
-            cmd.append("--execute")
-        try:
-            # Secret stdin bypasses generic process capture; never place the token in argv/env.
-            proc = subprocess.run(
-                cmd, input=token or "", text=True, capture_output=True,
-                timeout=bounded_timeout(35),
-            )
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": "automation_timeout"}
-        stdout = proc.stdout.replace(token, "[REDACTED]") if token else proc.stdout
-        try:
-            data = json.loads(stdout)
-            if not isinstance(data, dict):
-                raise ValueError("automation result must be an object")
-        except (ValueError, TypeError):
-            return {"ok": False, "error": "automation_result_invalid", "returncode": proc.returncode}
-        data["ok"] = proc.returncode == 0 and data.get("ok") is True
-        data["returncode"] = proc.returncode
-        return data
 
     def deploy_profile_helper(
         self,
@@ -15087,22 +14609,6 @@ cat >/dev/null
         return observed
 
 
-    def generate_service_frida(self, profile_path: str, out: Optional[str] = None, keep_unique: bool = False) -> dict[str, Any]:
-        script = self.context.project_root / "scripts" / "generate-service-frida.py"
-        output = self._instance_output_path(out, "frida/generated-service-profile.js")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [str(script), profile_path, "--out", str(output)]
-        if keep_unique:
-            cmd.append("--keep-unique")
-        proc = run(cmd)
-        data: dict[str, Any] = {"ok": proc.returncode == 0, "returncode": proc.returncode, "stdout": proc.stdout.strip(), "stderr": proc.stderr.strip(), "command": cmd}
-        try:
-            data.update(json.loads(proc.stdout))
-        except Exception:
-            pass
-        return data
-
-
     def snapshot_create(self, name: str, description: str = "") -> dict[str, Any]:
         from .snapshots import SnapshotStore
         return SnapshotStore(self).create(name, description=description)
@@ -15149,7 +14655,12 @@ cat >/dev/null
     def view(self) -> dict[str, Any]:
         scrcpy = which("scrcpy")
         if scrcpy is None:
-            return {"ok": False, "error": "scrcpy not found", "fix": "brew install scrcpy"}
+            fix = (
+                "brew install scrcpy"
+                if sys.platform == "darwin"
+                else "install scrcpy via your package manager or use './xenoid console'"
+            )
+            return {"ok": False, "error": "scrcpy not found", "fix": fix}
         owned, error = self._owned_container()
         if not owned:
             return {"ok": False, "error": "resource_conflict", "message": error}

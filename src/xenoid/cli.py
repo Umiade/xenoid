@@ -47,11 +47,11 @@ from .daemon_client import (
 )
 from .doctor import build_doctor_report
 from .fleet import DEFAULT_CONCURRENCY, MAX_INLINE_SCRIPT_BYTES, FleetError, FleetOrchestrator
-from .ota import DEFAULT_MIN_RUNTIME_SCHEMA, DEFAULT_OTA_CHANNEL
-from .instrumentation import (
-    INSTRUMENTATION_SCHEMA,
-    InstrumentationError,
-    InstrumentationRunner,
+from .human_output import (
+    emit_progress_event,
+    emit_result as _human_emit_result,
+    resolve_output_mode,
+    stderr_is_human,
 )
 from .device_identity import (
     REGENERATION_PHASES,
@@ -260,6 +260,18 @@ def print_json(data: Any) -> None:
     print(json_dumps(data))
 
 
+def emit_result(
+    data: Any,
+    args: Optional[Any] = None,
+    *,
+    view: Optional[str] = None,
+) -> None:
+    if resolve_output_mode(args) == "json":
+        print_json(data)
+        return
+    _human_emit_result(data, args, view=view)
+
+
 def runtime(args: argparse.Namespace) -> RuntimeManager:
     manager = RuntimeManager(args.context, args.config, args.lease)
     manager.operation_lock_held = bool(getattr(args, "_operation_lock_held", False))
@@ -454,14 +466,19 @@ def _research(
     return ResearchController(mgr, daemon_factory=daemon_factory)
 
 
-def _emit_research_result(args: argparse.Namespace, result: Mapping[str, Any]) -> int:
+def _emit_research_result(
+    args: argparse.Namespace,
+    result: Mapping[str, Any],
+    *,
+    view: Optional[str] = None,
+) -> int:
     context = getattr(args, "context", None)
     sanitized = _sanitize_research_result(
         result,
         project_root=getattr(context, "project_root", None),
         state_root=getattr(context, "state_root", None),
     )
-    print_json(sanitized)
+    emit_result(sanitized, args, view=view)
     return 0 if isinstance(sanitized, Mapping) and sanitized.get("ok") is True else 1
 
 
@@ -728,9 +745,43 @@ def run_script(args: argparse.Namespace, name: str) -> dict[str, Any]:
     }
 
 
-def cmd_install_runtime(args: argparse.Namespace) -> int:
-    script = args.project_root / "scripts" / "install-macos-runtime.sh"
-    cmd = [str(script)] + (["--dry-run"] if args.dry_run else [])
+def cmd_setup(args: argparse.Namespace) -> int:
+    is_linux = sys.platform.startswith("linux")
+    with_build_tools = bool(getattr(args, "with_build_tools", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    if is_linux:
+        script = args.project_root / "scripts" / "setup-linux-binderfs.sh"
+        cmd = [str(script)] + (["--dry-run"] if dry_run else [])
+        mode = "linux-binderfs"
+    else:
+        script = args.project_root / "scripts" / "install-macos-runtime.sh"
+        cmd = [str(script)]
+        if dry_run:
+            cmd.append("--dry-run")
+        if with_build_tools:
+            cmd.append("--with-build-tools")
+        else:
+            cmd.append("--runtime-only")
+        mode = "full" if with_build_tools else "runtime-only"
+
+    if stderr_is_human(args) and not dry_run:
+        sys.stderr.write(f"[xenoid] Running {script.name} ({mode})...\n")
+        sys.stderr.flush()
+        completed = subprocess.run(
+            cmd,
+            cwd=args.project_root,
+            env=command_env(args),
+            check=False,
+        )
+        result: dict[str, Any] = {
+            "ok": completed.returncode == 0,
+            "returncode": completed.returncode,
+            "script": script.name,
+            "mode": mode,
+        }
+        emit_result(result, args, view="setup")
+        return 0 if result["ok"] else (completed.returncode or 1)
+
     proc = run_bounded(
         cmd,
         cwd=args.project_root,
@@ -738,9 +789,25 @@ def cmd_install_runtime(args: argparse.Namespace) -> int:
         deadline=time.monotonic() + 3600.0,
         project_root=args.project_root,
     )
-    result = {"ok": proc.ok, "state": proc.state, "errorCode": proc.error_code, "returncode": proc.returncode, "stdout": proc.stdout_tail, "stderr": proc.stderr_tail, "script": script.name}
-    print_json(result)
+    result = {
+        "ok": proc.ok,
+        "state": proc.state,
+        "errorCode": proc.error_code,
+        "returncode": proc.returncode,
+        "stdout": proc.stdout_tail,
+        "stderr": proc.stderr_tail,
+        "script": script.name,
+        "mode": mode,
+    }
+    emit_result(result, args, view="setup")
     return 0 if result.get("ok") else 1
+
+
+def cmd_install_runtime(args: argparse.Namespace) -> int:
+    # Preserve full toolchain default when invoked via legacy `install-runtime` alias.
+    if getattr(args, "with_build_tools", None) is None:
+        args.with_build_tools = not bool(getattr(args, "runtime_only", False))
+    return cmd_setup(args)
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -753,8 +820,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     )
     if args.out:
         write_json_file(Path(args.out), report)
-    print_json(report)
+    emit_result(report, args, view="doctor")
     return 0 if report["ok"] else 1
+
 
 _CONSOLE_BIND = "127.0.0.1"
 _CONSOLE_PORT = 8765
@@ -763,17 +831,8 @@ _CONSOLE_PORT = 8765
 _UP_TIMEOUT_SECONDS = 7200.0
 
 
-def _write_up_progress(event: Mapping[str, Any]) -> None:
-    sys.stderr.write(
-        json.dumps(
-            dict(event),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n"
-    )
-    sys.stderr.flush()
+def _write_up_progress(event: Mapping[str, Any], *, human: bool = False) -> None:
+    emit_progress_event(event, human=human)
 
 
 def _execute_convergence(
@@ -781,12 +840,19 @@ def _execute_convergence(
     *,
     manager: Optional[RuntimeManager] = None,
     regeneration_capability: Any = None,
+    skip_build: Optional[bool] = None,
 ) -> dict[str, Any]:
     executor = ConvergenceExecutor(manager or runtime(args))
+    human = stderr_is_human(args)
+    effective_skip_build = (
+        bool(getattr(args, "skip_build", False))
+        if skip_build is None
+        else bool(skip_build)
+    )
     with command_timeout(_UP_TIMEOUT_SECONDS):
         return executor.run(
-            progress=_write_up_progress,
-            skip_build=bool(getattr(args, "skip_build", False)),
+            progress=lambda event: _write_up_progress(event, human=human),
+            skip_build=effective_skip_build,
             dry_run=bool(getattr(args, "dry_run", False)),
             regeneration_capability=regeneration_capability,
         )
@@ -916,7 +982,7 @@ def _up_result(args: argparse.Namespace, manager: RuntimeManager) -> dict[str, A
 
 def cmd_up(args: argparse.Namespace) -> int:
     result = _up_result(args, runtime(args))
-    print_json(result)
+    emit_result(result, args, view="up")
     return 0 if result.get("ok") else 1
 
 
@@ -1105,6 +1171,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         clone_data and (args.from_instance is None or args.config is not None)
     ):
         raise InstanceError("invalid_snapshot_clone_request", "data cloning requires --from and cannot use --config")
+    staged_country: Optional[str] = None
+    requested_country = getattr(args, "country", None)
+    if requested_country is not None:
+        try:
+            staged_country = normalize_country(requested_country)
+        except (CellularError, LocationError) as exc:
+            raise InstanceError(exc.code, exc.code) from exc
     if clone_data:
         source = RuntimeManager(*resolve_instance(
             args.from_instance, project_root=args.project_root, migrate_legacy=False,
@@ -1115,7 +1188,15 @@ def cmd_init(args: argparse.Namespace) -> int:
             keep_device_identity=args.keep_device_identity,
             overrides=overrides,
         )
-        print_json(result)
+        if result.get("ok") is True and staged_country is not None:
+            dst_ctx, dst_cfg, _ = resolve_instance(
+                args.instance_name, project_root=args.project_root, migrate_legacy=False,
+            )
+            loc_store = LocationStateStore(dst_ctx.state_root, dst_cfg.network_dns_servers)
+            loc_store.ensure(dst_ctx.instance_id, staged_country)
+            loc_store.set_desired(staged_country)
+            result["stagedCountry"] = staged_country
+        emit_result(result, args, view="init")
         return 0 if result.get("ok") is True else 1
     context, cfg, lease = initialize_instance(
         args.instance_name,
@@ -1124,61 +1205,102 @@ def cmd_init(args: argparse.Namespace) -> int:
         template_path=getattr(args, "config", None),
         from_instance=getattr(args, "from_instance", None),
     )
-    print_json(
-        {
-            "ok": True,
-            "instance": context.public_dict(),
-            "slot": lease.slot,
-            "config": cfg,
-        }
-    )
+    if staged_country is not None:
+        loc_store = LocationStateStore(context.state_root, cfg.network_dns_servers)
+        loc_store.ensure(context.instance_id, staged_country)
+        loc_store.set_desired(staged_country)
+    payload: dict[str, Any] = {
+        "ok": True,
+        "instance": context.public_dict(),
+        "slot": lease.slot,
+        "config": cfg,
+    }
+    if staged_country is not None:
+        payload["stagedCountry"] = staged_country
+    emit_result(payload, args, view="init")
     return 0
 
 
 def cmd_instance_list(args: argparse.Namespace) -> int:
-    print_json({
-        "ok": True,
-        "instances": list_instances(project_root=args.project_root),
-    })
+    emit_result(
+        {
+            "ok": True,
+            "instances": list_instances(project_root=args.project_root),
+        },
+        args,
+        view="instance_list",
+    )
     return 0
+
+
+def cmd_instance_create(args: argparse.Namespace) -> int:
+    args.instance_name = select_instance_name(args.name)
+    args.from_instance = None
+    args.clone_data = False
+    args.from_snapshot = None
+    args.keep_device_identity = False
+    return cmd_init(args)
+
+
+def cmd_instance_clone(args: argparse.Namespace) -> int:
+    args.instance_name = select_instance_name(args.name)
+    args.from_instance = select_instance_name(args.source)
+    args.clone_data = True
+    args.config = None
+    args.no_google_services = False
+    args.backend = None
+    args.image = None
+    return cmd_init(args)
 
 
 def cmd_delete(args: argparse.Namespace) -> int:
     dry_run = bool(getattr(args, "dry_run", False))
     engine = runtime(args).delete_owned_runtime(dry_run=dry_run)
     if engine.get("ok") is not True:
-        print_json({
-            "schema": "dev.xenoid.instance-delete/v1",
-            "ok": False,
-            "dryRun": dry_run,
-            "instance": args.context.public_dict(),
-            "engine": engine,
-            "error": engine.get("error", "resource_conflict"),
-        })
+        emit_result(
+            {
+                "schema": "dev.xenoid.instance-delete/v1",
+                "ok": False,
+                "dryRun": dry_run,
+                "instance": args.context.public_dict(),
+                "engine": engine,
+                "error": engine.get("error", "resource_conflict"),
+            },
+            args,
+            view="delete",
+        )
         return 1
     if dry_run:
-        print_json({
-            "schema": "dev.xenoid.instance-delete/v1",
-            "ok": True,
-            "dryRun": True,
-            "instance": args.context.public_dict(),
-            "engine": engine,
-            "record": {
-                "slot": args.lease.slot,
-                "configPresent": args.context.config_path.is_file(),
-                "statePresent": args.context.state_root.is_dir(),
+        emit_result(
+            {
+                "schema": "dev.xenoid.instance-delete/v1",
+                "ok": True,
+                "dryRun": True,
+                "instance": args.context.public_dict(),
+                "engine": engine,
+                "record": {
+                    "slot": args.lease.slot,
+                    "configPresent": args.context.config_path.is_file(),
+                    "statePresent": args.context.state_root.is_dir(),
+                },
             },
-        })
+            args,
+            view="delete",
+        )
         return 0
     record = delete_instance_record(args.context)
-    print_json({
-        "schema": "dev.xenoid.instance-delete/v1",
-        "ok": True,
-        "dryRun": False,
-        "instance": args.context.public_dict(),
-        "engine": engine,
-        "record": record,
-    })
+    emit_result(
+        {
+            "schema": "dev.xenoid.instance-delete/v1",
+            "ok": True,
+            "dryRun": False,
+            "instance": args.context.public_dict(),
+            "engine": engine,
+            "record": record,
+        },
+        args,
+        view="delete",
+    )
     return 0
 
 
@@ -1371,7 +1493,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 def cmd_stop(args: argparse.Namespace) -> int:
     with cli_operation_lock(args):
         result = runtime(args).stop()
-    print_json(result)
+    emit_result(result, args, view="stop")
     return 0 if result.get("ok") else 1
 
 
@@ -1382,31 +1504,34 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 
 def cmd_view(args: argparse.Namespace) -> int:
-    if args.web:
-        if not 1 <= args.port <= 65535:
-            raise InstanceError("listen_port_invalid")
-        host = "[::1]" if args.bind == "::1" else args.bind
-        url = f"http://{host}:{args.port}/"
-        try:
-            opened = webbrowser.open(url)
-        except OSError:
-            opened = False
-        print_json({"ok": opened, "url": url, **({} if opened else {"error": "browser_open_failed"})})
-        return 0 if opened else 1
     result = runtime(args).view()
-    print_json(result)
+    emit_result(result, args)
     return 0 if result.get("ok") else 1
 
 
 def cmd_console(args: argparse.Namespace) -> int:
     from .remote_service import ServiceError, serve_console
 
+    raw_scopes = getattr(args, "scopes", None)
+    if raw_scopes:
+        scopes: tuple[str, ...] = tuple(
+            s.strip() for s in str(raw_scopes).split(",") if s.strip()
+        )
+    else:
+        base = ["read", "control", "inspect", "admin"]
+        if bool(getattr(args, "allow_root", False)):
+            base.append("root")
+        scopes = tuple(base)
     try:
         return serve_console(
             args.project_root,
             bind=args.bind,
             port=args.port,
-            open_browser=args.open_browser,
+            open_browser=bool(getattr(args, "open_browser", True)),
+            scopes=scopes,
+            instance=getattr(args, "console_instance", None) or getattr(args, "instance", None),
+            copy_token=bool(getattr(args, "copy_token", True)),
+            human=resolve_output_mode(args) == "human",
         )
     except ServiceError as exc:
         raise InstanceError(exc.code) from exc
@@ -1429,13 +1554,15 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     store = SnapshotStore(runtime(args))
     if args.snapshot_action == "list":
         result = store.list()
-    elif args.snapshot_action == "create":
+        emit_result(result, args, view="snapshot_list")
+        return 0 if result.get("ok") is True else 1
+    if args.snapshot_action == "create":
         result = store.create(args.name, description=args.description)
     elif args.snapshot_action == "restore":
         result = store.restore(args.name)
     else:
         result = store.delete(args.name)
-    print_json(result)
+    emit_result(result, args)
     return 0 if result.get("ok") is True else 1
 
 
@@ -1528,7 +1655,11 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         result = exc.as_dict()
     except InstanceError as exc:
         result = FleetError(exc.code).as_dict()
-    print_json(_public_fleet_result(result))
+    emit_result(
+        _public_fleet_result(result),
+        args,
+        view="fleet_status" if action == "status" else None,
+    )
     return 0 if result.get("ok") is True else 1
 
 
@@ -1585,13 +1716,26 @@ def _status_recommended_action(result: Mapping[str, Any]) -> str:
 def cmd_status(args: argparse.Namespace) -> int:
     result = runtime(args).status()
     result["recommendedAction"] = _status_recommended_action(result)
-    print_json(result)
+    emit_result(result, args, view="status")
     return 0 if result.get("ok") else 1
 
 
 def cmd_adb(args: argparse.Namespace) -> int:
-    result = runtime(args).adb(args.adb_args)
-    print_json(result)
+    adb_args = list(args.adb_args)
+    is_interactive_cmd = bool(
+        adb_args in (["shell"], ["logcat"])
+        or getattr(args, "interactive", False)
+    )
+    use_tty = (
+        is_interactive_cmd
+        and resolve_output_mode(args) == "human"
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
+    result = runtime(args).adb(adb_args, interactive=use_tty)
+    if use_tty:
+        return 0 if result.get("ok") else int(result.get("returncode") or 1)
+    emit_result(result, args)
     return 0 if result.get("ok") else 1
 
 
@@ -1695,21 +1839,6 @@ def cmd_daemon_install(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
-def cmd_daemon_start(args: argparse.Namespace) -> int:
-    mgr = runtime(args)
-    bootstrap = mgr.reconcile_bootstrap()
-    proxy = (
-        mgr.reconcile_proxy_desired()
-        if bootstrap.get("controlReady") is True
-        else {"ok": False, "skipped": True}
-    )
-    result = {
-        "ok": bool(bootstrap.get("ok") and proxy.get("ok")),
-        "bootstrap": bootstrap,
-        "proxyConverged": proxy,
-    }
-    print_json(result)
-    return 0 if result["ok"] else 1
 _PROXY_ENDPOINT_SCHEMES = {"http", "https", "socks5", "socks5h"}
 _PROXY_URI_SCHEMES = {
     "anytls",
@@ -1822,11 +1951,16 @@ def _sanitize_proxy_result(value: Any) -> Any:
     return value
 
 
-def _emit_proxy_result(result: dict[str, Any]) -> int:
+def _emit_proxy_result(
+    result: dict[str, Any],
+    args: Optional[argparse.Namespace] = None,
+    *,
+    view: Optional[str] = None,
+) -> int:
     sanitized = _sanitize_proxy_result(result)
     if not isinstance(sanitized, dict):
         sanitized = _proxy_failure("proxy_request_failed")
-    print_json(sanitized)
+    emit_result(sanitized, args, view=view)
     return 0 if sanitized.get("ok") is True else 1
 
 
@@ -1995,6 +2129,11 @@ def _uri_lines_kind(text: str) -> Optional[str]:
             return None
         schemes.append(scheme)
     if len(lines) == 1 and schemes[0] in _PROXY_ENDPOINT_SCHEMES:
+        parsed = urlsplit(lines[0])
+        if schemes[0] in {"http", "https"} and (
+            (parsed.path and parsed.path != "/") or bool(parsed.query)
+        ):
+            return "subscription"
         return "endpoint"
     return "uri_list"
 
@@ -2158,7 +2297,7 @@ def cmd_proxy_status(args: argparse.Namespace) -> int:
         args,
         lambda controller: controller.status(check=args.check),
     )
-    return _emit_proxy_result(result)
+    return _emit_proxy_result(result, args, view="proxy_status")
 
 
 def cmd_proxy_set(args: argparse.Namespace) -> int:
@@ -2238,7 +2377,9 @@ def cmd_proxy_list(args: argparse.Namespace) -> int:
             "selectedNode": selected if isinstance(selected, str) else "",
             "nodes": nodes,
             "complete": len(nodes) == node_count,
-        }
+        },
+        args,
+        view="proxy_list",
     )
 
 
@@ -2571,174 +2712,6 @@ def _location_stage(
         store.mark_staged(runtime_epoch)
 
 
-def _location_converge(
-    args: argparse.Namespace,
-    manager: RuntimeManager,
-    store: LocationStateStore,
-    *,
-    rebind_proxy: bool,
-) -> dict[str, Any]:
-    """Drive the persisted location transaction to a verified steady state."""
-    recreated = False
-    verify_failures = 0
-    repairs = 0
-    verified_payload: Optional[dict[str, Any]] = None
-
-    def repair_if_possible() -> bool:
-        nonlocal repairs
-        if repairs >= 1:
-            return False
-        repairs += 1
-        reconciled = manager.reconcile_bootstrap()
-        return bool(
-            isinstance(reconciled, dict)
-            and reconciled.get("transportReady") is True
-            and reconciled.get("controlReady") is True
-        )
-
-    for _ in range(12):
-        state = store.load()
-        if state is None:
-            raise LocationError("location_state_missing")
-        epoch = _location_epoch(manager)
-        client: Optional[DaemonClient] = None
-        android: Optional[dict[str, Any]] = None
-        if epoch:
-            reconciled = manager.reconcile_bootstrap()
-            if (
-                isinstance(reconciled, dict)
-                and reconciled.get("transportReady") is True
-                and reconciled.get("controlReady") is True
-            ):
-                client = daemon(args, manager)
-                android = _location_android_status(client)
-        action = convergence_action(state, android, epoch)
-        step = action.get("step")
-        if step == "noop":
-            break
-        if step == "bootstrap":
-            started = manager.start(
-                wait=True,
-                install_daemon_apk=_location_daemon_apk(args),
-                start_colima=manager.should_use_colima(),
-                adb_root=False,
-                skip_preflight=True,
-                recreate=False,
-                defer_proxy=True,
-            )
-            if not isinstance(started, dict) or started.get("ok") is not True:
-                raise LocationError("location_runtime_start_failed")
-            continue
-        if step == "stage":
-            if not epoch or client is None:
-                raise LocationError("daemon_unreachable")
-            try:
-                _location_stage(store, client, state, epoch, mark=True)
-            except LocationError as failure:
-                if failure.code in _LOCATION_REPAIRABLE_CODES and repair_if_possible():
-                    continue
-                raise
-            if action.get("recreate"):
-                store.arm_restart()
-            continue
-        if step == "recreate":
-            started = manager.start(
-                wait=True,
-                install_daemon_apk=_location_daemon_apk(args),
-                start_colima=manager.should_use_colima(),
-                adb_root=False,
-                skip_preflight=True,
-                recreate=True,
-                defer_proxy=True,
-            )
-            if not isinstance(started, dict) or started.get("ok") is not True:
-                raise LocationError("location_recreate_failed")
-            recreated = True
-            continue
-        if step == "resume":
-            store.mark_restarted(str(action["runtimeEpoch"]))
-            continue
-        if step == "verify":
-            if not epoch or client is None:
-                raise LocationError("daemon_unreachable")
-            if action.get("restage"):
-                try:
-                    _location_stage(store, client, state, epoch, mark=False)
-                except LocationError as failure:
-                    if failure.code in _LOCATION_REPAIRABLE_CODES and repair_if_possible():
-                        continue
-                    raise
-                state = store.load()
-                if state is None:
-                    raise LocationError("location_state_missing")
-            digest = store.target_profile(state)["identityDigest"]
-            verified = client.location_verify(digest, epoch)
-            if (
-                isinstance(verified, dict)
-                and verified.get("ok") is True
-                and verified.get("verified") is True
-            ):
-                verified_payload = verified
-                if action.get("promote"):
-                    store.promote(epoch)
-                else:
-                    store.mark_validated(epoch)
-                continue
-            if not action.get("promote"):
-                # Active refresh failed read-back: escalate once into the pending
-                # restore transaction so the identity is restaged and the container
-                # epoch rotates exactly once through the same crash-safe path.
-                active = state.get("active")
-                if not isinstance(active, Mapping):
-                    raise LocationError(_location_error_code(verified, "location_identity_unverified"))
-                store.reopen_active_transaction()
-                continue
-            verify_code = _location_error_code(verified, "location_identity_unverified")
-            if verify_code in _LOCATION_REPAIRABLE_CODES and repair_if_possible():
-                continue
-            # A fresh container can outlast one verify budget while the data
-            # call comes up after the app-data wipe; allow exactly one retry.
-            verify_failures += 1
-            if verify_failures < 2:
-                continue
-            raise LocationError(verify_code)
-        raise LocationError("location_phase_invalid")
-    else:
-        raise LocationError("location_convergence_failed")
-
-    legacy_cleaned = True
-    try:
-        store.drop_legacy()
-    except LocationError:
-        legacy_cleaned = False
-    proxy_rebind: dict[str, Any] = {"ok": True, "skipped": True}
-    if rebind_proxy:
-        try:
-            rebound = manager.reconcile_proxy_desired()
-            proxy_rebind = rebound if isinstance(rebound, dict) else _location_failure(
-                "proxy_reconcile_failed"
-            )
-        except Exception:
-            proxy_rebind = _location_failure("proxy_reconcile_failed")
-    state = store.load()
-    proxy_ok = proxy_rebind.get("ok") is True
-    result: dict[str, Any] = {
-        "ok": proxy_ok,
-        "recreated": recreated,
-        "identity": public_summary(state),
-        "android": masked_android_status(verified_payload),
-        "proxyRebind": proxy_rebind,
-    }
-    if not proxy_ok:
-        result["error"] = _location_error_code(
-            proxy_rebind,
-            "proxy_reconcile_failed",
-        )
-    if not legacy_cleaned:
-        result["legacyCleanup"] = False
-    return result
-
-
 def cmd_location_list(args: argparse.Namespace) -> int:
     try:
         store = LocationStateStore(args.context.state_root)
@@ -2756,7 +2729,7 @@ def cmd_location_list(args: argparse.Namespace) -> int:
         }
     except (CellularError, LocationError) as exc:
         result = _location_failure(exc.code)
-    print_json(result)
+    emit_result(result, args, view="location_list")
     return 0 if result.get("ok") else 1
 
 
@@ -2796,12 +2769,26 @@ def cmd_location_status(args: argparse.Namespace) -> int:
                 and epoch
                 and android.get("runtimeEpoch") == epoch
             )
-        result = {"ok": bool(checked), "host": host, "android": android}
+        result: dict[str, Any] = {"ok": bool(checked), "host": host, "android": android}
+        if bool(getattr(args, "verbose", False)) and epoch:
+            props: dict[str, str] = {}
+            for name in (
+                "persist.xenoid.radio.profile_digest",
+                "persist.xenoid.radio.lte_band",
+                "persist.xenoid.radio.lte_bandwidth_khz",
+                "gsm.operator.numeric",
+                "gsm.sim.state",
+                "persist.sys.locale",
+                "persist.sys.timezone",
+            ):
+                out = manager.adb(["shell", "getprop", name])
+                props[name] = out.get("stdout", "").strip() if out.get("ok") else ""
+            result["radio"] = props
     except (CellularError, LocationError, InstanceError) as exc:
         result = _location_failure(exc.code)
     except Exception:
         result = _location_failure("location_status_failed")
-    print_json(result)
+    emit_result(result, args, view="location_status")
     return 0 if result.get("ok") else 1
 
 
@@ -2812,23 +2799,37 @@ def cmd_location_set(args: argparse.Namespace) -> int:
         target = normalize_country(args.country)
         store.ensure(args.context.instance_id, target)
         store.set_desired(target)
-        if manager.location_runtime_container_id() is None:
+        stage_only = bool(getattr(args, "stage", False))
+        if stage_only or manager.location_runtime_container_id() is None:
             state = store.load()
-            result = {
+            result: dict[str, Any] = {
                 "ok": True,
                 "pending": True,
+                "staged": stage_only,
                 "host": public_summary(state),
                 "nextActions": [
                     f"./xenoid --instance {args.context.instance_name} up",
                 ],
             }
         else:
-            result = _location_converge(args, manager, store, rebind_proxy=True)
+            converged = _execute_convergence(
+                args,
+                manager=manager,
+                skip_build=True,
+            )
+            state = store.load()
+            result = {
+                "ok": converged.get("ok") is True,
+                "identity": public_summary(state),
+                "convergence": converged,
+            }
+            if result["ok"] is not True:
+                result["error"] = str(converged.get("error") or "location_convergence_failed")
     except (CellularError, LocationError, InstanceError) as exc:
         result = _location_failure(exc.code)
     except Exception:
         result = _location_failure("location_convergence_failed")
-    print_json(result)
+    emit_result(result, args)
     return 0 if result.get("ok") else 1
 
 
@@ -2875,51 +2876,26 @@ def cmd_location_set_coords(args: argparse.Namespace) -> int:
 
 
 def cmd_location_apply(args: argparse.Namespace) -> int:
-    """Explicitly converge the persisted Location state."""
+    """Explicitly converge the persisted Location state through ConvergenceExecutor."""
     try:
         manager = runtime(args)
         store = LocationStateStore(args.context.state_root, manager.cfg.network_dns_servers)
         default = normalize_country(args.default) if args.default else None
         state, _ = store.ensure(args.context.instance_id, default)
         store.set_desired(str(state["desiredCountry"]))
-        result = _location_converge(args, manager, store, rebind_proxy=False)
+        converged = _execute_convergence(args, manager=manager, skip_build=True)
+        result: dict[str, Any] = {
+            "ok": converged.get("ok") is True,
+            "identity": public_summary(store.load()),
+            "convergence": converged,
+        }
+        if result["ok"] is not True:
+            result["error"] = str(converged.get("error") or "location_convergence_failed")
     except (CellularError, LocationError, InstanceError) as exc:
         result = _location_failure(exc.code)
     except Exception:
         result = _location_failure("location_convergence_failed")
-    print_json(result)
-    return 0 if result.get("ok") else 1
-
-
-def cmd_cellular_status(args: argparse.Namespace) -> int:
-    """Low-level radio smoke view: daemon location state plus radio properties."""
-    try:
-        manager = runtime(args)
-        store = LocationStateStore(args.context.state_root)
-        try:
-            host = public_summary(store.load())
-        except LocationError:
-            host = {"state": "invalid"}
-        client = bootstrap_client(args)
-        location = masked_android_status(client.location_status())
-        props: dict[str, str] = {}
-        for name in (
-            "persist.xenoid.radio.profile_digest",
-            "persist.xenoid.radio.lte_band",
-            "persist.xenoid.radio.lte_bandwidth_khz",
-            "gsm.operator.numeric",
-            "gsm.sim.state",
-            "persist.sys.locale",
-            "persist.sys.timezone",
-        ):
-            out = manager.adb(["shell", "getprop", name])
-            props[name] = out.get("stdout", "").strip() if out.get("ok") else ""
-        result = {"ok": bool(location.get("ok")), "host": host, "radio": props, "location": location}
-    except (CellularError, LocationError, InstanceError) as exc:
-        result = _location_failure(exc.code)
-    except Exception:
-        result = _location_failure("cellular_status_failed")
-    print_json(result)
+    emit_result(result, args)
     return 0 if result.get("ok") else 1
 
 
@@ -2935,38 +2911,24 @@ def cmd_root_exec(args: argparse.Namespace) -> int:
     return 0 if result.get("ok", False) else 1
 
 
-def cmd_frida_fetch(args: argparse.Namespace) -> int:
-    result = runtime(args).fetch_frida(version=args.version, arch=args.arch, out_dir=args.out_dir)
-    print_json(result)
-    return 0 if result.get("ok") else 1
-
 def cmd_frida_install(args: argparse.Namespace) -> int:
-    result = runtime(args).install_frida(
-        version=args.version,
-        arch=args.arch,
-        out_dir=args.out_dir,
-        remote_path=args.remote_path,
-    )
-    print_json(result)
-    return 0 if result.get("ok") else 1
-
-
-
-def cmd_frida_deploy_scripts(args: argparse.Namespace) -> int:
-    result = runtime(args).deploy_frida_scripts(args.scripts_dir, args.remote_dir)
-    print_json(result)
+    from_file = getattr(args, "from_file", None)
+    if from_file:
+        result = runtime(args).deploy_frida(from_file, args.remote_path)
+    else:
+        result = runtime(args).install_frida(
+            version=args.version,
+            arch=args.arch,
+            out_dir=args.out_dir,
+            remote_path=args.remote_path,
+        )
+    emit_result(result, args)
     return 0 if result.get("ok") else 1
 
 
 def cmd_frida_load_script(args: argparse.Namespace) -> int:
     result = runtime(args).load_frida_script(args.package, args.script, spawn=args.spawn, oneshot=args.oneshot)
-    print_json(result)
-    return 0 if result.get("ok") else 1
-
-
-def cmd_frida_deploy(args: argparse.Namespace) -> int:
-    result = runtime(args).deploy_frida(args.path, args.remote_path)
-    print_json(result)
+    emit_result(result, args)
     return 0 if result.get("ok") else 1
 
 
@@ -3070,33 +3032,10 @@ def cmd_device_apply(args: argparse.Namespace) -> int:
         if result.get("ok") is True:
             result["rotated"] = requested["rotated"]
             result["adopted"] = requested["adopted"]
-    if args.generate_frida:
-        result = {
-            "daemon": result,
-            "fridaProfile": manager.generate_profile_frida(
-                args.profile,
-                args.frida_out,
-                True,
-            ),
-        }
-        result["ok"] = bool(
-            result["daemon"].get("ok")
-            and result["fridaProfile"].get("ok")
-        )
-    print_json(result)
+    emit_result(result, args)
     return 0 if result.get("ok", False) else 1
 
 
-def cmd_device_generate_service_frida(args: argparse.Namespace) -> int:
-    result = runtime(args).generate_service_frida(args.profile, args.out, args.keep_unique)
-    print_json(result)
-    return 0 if result.get("ok") else 1
-
-
-def cmd_device_generate_frida(args: argparse.Namespace) -> int:
-    result = runtime(args).generate_profile_frida(args.profile, args.out, args.keep_unique)
-    print_json(result)
-    return 0 if result.get("ok") else 1
 
 
 def cmd_device_set(args: argparse.Namespace) -> int:
@@ -4623,40 +4562,6 @@ def cmd_device_regenerate(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
-def cmd_automation_plan(args: argparse.Namespace) -> int:
-    result = runtime(args).automation_plan(args.script)
-    print_json(result)
-    return 0 if result.get("ok") else 1
-
-
-def cmd_automation_run_host(args: argparse.Namespace) -> int:
-    manager = runtime(args)
-    if args.execute:
-        reconciled = manager.reconcile_bootstrap()
-        if (
-            reconciled.get("transportReady") is not True
-            or reconciled.get("controlReady") is not True
-        ):
-            result = {
-                "ok": False,
-                "error": _bootstrap_error(reconciled),
-                "bootstrap": reconciled,
-            }
-            print_json(result)
-            return 1
-    result = manager.automation_run_host(
-        args.script,
-        execute=args.execute,
-        endpoint=daemon(args, manager).base,
-    )
-    print_json(result)
-    return 0 if result.get("ok") else 1
-
-
-def cmd_automation_run(args: argparse.Namespace) -> int:
-    result = bootstrap_client(args).run_automation(args.script)
-    print_json(result)
-    return 0 if result.get("ok", False) else 1
 
 def _read_automation_source(path: Path) -> str:
     if not path.is_file():
@@ -4874,7 +4779,11 @@ def cmd_app_list(args: argparse.Namespace) -> int:
         scope = "system"
     else:
         scope = "all"
-    return _emit_research_result(args, _research(args, mutate=False).app_list(scope=scope))
+    return _emit_research_result(
+        args,
+        _research(args, mutate=False).app_list(scope=scope),
+        view="app_list",
+    )
 
 
 def cmd_app_info(args: argparse.Namespace) -> int:
@@ -5183,7 +5092,22 @@ def cmd_gc(args: argparse.Namespace) -> int:
         include_fstrim=bool(args.include_fstrim),
         instance_name=getattr(args, "instance_name", None),
     )
-    print_json(result)
+    if bool(getattr(args, "prune_backups", False)) and not bool(args.dry_run):
+        pruned: dict[str, Any] = {}
+        for row in list_instances(project_root=args.project_root):
+            name = str(row.get("instanceName") or "")
+            if not name:
+                continue
+            try:
+                ctx, cfg, lease = resolve_instance(name, project_root=args.project_root)
+                with instance_operation_lock(ctx.state_root):
+                    mgr = RuntimeManager(ctx, cfg, lease)
+                    mgr.operation_lock_held = True
+                    pruned[name] = SnapshotStore(mgr).prune_backups()
+            except Exception as exc:
+                pruned[name] = {"ok": False, "error": getattr(exc, "code", "prune_backups_failed")}
+        result["prunedBackups"] = pruned
+    emit_result(result, args)
     return 0 if result.get("ok") is True else 1
 
 
@@ -5271,62 +5195,6 @@ def cmd_network(args: argparse.Namespace) -> int:
     )
 
 
-class _InstrumentationDaemonAdapter:
-    def __init__(self, args: argparse.Namespace, manager: RuntimeManager) -> None:
-        self._args = args
-        self._manager = manager
-        self._client: Optional[DaemonClient] = None
-
-    def reset(self) -> None:
-        self._client = None
-
-    def _ready_client(self) -> DaemonClient:
-        if self._client is None:
-            _require_daemon_bootstrap(self._manager)
-            self._client = daemon(self._args, self._manager)
-        return self._client
-
-    def app_install(self, path: str) -> dict[str, Any]:
-        return self._ready_client().app_install(path)
-
-    def screenshot(self, max_size: int = 1080, fmt: str = "png", quality: int = 85) -> bytes:
-        return self._ready_client().screenshot(max_size, fmt, quality)
-
-
-def cmd_test_instrument(args: argparse.Namespace) -> int:
-    with cli_operation_lock(args):
-        args._operation_lock_held = True
-        mgr = runtime(args)
-        adapter = _InstrumentationDaemonAdapter(args, mgr)
-
-        def restore_snapshot(name: str) -> dict[str, Any]:
-            adapter.reset()
-            restored = SnapshotStore(mgr).restore(name)
-            adapter.reset()
-            return restored
-
-        runner = InstrumentationRunner(mgr, adapter, snapshot_restore=restore_snapshot)
-        try:
-            report = runner.run(
-                app_apk=args.app_apk,
-                test_apk=args.test_apk,
-                runner=args.runner,
-                args=args.test_args or None,
-                snapshot=args.snapshot,
-                junit_out=args.junit_out,
-                artifacts_dir=args.artifacts_dir,
-                timeout_seconds=args.timeout_seconds,
-            )
-        except InstanceError as exc:
-            payload = exc.as_dict()
-            payload.setdefault("schema", INSTRUMENTATION_SCHEMA)
-            print_json(payload)
-            return 1
-        print_json(report)
-        exit_code = report.get("exitCode")
-        if type(exit_code) is int:
-            return exit_code
-        return 0 if report.get("ok") is True else 1
 
 
 def cmd_capture(args: argparse.Namespace) -> int:
@@ -5419,10 +5287,6 @@ def cmd_hide_deploy(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
-def cmd_hide_deploy_overlay(args: argparse.Namespace) -> int:
-    result = runtime(args).deploy_hide_helper(args.path, args.remote_path)
-    print_json(result)
-    return 0 if result.get("ok") else 1
 
 
 
@@ -5469,35 +5333,6 @@ def cmd_hide_apply(args: argparse.Namespace) -> int:
     return 0 if result.get("ok", False) else 1
 
 
-def cmd_ota_make(args: argparse.Namespace) -> int:
-    result = runtime(args).make_ota_bundle(
-        args.version,
-        channel=args.channel,
-        min_runtime_schema=args.min_runtime_schema,
-        signing_key=str(Path(args.signing_key_file).expanduser().absolute()) if args.signing_key_file else None,
-    )
-    print_json(result)
-    return 0 if result.get("ok") else 1
-
-
-def cmd_ota_install_bundle(args: argparse.Namespace) -> int:
-    result = runtime(args).apply_ota_bundle(
-        args.bundle, pubkey_b64=args.pubkey, require_signature=args.require_signature,
-    )
-    print_json(result)
-    return 0 if result.get("ok") else 1
-
-
-def cmd_ota_check(args: argparse.Namespace) -> int:
-    result = transport_client(args).ota_check()
-    print_json(result)
-    return 0 if result.get("ok", False) else 1
-
-
-def cmd_ota_apply(args: argparse.Namespace) -> int:
-    result = bootstrap_client(args).ota_apply(args.channel)
-    print_json(result)
-    return 0 if result.get("ok", False) else 1
 
 
 
@@ -5528,190 +5363,116 @@ def cmd_ebpf_action(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def cmd_mcp_serve(args: argparse.Namespace) -> int:
+    from .mcp_server import main as mcp_main
+
+    return int(mcp_main())
+
+
 def cmd_mcp_config(args: argparse.Namespace) -> int:
+    portable = bool(getattr(args, "portable", False))
+    instance_name = getattr(getattr(args, "context", None), "instance_name", None) or args.instance_name
+    if portable:
+        command = "xenoid-mcp"
+        cmd_args: list[str] = []
+        env: dict[str, str] = {"XENOID_INSTANCE": instance_name}
+    else:
+        entry = args.project_root / "xenoid"
+        command = str(entry) if entry.is_file() else "xenoid"
+        cmd_args = ["mcp", "serve"]
+        env = {
+            "XENOID_PROJECT": str(args.project_root),
+            "XENOID_INSTANCE": instance_name,
+        }
     print_json({
         "mcpServers": {
             "xenoid": {
-                "command": "xenoid-mcp",
-                "args": [],
-                "env": {
-                    "XENOID_INSTANCE": args.context.instance_name,
-                },
+                "command": command,
+                "args": cmd_args,
+                "env": env,
             }
         }
     })
     return 0
 
 
+def cmd_service(args: argparse.Namespace) -> int:
+    from .remote_service import main as service_main
+
+    return int(service_main(list(getattr(args, "service_args", []))))
+
+
+def cmd_build_list(args: argparse.Namespace) -> int:
+    print_json({"ok": True, "targets": list(ALL_TARGETS)})
+    return 0
+
+
+def _target_cli_alias(target: str) -> str:
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", target).lower()
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="xenoid", description="Xenoid Android runtime CLI")
+    p = argparse.ArgumentParser(
+        prog="xenoid",
+        description="Xenoid clean-room ARM64 Android runtime CLI",
+    )
     p.add_argument(
         "--instance",
         help="immutable instance name (default: XENOID_INSTANCE or default)",
     )
+    p.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="force machine-readable JSON output even on an interactive terminal",
+    )
+    p.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("auto", "human", "json"),
+        default="auto",
+        help="output format (default: auto — human on TTY, JSON on pipes/scripts)",
+    )
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="top_command", required=True)
 
-    s = sub.add_parser("install-runtime", help="install macOS runtime dependencies via Homebrew and start Colima")
-    s.add_argument("--dry-run", action="store_true")
-    s.set_defaults(func=cmd_install_runtime)
-
-    s = sub.add_parser("doctor", help="check installation, host dependencies, and the live runtime")
-    s.add_argument("--full", action="store_true", help="also build artifacts and run exhaustive runtime smoke checks")
-    s.add_argument("--require-runtime", action="store_true", help="fail when Android is not running and ready")
-    s.add_argument("--out", help="also write the JSON report to this path")
-    s.set_defaults(func=cmd_doctor)
-
-    s = sub.add_parser("up", help="converge the complete Xenoid production runtime")
-    s.add_argument("--dry-run", action="store_true")
-    s.add_argument("--skip-build", action="store_true", help="validate and use existing artifact records without compiling")
-    s.set_defaults(func=cmd_up)
-
-
-    s = sub.add_parser("linux-binderfs", help="setup Linux binderfs devices for redroid")
-    s.add_argument("--dry-run", action="store_true")
-    s.set_defaults(func=cmd_linux_binderfs)
-
-
-
-    s = sub.add_parser("runtime-build-image", help="build custom redroid Docker image with Xenoid payloads")
-    s.add_argument("--image", help="base redroid image")
-    s.add_argument("--dry-run", action="store_true")
-    s.set_defaults(func=cmd_runtime_build_image)
-
-    s = sub.add_parser("runtime-context", help="create custom redroid Docker build context with Xenoid payloads")
-    s.add_argument("--image", help="base redroid image")
-    s.set_defaults(func=cmd_runtime_context)
-
-    s = sub.add_parser("make-rootfs", help="build/refresh ext4 rootfs+data loop images for the pivot entrypoint")
-    s.set_defaults(func=cmd_make_rootfs)
-
-    s = sub.add_parser("build", help="build daemon APK and native helpers")
-    bsub = s.add_subparsers(required=True)
-    for command, target in (
-        ("daemon", "daemon"),
-        ("keymint", "keymint"),
-        ("input", "input"),
-        ("hide", "hide"),
-        ("profile", "profile"),
-        ("netctl", "netctl"),
-        ("gralloc", "gralloc"),
-        ("hwcomposer", "hwcomposer"),
-        ("ril", "ril"),
-        ("radio-config", "radioConfig"),
-    ):
-        build_target = bsub.add_parser(command)
-        build_target.set_defaults(
-            artifact_target=target,
-            artifact_force=target == "keymint",
-            func=cmd_build_target,
-        )
-    build_all = bsub.add_parser("all")
-    build_all.add_argument(
-        "--force",
-        action="store_true",
-        help="rebuild every artifact and verify deterministic output",
-    )
-    build_all.set_defaults(func=cmd_build_all)
-
-    s = sub.add_parser("verify-release", help="verify a Xenoid release bundle manifest and required artifacts")
-    s.add_argument("archive")
-    s.set_defaults(func=cmd_verify_release)
-
-    s = sub.add_parser("package-release", help="package transferable Xenoid release bundle")
-    s.add_argument("--version", default=__version__)
-    s.set_defaults(func=cmd_package_release)
-
-
-    s = sub.add_parser("instance", help="list initialized Xenoid instances")
-    instance_sub = s.add_subparsers(dest="instance_command", required=True)
-    instance_list = instance_sub.add_parser("list", help="list initialized instances")
-    instance_list.set_defaults(func=cmd_instance_list)
-
-    s = sub.add_parser("config", help="show or update selected instance config")
-    csub = s.add_subparsers(required=True)
-    cs = csub.add_parser("show")
-    cs.set_defaults(func=cmd_config_show)
-    cset = csub.add_parser("set")
-    cset.add_argument("--backend")
-    cset.add_argument("--image")
-    cset.add_argument("--gpu-mode", choices=["auto", "drm", "guest"])
-    cset.add_argument("--gpu-render-node")
-    cset.add_argument("--display-refresh-hz", type=int, choices=[60, 120])
-    cset.add_argument("--memory-mb", type=int)
-    cset.add_argument("--cpus", type=float)
-    cset.add_argument("--shm-size-mb", type=int)
-    cset.add_argument("--pids-limit", type=int)
-    cset.add_argument("--runtime-image-tag")
-    cset.add_argument("--docker-context")
-    cset.add_argument(
-        "--network-dns-server",
-        dest="network_dns_servers",
-        action="append",
-        metavar="ADDRESS",
-    )
-    cset.add_argument("--auto-build-runtime-image", action=argparse.BooleanOptionalAction, default=None)
-    cset.set_defaults(func=cmd_config_set)
+    # ------------------------------------------------------------------
+    # Everyday lifecycle & setup
+    # ------------------------------------------------------------------
     s = sub.add_parser(
-        "google-services",
-        help="manage the optional pinned Google Mobile Services runtime",
+        "setup",
+        aliases=["install-runtime"],
+        help="install host runtime dependencies (macOS Colima/Docker/ADB or Linux binderfs)",
     )
-    google = s.add_subparsers(required=True)
-    google_import = google.add_parser(
-        "import-mindthegapps",
-        help="verify and import the pinned official MindTheGapps source release",
+    s.add_argument("--dry-run", action="store_true")
+    setup_mode = s.add_mutually_exclusive_group()
+    setup_mode.add_argument(
+        "--runtime-only",
+        action="store_true",
+        help="install only container/ADB/scrcpy runtime dependencies (skip Rust/NDK/JDK)",
     )
-    google_import.add_argument("archive")
-    google_import.add_argument("certificate")
-    google_import.set_defaults(func=cmd_google_services_import)
-    google_import_microg = google.add_parser(
-        "import-microg",
-        help="verify and import the pinned official microG GmsCore and GsfProxy APKs",
+    setup_mode.add_argument(
+        "--with-build-tools",
+        action="store_true",
+        help="also install JDK, Android SDK/NDK, CMake, Rust, and cargo-ndk for source builds",
     )
-    google_import_microg.add_argument("gmscore")
-    google_import_microg.add_argument("gsfproxy")
-    google_import_microg.set_defaults(func=cmd_google_services_import_microg)
-    google_releases = google.add_parser(
-        "releases",
-        help="list the pinned Google services release registry",
-    )
-    google_releases.set_defaults(func=cmd_google_services_registry)
-    google_status = google.add_parser(
-        "status",
-        help="show configured, bound, image, rootfs, and live runtime state",
-    )
-    google_status.add_argument("--require-runtime", action="store_true")
-    google_status.set_defaults(func=cmd_google_services_status)
-    google_rollback = google.add_parser("rollback-store", help="restore the pinned factory Phonesky APK by removing its installed update")
-    google_rollback.set_defaults(func=cmd_google_services_rollback_store)
-    google_enable = google.add_parser(
-        "enable",
-        help="enable the pinned release before first Android data creation",
-    )
-    google_enable.add_argument(
-        "--release",
-        default=MICROG_PLAY_RELEASE,
-        choices=list(registered_releases(selectable_only=True)),
-    )
-    google_enable.set_defaults(func=cmd_google_services_enable)
-    google_disable = google.add_parser(
-        "disable",
-        help="disable Google services before first Android data creation",
-    )
-    google_disable.set_defaults(func=cmd_google_services_disable)
+    s.set_defaults(func=cmd_setup)
 
+    def add_resource_flags(command: argparse.ArgumentParser) -> None:
+        command.add_argument("--gpu-mode", choices=["auto", "drm", "guest"])
+        command.add_argument("--gpu-render-node")
+        command.add_argument("--display-refresh-hz", type=int, choices=[60, 120])
+        command.add_argument("--memory-mb", type=int)
+        command.add_argument("--cpus", type=float)
+        command.add_argument("--shm-size-mb", type=int)
+        command.add_argument("--pids-limit", type=int)
 
-    s = sub.add_parser("init", help="initialize the selected immutable instance")
+    s = sub.add_parser("init", help="initialize the selected immutable instance (auto-detects host OS)")
     s.add_argument("--image")
     s.add_argument("--backend")
-    s.add_argument("--gpu-mode", choices=["auto", "drm", "guest"])
-    s.add_argument("--gpu-render-node")
-    s.add_argument("--display-refresh-hz", type=int, choices=[60, 120])
-    s.add_argument("--memory-mb", type=int)
-    s.add_argument("--cpus", type=float)
-    s.add_argument("--shm-size-mb", type=int)
-    s.add_argument("--pids-limit", type=int)
-    s.add_argument("--config", help="operational config template to merge (e.g. examples/config-macos-colima.json)")
+    s.add_argument("--country", metavar="ISO", help="stage initial location country (e.g. US, GB, JP) before first boot")
+    add_resource_flags(s)
+    s.add_argument("--config", help="optional operational config template to merge")
     s.add_argument("--from", dest="from_instance", help="clone operational config from an existing instance")
     s.add_argument("--clone-data", action="store_true", help="copy Android data from --from")
     s.add_argument("--keep-device-identity", action="store_true", help="retain the cloned device identity")
@@ -5723,55 +5484,106 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.set_defaults(func=cmd_init)
 
-
-    s = sub.add_parser("start", help="start the low-level Android runtime without full Xenoid state convergence")
+    s = sub.add_parser("up", help="converge and start the complete Xenoid runtime")
     s.add_argument("--dry-run", action="store_true")
-    s.add_argument("--no-wait", action="store_true", help="do not wait for adb boot")
-    s.add_argument("--start-colima", action="store_true", help="run colima start before docker run")
-    s.add_argument("--install-daemon", help="install daemon APK after boot")
-    s.add_argument("--no-adb-root", action="store_true", help="skip adb root after boot")
-    s.add_argument("--skip-preflight", action="store_true", help="skip runtime preflight checks")
-    s.add_argument("--recreate", action="store_true", help="replace an existing container so image and runtime arguments take effect")
-    s.set_defaults(func=cmd_start)
+    s.add_argument("--skip-build", action="store_true", help="validate and use existing artifact records without compiling")
+    s.set_defaults(func=cmd_up)
 
     s = sub.add_parser("stop", help="stop and retain the owned Android runtime container")
     s.set_defaults(func=cmd_stop)
 
-    s = sub.add_parser(
-        "delete",
-        help="delete the selected instance and release its owned resources",
-    )
-    s.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="report the resources that would be released without deleting",
-    )
+    s = sub.add_parser("delete", help="delete the selected instance and release its owned resources")
+    s.add_argument("--dry-run", action="store_true", help="report the resources that would be released without deleting")
     s.set_defaults(func=cmd_delete)
 
-    s = sub.add_parser("logs", help="collect Docker/ADB runtime logs")
-    s.add_argument("--out-dir")
-    s.set_defaults(func=cmd_logs)
+    s = sub.add_parser("status", help="observe runtime state and report the recommended convergence action")
+    s.set_defaults(func=cmd_status)
 
-    def add_console_address(command: argparse.ArgumentParser) -> None:
-        command.add_argument("--bind", choices=("127.0.0.1", "localhost", "::1"), default=_CONSOLE_BIND)
-        command.add_argument("--port", type=int, default=_CONSOLE_PORT)
+    s = sub.add_parser("doctor", help="check host dependencies and live runtime health (strictly observational)")
+    s.add_argument("--full", action="store_true", help="run deep host and live runtime checks (strictly observational)")
+    s.add_argument("--require-runtime", action="store_true", help="fail when Android is not running and ready")
+    s.add_argument("--out", help="also write the JSON report to this path")
+    s.set_defaults(func=cmd_doctor)
 
-    s = sub.add_parser("console", help="run the authenticated Xenoid Web Console on loopback")
-    add_console_address(s)
-    s.add_argument("--open-browser", action="store_true")
-    s.set_defaults(func=cmd_console)
-
-    s = sub.add_parser("view", help="open scrcpy or the Xenoid Web Console")
-    s.add_argument("--web", action="store_true", help="open the URL of a running Web Console")
-    add_console_address(s)
+    s = sub.add_parser("view", help="open native scrcpy screen viewer for the selected instance")
     s.set_defaults(func=cmd_view)
 
-    s = sub.add_parser("screenshot", help="capture the screen to a private host file")
-    s.add_argument("--out", required=True, metavar="FILE")
-    s.add_argument("--max-size", type=int, default=1080, metavar="PIXELS")
-    s.add_argument("--format", choices=("png", "jpeg"), default="png")
-    s.add_argument("--quality", type=int, default=85)
-    s.set_defaults(func=cmd_screenshot)
+    s = sub.add_parser("console", help="launch the authenticated Xenoid Workbench web UI on loopback")
+    s.add_argument("--bind", choices=("127.0.0.1", "localhost", "::1"), default=_CONSOLE_BIND)
+    s.add_argument("--port", type=int, default=_CONSOLE_PORT)
+    s.add_argument("--instance", dest="console_instance", help="open directly into this instance workbench")
+    s.add_argument(
+        "--open-browser",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="open the Workbench in the default browser (default: --open-browser)",
+    )
+    s.add_argument(
+        "--scopes",
+        help="comma-separated token scopes (default: read,control,inspect,admin)",
+    )
+    s.add_argument(
+        "--allow-root",
+        action="store_true",
+        help="also grant the privileged root scope to the local console token",
+    )
+    s.add_argument(
+        "--copy-token",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="copy the ephemeral token to the clipboard via stdin (default: --copy-token)",
+    )
+    s.set_defaults(func=cmd_console)
+
+    # ------------------------------------------------------------------
+    # Instance, config, snapshot & fleet management
+    # ------------------------------------------------------------------
+    s = sub.add_parser("instance", help="list, create, clone, or delete Xenoid instances")
+    instance_sub = s.add_subparsers(dest="instance_command", required=True)
+    instance_sub.add_parser("list", help="list initialized instances").set_defaults(func=cmd_instance_list)
+
+    ic = instance_sub.add_parser("create", help="create a new named instance")
+    ic.add_argument("name", metavar="NAME")
+    ic.add_argument("--country", metavar="ISO", help="stage initial country (e.g. US, GB, JP) before first boot")
+    ic.add_argument("--backend")
+    ic.add_argument("--image")
+    ic.add_argument("--config", help="optional operational config template to merge")
+    ic.add_argument("--no-google-services", action="store_true")
+    add_resource_flags(ic)
+    ic.set_defaults(func=cmd_instance_create)
+
+    icl = instance_sub.add_parser("clone", help="clone an existing instance (or snapshot) into a new instance")
+    icl.add_argument("source", metavar="SOURCE")
+    icl.add_argument("name", metavar="NAME")
+    icl.add_argument("--snapshot", dest="from_snapshot", metavar="SNAPSHOT")
+    icl.add_argument("--country", metavar="ISO", help="override staged country on the cloned instance")
+    icl.add_argument("--keep-device-identity", action="store_true")
+    add_resource_flags(icl)
+    icl.set_defaults(func=cmd_instance_clone)
+
+    idel = instance_sub.add_parser("delete", help="delete a named instance and release its resources")
+    idel.add_argument("name", metavar="NAME")
+    idel.add_argument("--dry-run", action="store_true")
+    idel.set_defaults(func=cmd_delete)
+
+    s = sub.add_parser("config", help="show or update selected instance config")
+    csub = s.add_subparsers(required=True)
+    csub.add_parser("show").set_defaults(func=cmd_config_show)
+    cset = csub.add_parser("set")
+    cset.add_argument("--backend")
+    cset.add_argument("--image")
+    add_resource_flags(cset)
+    cset.add_argument("--runtime-image-tag")
+    cset.add_argument("--docker-context")
+    cset.add_argument("--network-dns-server", dest="network_dns_servers", action="append", metavar="ADDRESS")
+    cset.add_argument("--auto-build-runtime-image", action=argparse.BooleanOptionalAction, default=None)
+    cset.set_defaults(func=cmd_config_set)
+
+    def add_fleet_targets(command: argparse.ArgumentParser) -> None:
+        targets = command.add_mutually_exclusive_group(required=True)
+        targets.add_argument("--instances", metavar="A,B,C", help="comma-separated instance names")
+        targets.add_argument("--all", dest="all_instances", action="store_true", help="select all initialized instances")
+        command.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
 
     def add_snapshot_commands(parser: argparse.ArgumentParser, *, fleet: bool = False) -> None:
         operations = parser.add_subparsers(dest="operation" if fleet else "snapshot_action", required=True)
@@ -5786,19 +5598,10 @@ def build_parser() -> argparse.ArgumentParser:
             else:
                 command.set_defaults(func=cmd_snapshot)
 
-    s = sub.add_parser("snapshot", help="manage crash-safe Android data checkpoints")
+    s = sub.add_parser("snapshot", help="manage crash-safe Android data and identity checkpoints")
     add_snapshot_commands(s)
-    s = sub.add_parser("storage", help="manage retained Android data backups")
-    storage = s.add_subparsers(required=True)
-    storage.add_parser("prune-backups").set_defaults(func=cmd_prune_backups)
 
-    def add_fleet_targets(command: argparse.ArgumentParser) -> None:
-        targets = command.add_mutually_exclusive_group(required=True)
-        targets.add_argument("--instances", metavar="A,B,C", help="comma-separated instance names")
-        targets.add_argument("--all", dest="all_instances", action="store_true", help="select all initialized instances")
-        command.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
-
-    s = sub.add_parser("fleet", help="operate on multiple initialized instances")
+    s = sub.add_parser("fleet", help="operate on multiple initialized instances concurrently")
     fleet = s.add_subparsers(dest="fleet_action", required=True)
     s.set_defaults(func=cmd_fleet)
     for action in ("status", "up", "stop", "install", "location", "run"):
@@ -5816,290 +5619,10 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("script", metavar="SCRIPT")
     add_snapshot_commands(fleet.add_parser("snapshot"), fleet=True)
 
-    s = sub.add_parser("status", help="observe runtime state and report the recommended convergence action")
-    s.set_defaults(func=cmd_status)
-
-    s = sub.add_parser("adb", help="run adb against xenoid target")
-    s.add_argument("adb_args", nargs=argparse.REMAINDER)
-    s.set_defaults(func=cmd_adb)
-
-    s = sub.add_parser("daemon", help="daemon API helpers")
-    dsub = s.add_subparsers(required=True)
-    h = dsub.add_parser("health")
-    h.set_defaults(func=cmd_daemon_health)
-    di = dsub.add_parser("install")
-    di.add_argument("apk")
-    di.set_defaults(func=cmd_daemon_install)
-    ds = dsub.add_parser("start")
-    ds.set_defaults(func=cmd_daemon_start)
-    de = dsub.add_parser("ensure")
-    de.set_defaults(func=cmd_daemon_ensure)
-    s = sub.add_parser("location", help="manage the explicit, proxy-independent device location identity")
-    location = s.add_subparsers(required=True)
-    location_list = location.add_parser("list", help="list supported countries without contacting the runtime")
-    location_list.set_defaults(func=cmd_location_list)
-    location_status = location.add_parser("status", help="show masked host and Android location identity state")
-    location_status.add_argument("--check", action="store_true", help="require matching active host and Android digests in the current runtime epoch")
-    location_status.set_defaults(func=cmd_location_status)
-    location_set = location.add_parser("set", help="select a country and converge SIM, carrier, LTE cell, locale, and timezone")
-    location_set.add_argument("country", help="ISO 3166-1 alpha-2 country code (see location list)")
-    location_set.set_defaults(func=cmd_location_set)
-    location_coords = location.add_parser("set-coords", help="persist and publish GNSS latitude/longitude")
-    location_coords.add_argument("latitude", type=float)
-    location_coords.add_argument("longitude", type=float)
-    location_coords.add_argument("--altitude", type=float, default=0.0, metavar="METERS")
-    location_coords.add_argument("--accuracy", type=float, default=5.0, metavar="METERS")
-    location_coords.set_defaults(func=cmd_location_set_coords)
-    location_apply = location.add_parser("apply", help="converge the persisted location identity (internal up path)")
-    location_apply.add_argument("--default", help="country applied when no location state exists yet")
-    location_apply.set_defaults(func=cmd_location_apply)
-
-    s = sub.add_parser("cellular", help="low-level cellular radio smoke view")
-    cellular = s.add_subparsers(required=True)
-    cellular_status = cellular.add_parser("status", help="show masked location state and radio properties")
-    cellular_status.set_defaults(func=cmd_cellular_status)
-
-    s = sub.add_parser(
-        "proxy",
-        help="manage the selected instance global proxy without putting credentials in argv",
-    )
-    proxy = s.add_subparsers(required=True)
-    proxy_status = proxy.add_parser("status", help="show redacted proxy status")
-    proxy_status.add_argument(
-        "--check",
-        action="store_true",
-        help="request and wait for a fresh instance/runtime-bound check",
-    )
-    proxy_status.set_defaults(func=cmd_proxy_status)
-
-    def add_proxy_policy_flags(
-        command: argparse.ArgumentParser,
-        *,
-        include_kind: bool = True,
-    ) -> None:
-        if include_kind:
-            command.add_argument(
-                "--kind",
-                choices=["endpoint", "uri_list", "clash", "subscription"],
-                help="source structure (inferred from content when omitted)",
-            )
-        command.add_argument("--name", help="desired node name")
-        command.add_argument(
-            "--udp",
-            action=argparse.BooleanOptionalAction,
-            default=True,
-            help="allow UDP proxying (default: --udp)",
-        )
-        command.add_argument(
-            "--ipv6",
-            action=argparse.BooleanOptionalAction,
-            default=True,
-            help="allow IPv6 proxying and require it in the data-plane proof (default: --ipv6)",
-        )
-        command.add_argument(
-            "--allow-insecure-http",
-            action="store_true",
-            help="explicitly allow an insecure HTTP source",
-        )
-        command.add_argument(
-            "--enable",
-            action=argparse.BooleanOptionalAction,
-            default=True,
-            help="enable after configuring (default: --enable)",
-        )
-
-    proxy_set = proxy.add_parser(
-        "set",
-        help="set a source from stdin or a current-user-owned mode-0600 file",
-    )
-    proxy_set_input = proxy_set.add_mutually_exclusive_group(required=True)
-    proxy_set_input.add_argument(
-        "--stdin",
-        action="store_true",
-        help="read at most 1 MiB from stdin",
-    )
-    proxy_set_input.add_argument(
-        "--prompt",
-        action="store_true",
-        help="read one endpoint or URI without terminal echo",
-    )
-    proxy_set_input.add_argument(
-        "--source-file",
-        metavar="FILE",
-        help="read a regular, non-symlink, current-user-owned mode-0600 file",
-    )
-    add_proxy_policy_flags(proxy_set)
-    proxy_set.set_defaults(func=cmd_proxy_set)
-    proxy_subscribe = proxy.add_parser(
-        "subscribe",
-        help="set an online configuration URL from stdin or a private file",
-    )
-    proxy_subscribe_input = proxy_subscribe.add_mutually_exclusive_group(required=True)
-    proxy_subscribe_input.add_argument(
-        "--stdin",
-        action="store_true",
-        help="read one HTTP(S) subscription URL from stdin",
-    )
-    proxy_subscribe_input.add_argument(
-        "--prompt",
-        action="store_true",
-        help="read one subscription URL without terminal echo",
-    )
-    proxy_subscribe_input.add_argument(
-        "--source-file",
-        metavar="FILE",
-        help="read one HTTP(S) subscription URL from a mode-0600 file",
-    )
-    add_proxy_policy_flags(proxy_subscribe, include_kind=False)
-    proxy_subscribe.set_defaults(func=cmd_proxy_set, kind="subscription")
-
-    proxy_import = proxy.add_parser(
-        "import",
-        help="import a regular, non-symlink, current-user-owned mode-0600 FILE",
-    )
-    proxy_import.add_argument(
-        "file",
-        metavar="FILE",
-        help="Clash or URI-list source; must be current-user-owned mode 0600",
-    )
-    add_proxy_policy_flags(proxy_import)
-    proxy_import.set_defaults(func=cmd_proxy_set, stdin=False, source_file=None)
-
-    proxy_on = proxy.add_parser("on", help="enable the configured source")
-    proxy_on.set_defaults(func=cmd_proxy_enabled, proxy_enabled=True)
-    proxy_off = proxy.add_parser(
-        "off",
-        help="disable proxying while preserving the configured source",
-    )
-    proxy_off.set_defaults(func=cmd_proxy_enabled, proxy_enabled=False)
-    proxy_clear = proxy.add_parser("clear", help="disable and clear the configured source")
-    proxy_clear.add_argument(
-        "--discard-unreadable-state",
-        action="store_true",
-        help=(
-            "explicitly quarantine and preserve evidence for unreadable daemon "
-            "state before a source-less cryptographic clear"
-        ),
-    )
-    proxy_clear.set_defaults(func=cmd_proxy_clear)
-    proxy_list = proxy.add_parser(
-        "list",
-        help="list only nodes present in redacted agent status observations",
-    )
-    proxy_list.set_defaults(func=cmd_proxy_list)
-    proxy_select = proxy.add_parser("select", help="select an observed node")
-    proxy_select.add_argument("name", metavar="NAME")
-    proxy_select.set_defaults(func=cmd_proxy_select)
-    proxy_export = proxy.add_parser(
-        "export",
-        help="atomically export source bytes to a private mode-0600 file",
-    )
-    proxy_export.add_argument("--out", required=True, metavar="FILE")
-    proxy_export.set_defaults(func=cmd_proxy_export)
-    proxy_prepare = proxy.add_parser(
-        "prepare",
-        help="prepare the digest-pinned proxy engine asset on the Docker engine host",
-    )
-    proxy_prepare.add_argument("--asset", metavar="FILE")
-    proxy_prepare.set_defaults(func=cmd_proxy_prepare)
-    proxy_reconcile = proxy.add_parser(
-        "reconcile",
-        help="converge the persisted proxy desired state (internal up path)",
-    )
-    proxy_reconcile.set_defaults(func=cmd_proxy_reconcile)
-
-    s = sub.add_parser("camera", help="configure Android-owned camera media")
-    camera = s.add_subparsers(required=True)
-    camera_status = camera.add_parser("status", help="show camera source and activation status")
-    camera_status.add_argument("--check", action="store_true", help="run a fresh ordinary-app capture self-test")
-    camera_status.set_defaults(func=cmd_camera_status)
-    camera_set = camera.add_parser("set", help="validate, persist, and publish a camera source")
-    camera_set.add_argument("kind", choices=["photo", "video"])
-    camera_set.add_argument("file", metavar="FILE")
-    camera_set.set_defaults(func=cmd_camera_set)
-    camera_mode = camera.add_parser("mode", help="set camera rendering mode")
-    camera_mode.add_argument("mode", choices=["naturalized", "faithful"])
-    camera_mode.set_defaults(func=cmd_camera_mode)
-    camera_clear = camera.add_parser("clear", help="clear configured camera sources")
-    camera_clear.add_argument("kind", choices=["photo", "video", "all"])
-    camera_clear.set_defaults(func=cmd_camera_clear)
-    camera_apply = camera.add_parser("apply", help="reconcile persisted camera state")
-    camera_apply.set_defaults(func=cmd_camera_apply)
-
-    s = sub.add_parser("root", help="root helper status and commands")
-    root = s.add_subparsers(required=True)
-    rs = root.add_parser("status")
-    rs.set_defaults(func=cmd_root_status)
-    re = root.add_parser("exec")
-    re.add_argument("command", nargs=argparse.REMAINDER)
-    re.set_defaults(func=cmd_root_exec)
-
-    s = sub.add_parser("frida", help="frida-server lifecycle")
-    fr = s.add_subparsers(required=True)
-    ff = fr.add_parser("fetch")
-    ff.add_argument("--version", default="latest")
-    ff.add_argument("--arch", default="android-arm64")
-    ff.add_argument("--out-dir")
-    ff.set_defaults(func=cmd_frida_fetch)
-    fi = fr.add_parser("install", help="download and deploy frida-server")
-    fi.add_argument("--version", default="latest")
-    fi.add_argument("--arch", default="android-arm64")
-    fi.add_argument("--out-dir")
-    fi.add_argument("--remote-path", default="/data/system/.core/svc.bin")
-    fi.set_defaults(func=cmd_frida_install)
-    fds = fr.add_parser("deploy-scripts")
-    fds.add_argument("--scripts-dir", default="frida/scripts")
-    fds.add_argument("--remote-dir", default="/data/local/tmp/xenoid-frida")
-    fds.set_defaults(func=cmd_frida_deploy_scripts)
-    fls = fr.add_parser("load-script")
-    fls.add_argument("package")
-    fls.add_argument("script")
-    fls.add_argument("--spawn", action="store_true")
-    fls.add_argument("--oneshot", action="store_true", help="do not eternalize; hooks unload when the CLI exits (smoke use)")
-    fls.set_defaults(func=cmd_frida_load_script)
-    fd = fr.add_parser("deploy")
-    fd.add_argument("path")
-    fd.add_argument("--remote-path", default="/data/system/.core/svc.bin")
-    fd.set_defaults(func=cmd_frida_deploy)
-    fs = fr.add_parser("start")
-    fs.add_argument("--port", type=int, default=None, help="loopback Frida port (default: 27042)")
-    fs.add_argument(
-        "--random-port",
-        action="store_true",
-        help="select a random unused loopback port in 20000..45000",
-    )
-    fs.add_argument(
-        "--no-forward",
-        dest="host_forward",
-        action="store_false",
-        default=True,
-        help="skip creating a managed host loopback ADB forward",
-    )
-    fs.set_defaults(func=cmd_frida_start)
-    fst = fr.add_parser("stop")
-    fst.add_argument(
-        "--restart",
-        action="store_true",
-        help="also purge inspection artifacts and restart the complete runtime",
-    )
-    fst.set_defaults(func=cmd_frida_stop)
-    fstat = fr.add_parser("status")
-    fstat.set_defaults(func=cmd_frida_status)
-
-    s = sub.add_parser("profile", help="native profile helper operations")
-    prof = s.add_subparsers(required=True)
-    pd = prof.add_parser("deploy-helper")
-    pd.add_argument("path")
-    pd.add_argument("--remote-path", default="/data/local/tmp/xenoid-profile-helper")
-    pd.set_defaults(func=cmd_profile_deploy_helper)
-    ps = prof.add_parser("status")
-    ps.set_defaults(func=cmd_profile_helper_status)
-    pe = prof.add_parser("env")
-    pe.set_defaults(func=cmd_profile_helper_env)
-    pdu = prof.add_parser("dump")
-    pdu.set_defaults(func=cmd_profile_helper_dump)
-
-    s = sub.add_parser("device", help="fingerprint and trusted-local keybox operations")
+    # ------------------------------------------------------------------
+    # Device identity, location, proxy, camera & Google services
+    # ------------------------------------------------------------------
+    s = sub.add_parser("device", help="device identity, regeneration, and trusted-local KeyMint keybox")
     dev = s.add_subparsers(required=True)
     c = dev.add_parser("collect")
     c.add_argument("--out")
@@ -6108,89 +5631,184 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("profile")
     identity_mode = a.add_mutually_exclusive_group()
     identity_mode.add_argument("--keep-unique", action="store_true")
-    identity_mode.add_argument(
-        "--instance-identity",
-        action="store_true",
-        help="converge host-owned stable and boot-scoped instance identity",
-    )
-    a.add_argument("--generate-frida", action="store_true", help="also generate a Frida profile spoof script")
-    a.add_argument("--frida-out")
+    identity_mode.add_argument("--instance-identity", action="store_true")
     a.set_defaults(func=cmd_device_apply)
-    gsf = dev.add_parser("generate-service-frida")
-    gsf.add_argument("profile")
-    gsf.add_argument("--out")
-    gsf.add_argument("--keep-unique", action="store_true")
-    gsf.set_defaults(func=cmd_device_generate_service_frida)
-    gf = dev.add_parser("generate-frida")
-    gf.add_argument("profile")
-    gf.add_argument("--out")
-    gf.add_argument("--keep-unique", action="store_true")
-    gf.set_defaults(func=cmd_device_generate_frida)
     st = dev.add_parser("set")
     st.add_argument("field")
     st.add_argument("value")
     st.set_defaults(func=cmd_device_set)
-    keybox = dev.add_parser(
-        "keybox",
-        help="manage the trusted-local KeyMint keybox",
-    )
+    keybox = dev.add_parser("keybox", help="manage the trusted-local KeyMint keybox")
     keybox_sub = keybox.add_subparsers(required=True)
     keybox_set = keybox_sub.add_parser("set")
     keybox_set.add_argument("file", metavar="FILE")
     keybox_set.set_defaults(func=cmd_device_keybox_set)
     keybox_status = keybox_sub.add_parser("status")
-    keybox_status.add_argument(
-        "--check", action="store_true", help="require a KeyMint ACK for the saved configuration"
-    )
+    keybox_status.add_argument("--check", action="store_true")
     keybox_status.set_defaults(func=cmd_device_keybox_status)
-    keybox_clear = keybox_sub.add_parser("clear")
-    keybox_clear.set_defaults(func=cmd_device_keybox_clear)
-    rg = dev.add_parser(
-        "regenerate",
-        help=(
-            "rotate Android/SIM/boot/filesystem/Bluetooth/device-name/hostname/"
-            "DRM/GAID/GSF/SSAID identity in one soft reboot; offline Google "
-            "identity disables FCM"
-        ),
-    )
-    rg.add_argument("--dry-run", action="store_true", help="show the rotation plan without changing anything")
-    rg.add_argument(
-        "--google-identity-mode",
-        choices=sorted(GOOGLE_IDENTITY_MODES),
-        default=None,
-        help="Google rotation mode (new transactions default to offline-seeded; pending transactions retain their recorded mode)",
-    )
+    keybox_sub.add_parser("clear").set_defaults(func=cmd_device_keybox_clear)
+    rg = dev.add_parser("regenerate", help="rotate device/SIM/boot/FS/DRM/Google identity in one soft reboot")
+    rg.add_argument("--dry-run", action="store_true")
+    rg.add_argument("--google-identity-mode", choices=sorted(GOOGLE_IDENTITY_MODES), default=None)
     rg.set_defaults(func=cmd_device_regenerate)
 
-    s = sub.add_parser("automation", help="automation tasks")
-    aut = s.add_subparsers(required=True)
-    pplan = aut.add_parser("plan")
-    pplan.add_argument("script")
-    pplan.set_defaults(func=cmd_automation_plan)
-    rh = aut.add_parser("run-host")
-    rh.add_argument("script")
-    rh.add_argument("--execute", action="store_true", help="execute through daemon API instead of only planning")
-    rh.set_defaults(func=cmd_automation_run_host)
-    r = aut.add_parser("run")
-    r.add_argument("script")
-    r.set_defaults(func=cmd_automation_run)
-    jobs = aut.add_parser("job", help="start, observe, or cancel asynchronous automation")
-    job = jobs.add_subparsers(dest="job_action", required=True)
-    jobs.set_defaults(func=cmd_automation_job)
-    start = job.add_parser("start")
-    start.add_argument("script", metavar="SCRIPT")
-    start.add_argument("--name")
-    start.add_argument("--timeout-ms", type=int, default=1800000)
-    job.add_parser("list")
-    for action in ("status", "cancel"):
-        job.add_parser(action).add_argument("job_id", metavar="JOB_ID")
+    s = sub.add_parser("location", help="manage explicit device country, SIM/carrier, and GNSS coordinates")
+    location = s.add_subparsers(required=True)
+    location.add_parser("list", help="list supported countries").set_defaults(func=cmd_location_list)
+    location_status = location.add_parser("status", help="show host and Android location identity state")
+    location_status.add_argument("--check", action="store_true")
+    location_status.add_argument("--verbose", action="store_true", help="include live cellular radio properties")
+    location_status.set_defaults(func=cmd_location_status)
+    location_set = location.add_parser("set", help="select a country and converge via ConvergenceExecutor")
+    location_set.add_argument("country", help="ISO 3166-1 alpha-2 country code (see location list)")
+    location_set.add_argument("--stage", action="store_true", help="persist country without converging immediately")
+    location_set.set_defaults(func=cmd_location_set)
+    location_coords = location.add_parser("set-coords", help="persist and publish GNSS latitude/longitude")
+    location_coords.add_argument("latitude", type=float)
+    location_coords.add_argument("longitude", type=float)
+    location_coords.add_argument("--altitude", type=float, default=0.0, metavar="METERS")
+    location_coords.add_argument("--accuracy", type=float, default=5.0, metavar="METERS")
+    location_coords.set_defaults(func=cmd_location_set_coords)
 
-    s = sub.add_parser("input", help="low-level input injection through daemon")
+    s = sub.add_parser("proxy", help="manage the fail-closed transparent global proxy (no credentials in argv)")
+    proxy = s.add_subparsers(required=True)
+    proxy_status = proxy.add_parser("status", help="show redacted proxy status")
+    proxy_status.add_argument("--check", action="store_true")
+    proxy_status.set_defaults(func=cmd_proxy_status)
+
+    proxy_set = proxy.add_parser(
+        "set",
+        help="configure proxy from a mode-0600 FILE, --stdin, or --prompt (auto-infers endpoint/subscription/uri_list/clash)",
+    )
+    proxy_set.add_argument("file", nargs="?", metavar="FILE", help="regular, owner-only mode-0600 source file")
+    proxy_set.add_argument("--stdin", action="store_true", help="read at most 1 MiB from stdin")
+    proxy_set.add_argument("--prompt", action="store_true", help="read one source without terminal echo")
+    proxy_set.add_argument("--source-file", metavar="FILE", help="alias for positional mode-0600 FILE")
+    proxy_set.add_argument("--kind", choices=["endpoint", "uri_list", "clash", "subscription"])
+    proxy_set.add_argument("--name", help="desired node name")
+    proxy_set.add_argument("--udp", action=argparse.BooleanOptionalAction, default=True)
+    proxy_set.add_argument("--ipv6", action=argparse.BooleanOptionalAction, default=True)
+    proxy_set.add_argument("--allow-insecure-http", action="store_true")
+    proxy_set.add_argument("--enable", action=argparse.BooleanOptionalAction, default=True)
+    proxy_set.set_defaults(func=cmd_proxy_set)
+
+    proxy.add_parser("on", help="enable the configured proxy").set_defaults(func=cmd_proxy_enabled, proxy_enabled=True)
+    proxy.add_parser("off", help="disable proxying while keeping the source").set_defaults(func=cmd_proxy_enabled, proxy_enabled=False)
+    proxy_clear = proxy.add_parser("clear", help="disable and clear the configured proxy source")
+    proxy_clear.add_argument("--discard-unreadable-state", action="store_true")
+    proxy_clear.set_defaults(func=cmd_proxy_clear)
+    proxy.add_parser("list", help="list observed proxy nodes").set_defaults(func=cmd_proxy_list)
+    proxy_select = proxy.add_parser("select", help="select an observed proxy node")
+    proxy_select.add_argument("name", metavar="NAME")
+    proxy_select.set_defaults(func=cmd_proxy_select)
+    proxy_export = proxy.add_parser("export", help="atomically export proxy source to a mode-0600 file")
+    proxy_export.add_argument("--out", required=True, metavar="FILE")
+    proxy_export.set_defaults(func=cmd_proxy_export)
+
+    s = sub.add_parser("camera", help="configure virtual camera media")
+    camera = s.add_subparsers(required=True)
+    camera_status = camera.add_parser("status")
+    camera_status.add_argument("--check", action="store_true")
+    camera_status.set_defaults(func=cmd_camera_status)
+    camera_set = camera.add_parser("set")
+    camera_set.add_argument("kind", choices=["photo", "video"])
+    camera_set.add_argument("file", metavar="FILE")
+    camera_set.set_defaults(func=cmd_camera_set)
+    camera_mode = camera.add_parser("mode")
+    camera_mode.add_argument("mode", choices=["naturalized", "faithful"])
+    camera_mode.set_defaults(func=cmd_camera_mode)
+    camera_clear = camera.add_parser("clear")
+    camera_clear.add_argument("kind", choices=["photo", "video", "all"])
+    camera_clear.set_defaults(func=cmd_camera_clear)
+
+    s = sub.add_parser("google-services", help="manage the optional pinned Google Mobile Services runtime")
+    google = s.add_subparsers(required=True)
+    google_import = google.add_parser("import-mindthegapps")
+    google_import.add_argument("archive")
+    google_import.add_argument("certificate")
+    google_import.set_defaults(func=cmd_google_services_import)
+    google_import_microg = google.add_parser("import-microg")
+    google_import_microg.add_argument("gmscore")
+    google_import_microg.add_argument("gsfproxy")
+    google_import_microg.set_defaults(func=cmd_google_services_import_microg)
+    google.add_parser("releases").set_defaults(func=cmd_google_services_registry)
+    google_status = google.add_parser("status")
+    google_status.add_argument("--require-runtime", action="store_true")
+    google_status.set_defaults(func=cmd_google_services_status)
+    google.add_parser("rollback-store").set_defaults(func=cmd_google_services_rollback_store)
+    google_enable = google.add_parser("enable")
+    google_enable.add_argument("--release", default=MICROG_PLAY_RELEASE, choices=list(registered_releases(selectable_only=True)))
+    google_enable.set_defaults(func=cmd_google_services_enable)
+    google.add_parser("disable").set_defaults(func=cmd_google_services_disable)
+
+    # ------------------------------------------------------------------
+    # Apps, UI, input, screenshots & automation
+    # ------------------------------------------------------------------
+    s = sub.add_parser("app", help="manage Android applications (excluding control daemon)")
+    app = s.add_subparsers(dest="app_action", required=True)
+    ai = app.add_parser("install")
+    ai.add_argument("path")
+    ai.add_argument("--split", action="append", default=[], dest="splits", metavar="APK")
+    ai.add_argument("--no-replace", action="store_true")
+    ai.add_argument("--grant-permissions", action="store_true")
+    ai.set_defaults(func=cmd_app_install)
+    au = app.add_parser("uninstall")
+    au.add_argument("package")
+    au.add_argument("--keep-data", action="store_true")
+    au.set_defaults(func=cmd_app_uninstall)
+    al = app.add_parser("launch", help="launch a package or package/.Activity component")
+    al.add_argument("component", metavar="TARGET")
+    al.add_argument("--wait", action="store_true")
+    al.add_argument("--debug", action="store_true")
+    al.set_defaults(func=cmd_app_launch)
+    alist = app.add_parser("list")
+    alist_scope = alist.add_mutually_exclusive_group()
+    alist_scope.add_argument("--third-party", action="store_true")
+    alist_scope.add_argument("--system", action="store_true")
+    alist.set_defaults(func=cmd_app_list)
+    ainfo = app.add_parser("info")
+    ainfo.add_argument("package")
+    ainfo.set_defaults(func=cmd_app_info)
+    aclear = app.add_parser("clear")
+    aclear.add_argument("package")
+    aclear.set_defaults(func=cmd_app_clear)
+    astop = app.add_parser("stop")
+    astop.add_argument("package")
+    astop.set_defaults(func=cmd_app_stop)
+    agrant = app.add_parser("grant")
+    agrant.add_argument("package")
+    agrant.add_argument("permission")
+    agrant.set_defaults(func=cmd_app_grant)
+    arevoke = app.add_parser("revoke")
+    arevoke.add_argument("package")
+    arevoke.add_argument("permission")
+    arevoke.set_defaults(func=cmd_app_revoke)
+
+    s = sub.add_parser("screenshot", help="capture the screen to a private host file")
+    s.add_argument("--out", required=True, metavar="FILE")
+    s.add_argument("--max-size", type=int, default=1080, metavar="PIXELS")
+    s.add_argument("--format", choices=("png", "jpeg"), default="png")
+    s.add_argument("--quality", type=int, default=85)
+    s.set_defaults(func=cmd_screenshot)
+
+    s = sub.add_parser("ui", help="inspect or interact with UI nodes")
+    ui = s.add_subparsers(required=True)
+    ui.add_parser("dump").set_defaults(func=cmd_ui_dump)
+    for action, op in (("find", "find"), ("tap", "tap"), ("text", "inputText"), ("wait", "waitFor")):
+        command = ui.add_parser(action)
+        command.set_defaults(func=cmd_ui_action, ui_op=op)
+        if action == "text":
+            command.add_argument("input_text", metavar="TEXT")
+        if action == "wait":
+            command.add_argument("--timeout-ms", type=int, default=5000)
+        for attr in _UI_SELECTOR_FIELDS:
+            command.add_argument(
+                "--" + attr.replace("_", "-"),
+                dest="selector_" + attr,
+                type=int if attr == "index" else str,
+            )
+
+    s = sub.add_parser("input", help="low-level touch and key injection")
     inp = s.add_subparsers(required=True)
-    idep = inp.add_parser("deploy")
-    idep.add_argument("path")
-    idep.add_argument("--remote-path", default="/data/local/tmp/xenoid-input")
-    idep.set_defaults(func=cmd_input_deploy)
     it = inp.add_parser("tap")
     it.add_argument("x", type=int)
     it.add_argument("y", type=int)
@@ -6221,61 +5839,78 @@ def build_parser() -> argparse.ArgumentParser:
     itext.add_argument("text")
     itext.set_defaults(func=cmd_input_text)
 
-    s = sub.add_parser("ui", help="inspect or interact with UI nodes")
-    ui = s.add_subparsers(required=True)
-    ui.add_parser("dump").set_defaults(func=cmd_ui_dump)
-    for action, op in (("find", "find"), ("tap", "tap"), ("text", "inputText"), ("wait", "waitFor")):
-        command = ui.add_parser(action)
-        command.set_defaults(func=cmd_ui_action, ui_op=op)
-        if action == "text":
-            command.add_argument("input_text", metavar="TEXT")
-        if action == "wait":
-            command.add_argument("--timeout-ms", type=int, default=5000)
-        for attr in _UI_SELECTOR_FIELDS:
-            command.add_argument(
-                "--" + attr.replace("_", "-"), dest="selector_" + attr,
-                type=int if attr == "index" else str,
-            )
+    s = sub.add_parser("automation", help="asynchronous restricted JS automation jobs")
+    job = s.add_subparsers(dest="job_action", required=True)
+    s.set_defaults(func=cmd_automation_job)
+    jstart = job.add_parser("start", help="start a bounded async JS automation job")
+    jstart.add_argument("script", metavar="SCRIPT")
+    jstart.add_argument("--name")
+    jstart.add_argument("--timeout-ms", type=int, default=1800000)
+    job.add_parser("list", help="list automation jobs")
+    for action in ("status", "cancel"):
+        job.add_parser(action).add_argument("job_id", metavar="JOB_ID")
 
-    s = sub.add_parser("app", help="manage Android applications (excluding control daemon)")
-    app = s.add_subparsers(dest="app_action", required=True)
-    ai = app.add_parser("install")
-    ai.add_argument("path")
-    ai.add_argument("--split", action="append", default=[], dest="splits", metavar="APK")
-    ai.add_argument("--no-replace", action="store_true")
-    ai.add_argument("--grant-permissions", action="store_true")
-    ai.set_defaults(func=cmd_app_install)
-    au = app.add_parser("uninstall")
-    au.add_argument("package")
-    au.add_argument("--keep-data", action="store_true")
-    au.set_defaults(func=cmd_app_uninstall)
-    al = app.add_parser("launch", aliases=["start"])
-    al.add_argument("component", metavar="TARGET")
-    al.add_argument("--wait", action="store_true")
-    al.add_argument("--debug", action="store_true")
-    al.set_defaults(func=cmd_app_launch)
-    alist = app.add_parser("list")
-    alist_scope = alist.add_mutually_exclusive_group()
-    alist_scope.add_argument("--third-party", action="store_true")
-    alist_scope.add_argument("--system", action="store_true")
-    alist.set_defaults(func=cmd_app_list)
-    ainfo = app.add_parser("info")
-    ainfo.add_argument("package")
-    ainfo.set_defaults(func=cmd_app_info)
-    aclear = app.add_parser("clear")
-    aclear.add_argument("package")
-    aclear.set_defaults(func=cmd_app_clear)
-    astop = app.add_parser("stop")
-    astop.add_argument("package")
-    astop.set_defaults(func=cmd_app_stop)
-    agrant = app.add_parser("grant")
-    agrant.add_argument("package")
-    agrant.add_argument("permission")
-    agrant.set_defaults(func=cmd_app_grant)
-    arevoke = app.add_parser("revoke")
-    arevoke.add_argument("package")
-    arevoke.add_argument("permission")
-    arevoke.set_defaults(func=cmd_app_revoke)
+    # ------------------------------------------------------------------
+    # Debugging, security inspection, network & privileged utilities
+    # ------------------------------------------------------------------
+    s = sub.add_parser("inspect", help="reversible security inspection session and system CA overlay")
+    insp_sub = s.add_subparsers(dest="inspect_action", required=True)
+    insp_sub.add_parser("status").set_defaults(func=cmd_inspect)
+    icai = insp_sub.add_parser("ca-install")
+    icai.add_argument("cert", metavar="CERT.pem")
+    icai.add_argument("--no-propagate", action="store_true")
+    icai.set_defaults(func=cmd_inspect)
+    insp_sub.add_parser("ca-list").set_defaults(func=cmd_inspect)
+    icac = insp_sub.add_parser("ca-clear")
+    icac.add_argument("--cert", default=None, metavar="ID_OR_SHA256")
+    icac.add_argument("--restart", action="store_true")
+    icac.set_defaults(func=cmd_inspect)
+    insp_sub.add_parser("cleanup").set_defaults(func=cmd_inspect)
+
+    s = sub.add_parser("frida", help="explicit opt-in Frida inspection lifecycle")
+    fr = s.add_subparsers(required=True)
+    fi = fr.add_parser("install", help="download or deploy frida-server (--from-file for local binary)")
+    fi.add_argument("--from-file", metavar="PATH", help="deploy an existing local frida-server binary instead of downloading")
+    fi.add_argument("--version", default="latest")
+    fi.add_argument("--arch", default="android-arm64")
+    fi.add_argument("--out-dir")
+    fi.add_argument("--remote-path", default="/data/system/.core/svc.bin")
+    fi.set_defaults(func=cmd_frida_install)
+    fls = fr.add_parser("load-script")
+    fls.add_argument("package")
+    fls.add_argument("script")
+    fls.add_argument("--spawn", action="store_true")
+    fls.add_argument("--oneshot", action="store_true")
+    fls.set_defaults(func=cmd_frida_load_script)
+    fs = fr.add_parser("start")
+    fs.add_argument("--port", type=int, default=None)
+    fs.add_argument("--random-port", action="store_true")
+    fs.add_argument("--no-forward", dest="host_forward", action="store_false", default=True)
+    fs.set_defaults(func=cmd_frida_start)
+    fst = fr.add_parser("stop")
+    fst.add_argument("--restart", action="store_true")
+    fst.set_defaults(func=cmd_frida_stop)
+    fr.add_parser("status").set_defaults(func=cmd_frida_status)
+
+    s = sub.add_parser("capture", help="zero-footprint host-side packet capture (PCAP)")
+    cap_sub = s.add_subparsers(dest="capture_action", required=True)
+    cstart = cap_sub.add_parser("start")
+    cstart.add_argument("--bpf", default=None)
+    cstart.add_argument("--filter", default=None)
+    cstart.add_argument("--duration-sec", type=int, default=60)
+    cstart.add_argument("--max-mb", type=int, default=64)
+    cstart.add_argument("--interface", default="auto")
+    cstart.set_defaults(func=cmd_capture)
+    cstop = cap_sub.add_parser("stop")
+    cstop.add_argument("--capture-id", default=None)
+    cstop.add_argument("--out", metavar="FILE.pcap", default=None)
+    cstop.add_argument("--purge", action="store_true")
+    cstop.add_argument("--keep-engine", action="store_true")
+    cstop.set_defaults(func=cmd_capture)
+    cap_sub.add_parser("status").set_defaults(func=cmd_capture)
+    cpurge = cap_sub.add_parser("purge")
+    cpurge.add_argument("--capture-id", default=None)
+    cpurge.set_defaults(func=cmd_capture)
 
     s = sub.add_parser("logcat", help="read bounded Android logcat or stream with --follow")
     s.add_argument("--package", metavar="PKG")
@@ -6285,6 +5920,31 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--follow", action="store_true")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_logcat)
+
+    s = sub.add_parser(
+        "net-shape",
+        aliases=["network"],
+        help="host-side tc netem network conditioning profiles (zero guest footprint)",
+    )
+    net_sub = s.add_subparsers(dest="network_action", required=True)
+    nprof = net_sub.add_parser("profile")
+    nprof.add_argument("profile", choices=_NETWORK_PROFILE_CHOICES)
+    nprof.add_argument("--delay-ms", type=int, default=None)
+    nprof.add_argument("--jitter-ms", type=int, default=None)
+    nprof.add_argument("--loss-pct", type=float, default=None)
+    nprof.add_argument("--rate-kbps", type=int, default=None)
+    nprof.add_argument("--burst-bytes", type=int, default=None)
+    nprof.add_argument("--tbf-latency-ms", type=int, default=None)
+    nprof.add_argument("--offline", action="store_true")
+    nprof.add_argument("--interface", default="auto")
+    nprof.set_defaults(func=cmd_network)
+    nstat = net_sub.add_parser("status")
+    nstat.add_argument("--interface", default="auto")
+    nstat.set_defaults(func=cmd_network)
+    nclr = net_sub.add_parser("clear")
+    nclr.add_argument("--interface", default="auto")
+    nclr.set_defaults(func=cmd_network)
+    net_sub.add_parser("reconcile").set_defaults(func=cmd_network)
 
     s = sub.add_parser("port", help="manage persistent instance-scoped ADB port forwards and reverses")
     port_sub = s.add_subparsers(dest="port_action", required=True)
@@ -6302,15 +5962,13 @@ def build_parser() -> argparse.ArgumentParser:
     prem.add_argument("direction", choices=("forward", "reverse"))
     prem.add_argument("port", type=int)
     prem.set_defaults(func=cmd_port)
-    plist = port_sub.add_parser("list")
-    plist.set_defaults(func=cmd_port)
+    port_sub.add_parser("list").set_defaults(func=cmd_port)
     pclear = port_sub.add_parser("clear")
     pclear_scope = pclear.add_mutually_exclusive_group()
     pclear_scope.add_argument("--forwards-only", action="store_true")
     pclear_scope.add_argument("--reverse-only", action="store_true")
     pclear.set_defaults(func=cmd_port)
-    prec = port_sub.add_parser("reconcile")
-    prec.set_defaults(func=cmd_port)
+    port_sub.add_parser("reconcile").set_defaults(func=cmd_port)
 
     s = sub.add_parser("jdwp", help="manage JDWP debug app configuration and debugger sessions")
     jdwp_sub = s.add_subparsers(dest="jdwp_action", required=True)
@@ -6332,154 +5990,144 @@ def build_parser() -> argparse.ArgumentParser:
     jdet.add_argument("--keep-debug-app", action="store_true")
     jdet.set_defaults(func=cmd_jdwp)
 
-    s = sub.add_parser("network", help="host-side network conditioning profiles (zero guest footprint)")
-    net_sub = s.add_subparsers(dest="network_action", required=True)
-    nprof = net_sub.add_parser("profile")
-    nprof.add_argument("profile", choices=_NETWORK_PROFILE_CHOICES)
-    nprof.add_argument("--delay-ms", type=int, default=None)
-    nprof.add_argument("--jitter-ms", type=int, default=None)
-    nprof.add_argument("--loss-pct", type=float, default=None)
-    nprof.add_argument("--rate-kbps", type=int, default=None)
-    nprof.add_argument("--burst-bytes", type=int, default=None)
-    nprof.add_argument("--tbf-latency-ms", type=int, default=None)
-    nprof.add_argument("--offline", action="store_true")
-    nprof.add_argument("--interface", default="auto")
-    nprof.set_defaults(func=cmd_network)
-    nstat = net_sub.add_parser("status")
-    nstat.add_argument("--interface", default="auto")
-    nstat.set_defaults(func=cmd_network)
-    nclr = net_sub.add_parser("clear")
-    nclr.add_argument("--interface", default="auto")
-    nclr.set_defaults(func=cmd_network)
-    net_sub.add_parser("reconcile").set_defaults(func=cmd_network)
 
-    s = sub.add_parser("test", help="run Android instrumentation test suites")
-    test_sub = s.add_subparsers(dest="test_action", required=True)
-    tinst = test_sub.add_parser("instrument")
-    tinst.add_argument("app_apk", metavar="APP_APK")
-    tinst.add_argument("test_apk", metavar="TEST_APK")
-    tinst.add_argument("--runner", metavar="COMPONENT")
-    tinst.add_argument("--arg", dest="test_args", action="append", default=[], metavar="K=V")
-    tinst.add_argument("--snapshot", metavar="NAME")
-    tinst.add_argument("--junit-out", metavar="PATH")
-    tinst.add_argument("--artifacts-dir", metavar="DIR")
-    tinst.add_argument("--timeout", dest="timeout_seconds", type=int, default=600)
-    tinst.set_defaults(func=cmd_test_instrument)
+    s = sub.add_parser("root", help="token-gated root helper status and shell commands")
+    root_sub = s.add_subparsers(required=True)
+    root_sub.add_parser("status").set_defaults(func=cmd_root_status)
+    re_cmd = root_sub.add_parser("exec")
+    re_cmd.add_argument("command", nargs=argparse.REMAINDER)
+    re_cmd.set_defaults(func=cmd_root_exec)
 
-    s = sub.add_parser(
-        "gc",
-        help="reclaim unreferenced Xenoid build objects, old derived images, and stale temp dirs",
-    )
-    s.add_argument("--dry-run", action="store_true", help="report reclaimable items without deleting")
-    s.add_argument(
-        "--keep-images",
-        type=int,
-        default=2,
-        help="number of recent unreferenced derived runtime images to retain (default: 2)",
-    )
-    s.add_argument(
-        "--include-fstrim",
-        action="store_true",
-        help="run engine-host fstrim on Colima backing storage after pruning",
-    )
+    s = sub.add_parser("adb", help="run adb against the selected instance (interactive TTY passthrough for shell)")
+    s.add_argument("-i", "--interactive", action="store_true", help="attach terminal stdio directly without timeout")
+    s.add_argument("adb_args", nargs=argparse.REMAINDER)
+    s.set_defaults(func=cmd_adb)
+
+    s = sub.add_parser("logs", help="collect Docker/ADB runtime logs")
+    s.add_argument("--out-dir")
+    s.set_defaults(func=cmd_logs)
+
+    s = sub.add_parser("gc", help="reclaim unreferenced build objects, derived images, temp dirs, and retained backups")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--keep-images", type=int, default=2)
+    s.add_argument("--include-fstrim", action="store_true")
+    s.add_argument("--prune-backups", action="store_true", help="also prune retained snapshot rollback backups")
     s.set_defaults(func=cmd_gc)
 
-    s = sub.add_parser("capture", help="zero-footprint host-side packet capture (PCAP)")
-    cap_sub = s.add_subparsers(dest="capture_action", required=True)
-    cstart = cap_sub.add_parser("start")
-    cstart.add_argument("--bpf", default=None)
-    cstart.add_argument("--filter", default=None)
-    cstart.add_argument(
-        "--duration-sec",
-        type=int,
-        default=60,
-        help=f"maximum capture duration in seconds (1..{MAX_CAPTURE_DURATION_SECONDS})",
-    )
-    cstart.add_argument(
-        "--max-mb",
-        type=int,
-        default=64,
-        help=f"maximum capture size in MiB (1..{MAX_CAPTURE_MB})",
-    )
-    cstart.add_argument("--interface", default="auto")
-    cstart.set_defaults(func=cmd_capture)
-    cstop = cap_sub.add_parser("stop")
-    cstop.add_argument("--capture-id", default=None)
-    cstop.add_argument("--out", metavar="FILE.pcap", default=None)
-    cstop.add_argument("--purge", action="store_true")
-    cstop.add_argument("--keep-engine", action="store_true")
-    cstop.set_defaults(func=cmd_capture)
-    cap_sub.add_parser("status").set_defaults(func=cmd_capture)
-    cpurge = cap_sub.add_parser("purge")
-    cpurge.add_argument("--capture-id", default=None)
-    cpurge.set_defaults(func=cmd_capture)
+    # ------------------------------------------------------------------
+    # Single-entry MCP & Remote Service
+    # ------------------------------------------------------------------
+    s = sub.add_parser("mcp", help="local stdio MCP server and client configuration")
+    mcp_sub = s.add_subparsers(dest="mcp_command", required=True)
+    mcp_sub.add_parser("serve", help="run the local stdio MCP server").set_defaults(func=cmd_mcp_serve)
+    mcp_cfg = mcp_sub.add_parser("config", help="print ready-to-paste MCP client configuration")
+    mcp_cfg.add_argument("--portable", action="store_true", help="emit portable command name without absolute project paths")
+    mcp_cfg.set_defaults(func=cmd_mcp_config)
 
-    s = sub.add_parser("inspect", help="reversible security inspection session and system CA overlay")
-    insp_sub = s.add_subparsers(dest="inspect_action", required=True)
-    insp_sub.add_parser("status").set_defaults(func=cmd_inspect)
-    icai = insp_sub.add_parser("ca-install")
-    icai.add_argument("cert", metavar="CERT.pem")
-    icai.add_argument("--no-propagate", action="store_true")
-    icai.set_defaults(func=cmd_inspect)
-    insp_sub.add_parser("ca-list").set_defaults(func=cmd_inspect)
-    icac = insp_sub.add_parser("ca-clear")
-    icac.add_argument("--cert", default=None, metavar="ID_OR_SHA256")
-    icac.add_argument("--restart", action="store_true")
-    icac.set_defaults(func=cmd_inspect)
-    insp_sub.add_parser("cleanup").set_defaults(func=cmd_inspect)
-    s = sub.add_parser("hide", help="environment hiding policy")
-    hid = s.add_subparsers(required=True)
+    s = sub.add_parser("service", help="remote Streamable HTTP MCP / Workbench service and token management")
+    s.add_argument("service_args", nargs=argparse.REMAINDER)
+    s.set_defaults(func=cmd_service)
+
+    # ------------------------------------------------------------------
+    # Internal maintenance & contributor plumbing (maint)
+    # ------------------------------------------------------------------
+    s = sub.add_parser("maint", help="internal build, release, and low-level plumbing commands")
+    maint = s.add_subparsers(dest="maint_command", required=True)
+
+    mb = maint.add_parser("build", help="build daemon APK, HALs, and native helpers (all 24 targets)")
+    bsub = mb.add_subparsers(required=True)
+    bsub.add_parser("list", help="list all registered build targets").set_defaults(func=cmd_build_list)
+    for target in ALL_TARGETS:
+        alias = _target_cli_alias(target)
+        aliases = [alias] if alias != target else []
+        bt = bsub.add_parser(target, aliases=aliases)
+        bt.set_defaults(
+            artifact_target=target,
+            artifact_force=target == "keymint",
+            func=cmd_build_target,
+        )
+    build_all = bsub.add_parser("all")
+    build_all.add_argument("--force", action="store_true")
+    build_all.set_defaults(func=cmd_build_all)
+
+    ms = maint.add_parser("start", help="start container without full convergence")
+    ms.add_argument("--dry-run", action="store_true")
+    ms.add_argument("--no-wait", action="store_true")
+    ms.add_argument("--start-colima", action="store_true")
+    ms.add_argument("--install-daemon")
+    ms.add_argument("--no-adb-root", action="store_true")
+    ms.add_argument("--skip-preflight", action="store_true")
+    ms.add_argument("--recreate", action="store_true")
+    ms.set_defaults(func=cmd_start)
+
+    md = maint.add_parser("daemon", help="low-level daemon control-plane helpers")
+    dsub = md.add_subparsers(required=True)
+    dsub.add_parser("health").set_defaults(func=cmd_daemon_health)
+    di = dsub.add_parser("install")
+    di.add_argument("apk")
+    di.set_defaults(func=cmd_daemon_install)
+    dsub.add_parser("ensure").set_defaults(func=cmd_daemon_ensure)
+
+    mri = maint.add_parser("runtime-build-image", help="build custom redroid Docker image")
+    mri.add_argument("--image")
+    mri.add_argument("--dry-run", action="store_true")
+    mri.set_defaults(func=cmd_runtime_build_image)
+
+    mrc = maint.add_parser("runtime-context", help="create custom redroid Docker build context")
+    mrc.add_argument("--image")
+    mrc.set_defaults(func=cmd_runtime_context)
+
+    maint.add_parser("make-rootfs", help="refresh ext4 rootfs+data loop images").set_defaults(func=cmd_make_rootfs)
+
+    mlb = maint.add_parser("linux-binderfs", help="setup Linux binderfs devices")
+    mlb.add_argument("--dry-run", action="store_true")
+    mlb.set_defaults(func=cmd_linux_binderfs)
+
+    mvr = maint.add_parser("verify-release", help="verify a Xenoid release archive")
+    mvr.add_argument("archive")
+    mvr.set_defaults(func=cmd_verify_release)
+
+    mpr = maint.add_parser("package-release", help="package transferable Xenoid release archive")
+    mpr.add_argument("--version", default=__version__)
+    mpr.set_defaults(func=cmd_package_release)
+
+    mprof = maint.add_parser("profile", help="native profile helper operations")
+    prof = mprof.add_subparsers(required=True)
+    pd = prof.add_parser("deploy-helper")
+    pd.add_argument("path")
+    pd.add_argument("--remote-path", default="/data/local/tmp/xenoid-profile-helper")
+    pd.set_defaults(func=cmd_profile_deploy_helper)
+    prof.add_parser("status").set_defaults(func=cmd_profile_helper_status)
+    prof.add_parser("env").set_defaults(func=cmd_profile_helper_env)
+    prof.add_parser("dump").set_defaults(func=cmd_profile_helper_dump)
+
+    mhid = maint.add_parser("hide", help="environment hiding helper and policy operations")
+    hid = mhid.add_subparsers(required=True)
     hd = hid.add_parser("deploy")
-    hd.add_argument("path")
+    hd.add_argument("path", nargs="?", default="native/xenoid-hide/xenoid-hide-helper")
     hd.add_argument("--remote-path", default="/data/local/tmp/xenoid-hide-helper")
     hd.set_defaults(func=cmd_hide_deploy)
-    hs = hid.add_parser("status")
-    hs.set_defaults(func=cmd_hide_status)
-    hos = hid.add_parser("overlay-status")
-    hos.set_defaults(func=cmd_hide_overlay_status)
-    hco = hid.add_parser("cleanup-overlay")
-    hco.set_defaults(func=cmd_hide_cleanup_overlay)
-    hov = hid.add_parser("deploy-overlay")
-    hov.add_argument("path", nargs="?", default="native/xenoid-hide/xenoid-overlay-x86_64")
-    hov.add_argument("--remote-path", default="/data/local/tmp/xenoid-overlay-helper")
-    hov.set_defaults(func=cmd_hide_deploy_overlay)
+    hid.add_parser("status").set_defaults(func=cmd_hide_status)
+    hid.add_parser("overlay-status").set_defaults(func=cmd_hide_overlay_status)
+    hid.add_parser("cleanup-overlay").set_defaults(func=cmd_hide_cleanup_overlay)
     ha = hid.add_parser("apply")
     ha.add_argument("policy", nargs="?")
     ha.set_defaults(func=cmd_hide_apply)
 
-
-    s = sub.add_parser("ebpf", help="engine-host shared kmod/eBPF protection")
-    eb = s.add_subparsers(required=True)
-    eb_build = eb.add_parser(
-        "build",
-        help="build and validate shared protection replacements without loading",
-    )
-    eb_build.set_defaults(func=cmd_ebpf_build)
-    eb_load = eb.add_parser("load", help="converge shared engine-host protection")
-    eb_load.set_defaults(func=cmd_ebpf_action, ebpf_action="load")
-    eb_status = eb.add_parser("status", help="show safe shared protection status")
-    eb_status.set_defaults(func=cmd_ebpf_action, ebpf_action="status")
-    eb_smoke = eb.add_parser(
-        "smoke",
-        help="run fresh target-engine host and Android UID protection proofs",
-    )
-    eb_smoke.set_defaults(func=cmd_ebpf_action, ebpf_action="smoke")
-    eb_unload = eb.add_parser(
-        "unload",
-        help="maintenance-only eBPF unload with no active Xenoid runtimes",
-    )
-    eb_unload.add_argument(
-        "--maintenance",
-        action="store_true",
-        help="acknowledge engine-host maintenance",
-    )
+    meb = maint.add_parser("ebpf", help="engine-host shared kmod/eBPF protection")
+    eb = meb.add_subparsers(required=True)
+    eb.add_parser("build").set_defaults(func=cmd_ebpf_build)
+    eb.add_parser("load").set_defaults(func=cmd_ebpf_action, ebpf_action="load")
+    eb.add_parser("status").set_defaults(func=cmd_ebpf_action, ebpf_action="status")
+    eb.add_parser("smoke").set_defaults(func=cmd_ebpf_action, ebpf_action="smoke")
+    eb_unload = eb.add_parser("unload")
+    eb_unload.add_argument("--maintenance", action="store_true")
     eb_unload.set_defaults(func=cmd_ebpf_action, ebpf_action="unload")
 
-
-    s = sub.add_parser("netctl", help="low-level rtnetlink network identity helper")
-    net = s.add_subparsers(required=True)
+    mnet = maint.add_parser("netctl", help="low-level rtnetlink network identity helper")
+    net = mnet.add_subparsers(required=True)
     nd = net.add_parser("deploy")
-    nd.add_argument("path", nargs="?", default="native/xenoid-netctl/xenoid-netctl-x86_64")
+    nd.add_argument("path", nargs="?", default="native/xenoid-netctl/xenoid-netctl-arm64")
     nd.add_argument("--remote-path", default="/data/local/tmp/xenoid-netctl")
     nd.set_defaults(func=cmd_netctl_deploy)
     ns = net.add_parser("status")
@@ -6490,28 +6138,21 @@ def build_parser() -> argparse.ArgumentParser:
     nm.add_argument("--ifname", default="rmnet_data0")
     nm.set_defaults(func=cmd_netctl_set_mac)
 
+    mprec = maint.add_parser("proxy-reconcile", help="reconcile persisted proxy desired state")
+    mprec.set_defaults(func=cmd_proxy_reconcile)
+    mpprep = maint.add_parser("proxy-prepare", help="prepare digest-pinned proxy engine asset on Docker host")
+    mpprep.add_argument("--asset", metavar="FILE")
+    mpprep.set_defaults(func=cmd_proxy_prepare)
+    maint.add_parser("camera-apply", help="reconcile persisted camera state").set_defaults(func=cmd_camera_apply)
+    mloc = maint.add_parser("location-apply", help="converge persisted location identity")
+    mloc.add_argument("--default")
+    mloc.set_defaults(func=cmd_location_apply)
+    minp = maint.add_parser("input-deploy", help="deploy native input helper")
+    minp.add_argument("path")
+    minp.add_argument("--remote-path", default="/data/local/tmp/xenoid-input")
+    minp.set_defaults(func=cmd_input_deploy)
+    maint.add_parser("storage-prune-backups", help="prune retained snapshot rollback backups").set_defaults(func=cmd_prune_backups)
 
-    s = sub.add_parser("ota", help="OTA operations")
-    ota = s.add_subparsers(required=True)
-    om = ota.add_parser("make")
-    om.add_argument("--version", default=__version__)
-    om.add_argument("--channel", default=DEFAULT_OTA_CHANNEL)
-    om.add_argument("--min-runtime-schema", type=int, default=DEFAULT_MIN_RUNTIME_SCHEMA)
-    om.add_argument("--signing-key-file", metavar="PATH", help="sign with an Ed25519 key file")
-    om.set_defaults(func=cmd_ota_make)
-    oi = ota.add_parser("install-bundle")
-    oi.add_argument("bundle")
-    oi.add_argument("--pubkey", metavar="BASE64", help="verify using this Ed25519 public key")
-    oi.add_argument("--require-signature", action="store_true")
-    oi.set_defaults(func=cmd_ota_install_bundle)
-    oc = ota.add_parser("check")
-    oc.set_defaults(func=cmd_ota_check)
-    oa = ota.add_parser("apply")
-    oa.add_argument("--channel", default=DEFAULT_OTA_CHANNEL)
-    oa.set_defaults(func=cmd_ota_apply)
-
-    s = sub.add_parser("mcp-config", help="print MCP server config")
-    s.set_defaults(func=cmd_mcp_config)
     return p
 
 
@@ -6528,10 +6169,9 @@ _READ_ONLY_INSTANCE_COMMANDS = frozenset({
     "cmd_daemon_health",
     "cmd_location_list",
     "cmd_location_status",
-    "cmd_automation_plan",
-    "cmd_ota_check",
     "cmd_hide_overlay_status",
     "cmd_mcp_config",
+    "cmd_build_list",
     "cmd_app_list",
     "cmd_app_info",
     "cmd_logcat",
@@ -6621,20 +6261,33 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         args.project_root = resolve_project_root()
-        args.instance_name = select_instance_name(args.instance)
+        if args.top_command == "instance" and getattr(args, "instance_command", None) == "delete":
+            args.instance_name = select_instance_name(args.name)
+        else:
+            args.instance_name = select_instance_name(args.instance)
         unresolved = args.top_command in {
-            "build",
             "console",
             "fleet",
             "gc",
             "init",
             "install-runtime",
+            "mcp",
+            "service",
+            "setup",
+        }
+        if args.top_command == "maint" and getattr(args, "maint_command", None) in {
+            "build",
             "package-release",
             "verify-release",
-        }
-        listing = args.top_command == "instance" and args.instance_command == "list"
-        project_view = args.top_command == "view" and args.web
-        if not unresolved and not listing and not project_view:
+        }:
+            unresolved = True
+        if args.top_command == "instance" and getattr(args, "instance_command", None) in {
+            "list",
+            "create",
+            "clone",
+        }:
+            unresolved = True
+        if not unresolved:
             args.context, args.config, args.lease = resolve_instance(
                 args.instance_name,
                 project_root=args.project_root,
@@ -6660,17 +6313,21 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args._operation_lock_held = True
                 blocked = _reject_unrelated_regeneration_mutation(args)
                 if blocked is not None:
-                    print_json(blocked)
+                    emit_result(blocked, args)
                     return 1
                 if not bool(getattr(args, "dry_run", False)):
                     manager = runtime(args)
-                    if args.top_command not in {"up", "snapshot", "storage"}:
+                    is_prune_backups = (
+                        args.top_command == "maint"
+                        and getattr(args, "maint_command", None) == "storage-prune-backups"
+                    )
+                    if args.top_command not in {"up", "snapshot"} and not is_prune_backups:
                         SnapshotStore.assert_runtime_mutation_allowed(manager)
                     manager.migrate_legacy_token_state()
                 return int(args.func(args))
         return int(args.func(args))
     except InstanceError as exc:
-        print_json(exc.as_dict())
+        emit_result(exc.as_dict(), args)
         return 1
 
 

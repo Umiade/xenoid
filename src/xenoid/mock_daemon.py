@@ -27,7 +27,6 @@ _CONTROL_REQUESTS = {
     "/fingerprint/collect": ("GET", {}),
     "/fingerprint/apply": ("POST", {"profile": "object", "regenerateUnique": "boolean"}),
     "/fingerprint/set": ("POST", {"field": "string", "value": "scalar"}),
-    "/automation/run": ("POST", {"name": "string", "language": "string", "script": "string"}),
     "/frida/start": ("POST", {"port": "integer"}),
     "/frida/stop": ("POST", {}),
     "/frida/status": ("GET", {}),
@@ -39,8 +38,6 @@ _CONTROL_REQUESTS = {
     "/app/launch": ("POST", {"component": "string"}),
     "/hide/status": ("GET", {}),
     "/hide/apply": ("POST", {"policy": "object"}),
-    "/ota/check": ("GET", {}),
-    "/ota/apply": ("POST", {"channel": "string"}),
 }
 
 
@@ -80,8 +77,6 @@ def _valid_control_request(path: str, method: str, body: Any, raw: str) -> bool:
                                  or isinstance(value, str) and "\0" in value):
             return False
     if path == "/frida/start" and not 1 <= body["port"] <= 65535:
-        return False
-    if path == "/automation/run" and body["language"] != "js":
         return False
     return True
 
@@ -159,7 +154,6 @@ STATE = {
         "timezone": "UTC",
     },
     "hide_policy": {},
-    "ota": {"current": "0.1.0-mock", "channel": "mock", "updateAvailable": False},
     "camera": {
         "mode": "naturalized",
         "generation": 0,
@@ -911,8 +905,6 @@ def response(path: str, method: str, body: Any) -> dict[str, Any]:
         return {"ok": True, "accepted": True, "regenerateUnique": body.get("regenerateUnique", True), "mock": True}
     if path == "/fingerprint/set":
         return {"ok": True, "field": body.get("field"), "value": body.get("value"), "applied": True, "mock": True}
-    if path == "/automation/run":
-        return {"ok": True, "taskId": f"mock-{int(time.time())}", "language": body.get("language", "js"), "parsedActions": body.get("script", "").count("xenoid."), "mock": True}
     if path == "/input/tap":
         return {"ok": True, "driverLayer": True, "eventNode": "/dev/uinput", "fallback": False, "x": body.get("x"), "y": body.get("y"), "mock": True}
     if path == "/input/swipe":
@@ -928,11 +920,6 @@ def response(path: str, method: str, body: Any) -> dict[str, Any]:
     if path == "/hide/apply":
         STATE["hide_policy"] = body.get("policy", body)
         return {"ok": True, "accepted": True, "mock": True}
-    if path == "/ota/check":
-        return {"ok": True, **STATE["ota"]}
-    if path == "/ota/apply":
-        STATE["ota"]["channel"] = body.get("channel", "mock")
-        return {"ok": True, "staged": True, "channel": STATE["ota"]["channel"], "mock": True}
     return {"ok": False, "error": "not found", "path": path, "method": method}
 
 

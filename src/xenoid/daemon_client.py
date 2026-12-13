@@ -2068,10 +2068,6 @@ class DaemonClient:
     def set_fingerprint_field(self, field: str, value: Any) -> dict[str, Any]:
         return self.request("POST", "/fingerprint/set", {"field": field, "value": value}, timeout=30)
 
-    def run_automation(self, script_path: Union[str, Path]) -> dict[str, Any]:
-        script = Path(script_path).read_text()
-        return self.request("POST", "/automation/run", {"language": "js", "script": script, "name": Path(script_path).name}, timeout=35)
-
     def screenshot(
         self,
         max_size: int = 1080,
@@ -2284,8 +2280,3 @@ class DaemonClient:
         # hide apply re-runs the overlay helper + prop-area as root; allow for slow mounts.
         return self.request("POST", "/hide/apply", {"policy": policy or {}}, timeout=90)
 
-    def ota_check(self) -> dict[str, Any]:
-        return self.request("GET", "/ota/check")
-
-    def ota_apply(self, channel: str = "stable") -> dict[str, Any]:
-        return self.request("POST", "/ota/apply", {"channel": channel}, timeout=120)

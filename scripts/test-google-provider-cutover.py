@@ -131,34 +131,28 @@ def production_cli_checks(contract: Contract, cli: Any) -> None:
 
 
 def production_mcp_checks(contract: Contract, mcp_server: Any) -> None:
-    google_names = {
-        "xenoid_google_services_status",
-        "xenoid_google_services_enable",
-        "xenoid_google_services_disable",
-    }
     catalog = {item.get("name"): item for item in mcp_server.tools() if isinstance(item, Mapping)}
-    actual_google = {name for name in catalog if isinstance(name, str) and name.startswith("xenoid_google_services_")}
-    contract.require(actual_google == google_names, "mcp.google-tool-inventory")
-    enable_schema = catalog.get("xenoid_google_services_enable", {}).get("inputSchema", {})
+    actual_google = {name for name in catalog if isinstance(name, str) and name.startswith("xenoid_google_services")}
+    contract.require(actual_google == {"xenoid_google_services"}, "mcp.google-tool-inventory")
+    gs_schema = catalog.get("xenoid_google_services", {}).get("inputSchema", {})
+    props = gs_schema.get("properties", {})
     contract.require(
-        set(enable_schema.get("properties", {})) == {"release"},
+        set(props) == {"instance", "op", "release", "requireRuntime"}
+        and set(props.get("op", {}).get("enum", ())) == {"status", "enable", "disable", "rollback_store"}
+        and "provider" not in props,
         "mcp.enable-schema",
     )
 
 
 def production_remote_checks(contract: Contract, remote_service: Any) -> None:
-    expected = {
-        "xenoid_google_services_status": {"requireRuntime"},
-        "xenoid_google_services_enable": {"release"},
-        "xenoid_google_services_disable": set(),
-    }
-    policies = remote_service.REMOTE_TOOL_POLICIES
-    for name, properties in expected.items():
-        policy = policies.get(name)
-        contract.require(policy is not None, f"remote.{name}.present")
-        if policy is not None:
-            contract.require(set(policy.schema_properties or ()) == properties, f"remote.{name}.properties")
-            contract.require("provider" not in set(policy.schema_properties or ()), f"remote.{name}.no-provider-literal")
+    policy = remote_service.REMOTE_TOOL_POLICIES.get("xenoid_google_services")
+    contract.require(policy is not None, "remote.xenoid_google_services.present")
+    if policy is not None:
+        props = set(policy.schema_properties or ())
+        contract.require(props == {"op", "release", "requireRuntime"}, "remote.xenoid_google_services.properties")
+        contract.require("provider" not in props, "remote.xenoid_google_services.no-provider-literal")
+        op_names = set((policy.op_policies or {}).keys())
+        contract.require(op_names == {"status", "enable", "disable", "rollback_store"}, "remote.xenoid_google_services.ops")
 
 
 def production_gate_checks(contract: Contract, gates: Any) -> None:

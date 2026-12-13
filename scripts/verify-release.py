@@ -16,15 +16,13 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from xenoid.sensitive import SensitiveByteScanner
-from xenoid import ota
-import tempfile
 
 RELEASE_SCHEMA = "dev.xenoid.release/v1"
 VERIFY_SCHEMA = "dev.xenoid.release-verification/v1"
 _MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024
 _MAX_MEMBERS = 20_000
 _MAX_TEXT_BYTES = 8 * 1024 * 1024
-_MAX_OTA_BYTES = 512 * 1024 * 1024
+_MAX_APK_BYTES = 512 * 1024 * 1024
 _MAX_EXPANDED_BYTES = 4 * 1024 * 1024 * 1024
 _REQUIRED = {
     "LICENSE",
@@ -45,10 +43,9 @@ _REQUIRED = {
     "src/xenoid/sensitive.py",
     "src/xenoid/process.py",
     "src/xenoid/doctor.py",
+    "src/xenoid/human_output.py",
     "src/xenoid/live_observe.py",
-    "src/xenoid/ota.py",
     "src/xenoid/research.py",
-    "src/xenoid/instrumentation.py",
     "src/xenoid/snapshots.py",
     "src/xenoid/fleet.py",
     "src/xenoid/web/index.html",
@@ -61,7 +58,6 @@ _REQUIRED = {
     "scripts/audit-sensitive-data.py",
     "scripts/canonical-tar.py",
     "scripts/run-bounded-command.py",
-    "scripts/make-ota-bundle.sh",
     "scripts/package-release.sh",
     "scripts/verify-release.py",
     "daemon/app/build/outputs/apk/debug/app-debug.apk",
@@ -165,56 +161,6 @@ def _arm64_elf(data: bytes | None) -> bool:
 
 
 
-def _canonical_nested_archive(data: bytes | None, epoch: int) -> bool:
-    if (
-        data is None
-        or len(data) < 10
-        or data[:2] != b"\x1f\x8b"
-        or int.from_bytes(data[4:8], "little") != epoch
-    ):
-        return False
-    try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-            members = archive.getmembers()
-    except (OSError, tarfile.TarError):
-        return False
-    names = [member.name for member in members]
-    safe_names = all(
-        not PurePosixPath(name).is_absolute()
-        and ".." not in PurePosixPath(name).parts
-        and bool(PurePosixPath(name).parts)
-        for name in names
-    )
-    roots = {
-        PurePosixPath(name).parts[0]
-        for name in names
-        if PurePosixPath(name).parts
-    }
-    return bool(
-        members
-        and len(members) <= _MAX_MEMBERS
-        and safe_names
-        and len(roots) == 1
-        and names == sorted(names, key=lambda value: value.encode("utf-8"))
-        and len(names) == len(set(names))
-        and all(
-            not member.issym()
-            and not member.islnk()
-            and (member.isdir() or member.isfile())
-            and member.uid == 0
-            and member.gid == 0
-            and member.uname == ""
-            and member.gname == ""
-            and member.mtime == epoch
-            and not member.pax_headers
-            and member.mode
-            == (0o755 if member.isdir() or member.mode & 0o111 else 0o644)
-            for member in members
-        )
-    )
-
-
-
 def _zip_private_content(data: bytes | None) -> bool:
     if data is None:
         return True
@@ -223,7 +169,7 @@ def _zip_private_content(data: bytes | None) -> bool:
             entries = archive.infolist()
             if (
                 len(entries) > _MAX_MEMBERS
-                or sum(entry.file_size for entry in entries) > _MAX_OTA_BYTES
+                or sum(entry.file_size for entry in entries) > _MAX_APK_BYTES
             ):
                 return True
             for entry in entries:
@@ -238,24 +184,6 @@ def _zip_private_content(data: bytes | None) -> bool:
     return False
 
 
-def _ota_payloads_valid(data: bytes | None) -> bool:
-    if data is None or not data or len(data) > _MAX_OTA_BYTES:
-        return False
-    try:
-        # Reuse the production verifier; never maintain a weaker release parser.
-        with tempfile.TemporaryDirectory(prefix="xenoid-release-ota-") as directory:
-            bundle = Path(directory) / "bundle.tar.gz"
-            bundle.write_bytes(data)
-            report = ota.verify_ota_bundle(
-                bundle, require_all_targets=True, check_sensitive=True,
-            )
-            with tarfile.open(bundle, "r:gz") as archive:
-                stream = archive.extractfile(report["root"] + "/manifest.json")
-                return stream is not None and stream.read(ota.MAX_OTA_MANIFEST_BYTES + 1) == (
-                    ota.canonical_manifest_bytes(report["manifest"]) + b"\n"
-                )
-    except (OSError, ValueError, tarfile.TarError):
-        return False
 
 
 
@@ -506,14 +434,8 @@ def verify(archive: Path) -> dict[str, Any]:
             if stream is None:
                 safe_members = False
                 continue
-            if (
-                (
-                    relative.startswith("artifacts/xenoid-")
-                    and relative.endswith(".tar.gz")
-                )
-                or relative.endswith(".apk")
-            ):
-                capture_limit = _MAX_OTA_BYTES
+            if relative.endswith(".apk"):
+                capture_limit = _MAX_APK_BYTES
             elif PurePosixPath(relative).suffix.lower() in _TEXT_SUFFIXES:
                 capture_limit = _MAX_TEXT_BYTES
             else:
@@ -732,14 +654,6 @@ def verify(archive: Path) -> dict[str, Any]:
         )[:64]
     _check(checks, "private-content-exclusion", not private_content, "release_private_content")
 
-    ota_paths = sorted(path for path in files if path.startswith("artifacts/xenoid-") and path.endswith(".tar.gz"))
-    _check(checks, "canonical-ota-present", len(ota_paths) == 1, "release_ota_missing")
-    if len(ota_paths) == 1:
-        ota_ok = (
-            _canonical_nested_archive(file_bytes.get(ota_paths[0]), epoch)
-            and _ota_payloads_valid(file_bytes.get(ota_paths[0]))
-        )
-        _check(checks, "canonical-ota", ota_ok, "release_ota_not_canonical")
 
     report["version"] = version
     report["sourceCommit"] = source_commit

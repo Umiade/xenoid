@@ -6,4 +6,4 @@ if [[ $# -gt 1 || ( $# -eq 1 && "${1:-}" != "--verify-loaded" ) ]]; then
   echo '{"ok":false,"error":"shared_protection_command_invalid"}'
   exit 2
 fi
-exec "$ROOT/xenoid" ebpf smoke
+exec "$ROOT/xenoid" maint ebpf smoke

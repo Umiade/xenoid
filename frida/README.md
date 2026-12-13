@@ -1,11 +1,11 @@
 # Xenoid Frida Scripts
 
 - `xenoid-default.js`: hides common root/Frida/Magisk/Zygisk/Xposed surfaces in app processes.
-- `xenoid-profile.js`: profile spoofing template for generated build-field hooks.
 
-Deploy:
+Load on demand (explicit opt-in inspection session only):
 
 ```bash
-./xenoid frida deploy-scripts
+./xenoid frida start --random-port
 ./xenoid frida load-script com.example.app frida/scripts/xenoid-default.js
+./xenoid inspect cleanup
 ```

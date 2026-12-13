@@ -778,21 +778,13 @@ class FleetOrchestrator:
             manager = self._make_manager(target)
             with self._locked_instance(target, manager, action="run"):
                 daemon = self._make_daemon(target, manager)
+                job_start = getattr(daemon, "automation_job_start", None)
+                if callable(job_start):
+                    timeout_ms = max(1000, min(1800000, int(timeout_seconds * 1000)))
+                    return job_start(script_name, source, timeout_ms)
                 run_inline = getattr(daemon, "run_automation_script", None)
                 if callable(run_inline):
                     return run_inline(source, name=script_name)
-                request_fn = getattr(daemon, "request", None)
-                if callable(request_fn):
-                    return request_fn(
-                        "POST",
-                        "/automation/run",
-                        {"language": "js", "script": source, "name": script_name},
-                        timeout=timeout_seconds,
-                    )
-                if script_path is not None and callable(
-                    getattr(daemon, "run_automation", None)
-                ):
-                    return daemon.run_automation(script_path)
                 raise FleetError(
                     "automation_unsupported",
                     "daemon client does not support automation execution",

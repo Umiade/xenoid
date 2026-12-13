@@ -136,18 +136,11 @@ public class XenoidDaemonService extends Service {
         String channelId = "system-connectivity";
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         nm.createNotificationChannel(new NotificationChannel(channelId, "System connectivity service", NotificationManager.IMPORTANCE_MIN));
-        Intent settingsIntent = new Intent(this, MainActivity.class)
-                .setAction("dev.xenoid.daemon.action.OPEN_CAMERA_SETTINGS")
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        PendingIntent settingsPendingIntent = PendingIntent.getActivity(
-                this, 18766, settingsIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(this, channelId)
                 .setSmallIcon(android.graphics.drawable.Icon.createWithResource(
                         "android", android.R.drawable.stat_sys_download_done))
                 .setContentTitle("System Connectivity Service")
                 .setContentText("Background service active")
-                .setContentIntent(settingsPendingIntent)
                 .setOngoing(true)
                 .build();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -601,14 +594,6 @@ public class XenoidDaemonService extends Service {
                     return DeviceProfileManager.setField(request.requireNonEmptyString("field"),
                             request.requireScalarString("value"));
                 }
-                case "/automation/run": {
-                    JsonRequest request = post(method, body, "name", "language", "script");
-                    if (!"js".equals(request.requireNonEmptyString("language"))) {
-                        throw new JsonRequest.InvalidRequest();
-                    }
-                    request.requireNonEmptyString("script");
-                    return JsBridgeAutomationEngine.run(this, request.requireNonEmptyString("name"), body);
-                }
                 case "/automation/jobs": {
                     JsonRequest request = post(method, body, "name", "script", "timeoutMs");
                     return JsBridgeAutomationEngine.startJob(this,
@@ -702,11 +687,6 @@ public class XenoidDaemonService extends Service {
                 case "/hide/apply":
                     post(method, body, "policy").requireObject("policy");
                     return HideManager.apply(body);
-                case "/ota/check":
-                    requireReadOnly(method, body);
-                    return OtaManager.check();
-                case "/ota/apply":
-                    return OtaManager.apply(post(method, body, "channel").requireNonEmptyString("channel"));
                 default:
                     return map("ok", false, "error", "not_found");
             }

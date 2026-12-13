@@ -174,19 +174,4 @@ Daemon/CLI integration:
 
 The helper consumes staged profile files under `/data/local/tmp/xenoid-profile`, including `effective.json` and `boot_id`.
 
-## Service/system Frida generation
-
-```bash
-./xenoid device generate-service-frida examples/fingerprints/pixel-raven-android13.json --out .xenoid/frida/generated-service-profile.js
-```
-
-The service-oriented script hooks:
-
-- boot_id-like Java `BufferedReader.readLine` values
-- `Settings.Secure.getString` for `android_id`
-- `android.os.SystemProperties.get`
-- `android.os.Build` fields
-- battery `Intent.getIntExtra` values
-- `SensorManager.getSensorList` as the framework sensor access point
-
-Generated scripts are local runtime artifacts under `.xenoid/frida/`; production startup removes analysis payloads.
+All device identity surfaces are now enforced natively at the kernel, HAL, property-area, and framework layers by `xenoid up`; legacy Frida fingerprint spoofing generators have been retired.

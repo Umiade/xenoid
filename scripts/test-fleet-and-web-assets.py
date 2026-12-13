@@ -189,6 +189,11 @@ class _FakeDaemon:
         self.fail_install = fail_install
         self.installed: list[str] = []
         self.requests: list[tuple[str, str, Any]] = []
+        self.jobs: list[tuple[str, str, int]] = []
+
+    def automation_job_start(self, name: str, script: str, timeout_ms: int) -> dict[str, Any]:
+        self.jobs.append((name, script, timeout_ms))
+        return {"ok": True, "jobId": "1" * 32, "name": name, "status": "running"}
 
     def app_install(self, path: str) -> dict[str, Any]:
         self.installed.append(path)
@@ -479,14 +484,14 @@ def test_fleet_partial_failure_and_actions() -> None:
             loaded = LocationStateStore(managers[name].context.state_root).load()
             assert loaded is not None and loaded["desiredCountry"] == "JP"
 
-        # Inline JS run and script_path run
+        # Inline JS run and script_path run use bounded automation_job_start (never /automation/run)
         run_inline = orch.run(
             script="export default async function task(x) { return { ok: true }; }\n",
             instances=["one", "two"],
         )
         _assert_fleet_schema(run_inline, "run", 2)
         assert run_inline["ok"] is True
-        assert daemons["one"].requests[-1][1] == "/automation/run"
+        assert daemons["one"].jobs and not daemons["one"].requests
 
         script_file = tmp / "job.js"
         script_file.write_text(
@@ -496,7 +501,7 @@ def test_fleet_partial_failure_and_actions() -> None:
         run_path = orch.run(script_path=script_file, instances=["one"])
         _assert_fleet_schema(run_path, "run", 1)
         assert run_path["ok"] is True
-        assert daemons["one"].requests[-1][2]["name"] == "job.js"
+        assert daemons["one"].jobs[-1][0] == "job.js"
 
         # Snapshots: create, duplicate failure isolation, list, restore
         snap_create = orch.snapshot(
@@ -1088,7 +1093,7 @@ assert.deepStrictEqual(
   X.inferScopesFromTools([
     { name: "xenoid_status" },
     { name: "xenoid_up" },
-    { name: "xenoid_frida_start" },
+    { name: "xenoid_frida", inputSchema: { properties: { op: { enum: ["status", "start", "stop", "load_script"] } } } },
     { name: "xenoid_root_exec" },
   ]),
   ["control", "inspect", "read", "root"]

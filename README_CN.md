@@ -19,13 +19,13 @@ Xenoid 是面向移动安全工作的受控 Android 13 ARM64 运行时，支持 
 - Pixel 6 Pro（`raven`）画像；framework、property、HAL、procfs、sysfs、文件系统、蜂窝和 raw syscall 表面保持一致。
 - 可配置 guest/DRM 图形后端、CPU/内存/PID 限制，以及应用级 Mali-G78 GLES/Vulkan 查询身份。
 - 动态 Tensor telemetry、触控联动 IMU、audio/GNSS/fingerprint HAL，以及 Camera2 自动对焦与 LIMITED 能力。
-- 设备端 H.264/Opus 流媒体、认证的零依赖 Web Console、低延迟输入与 selector 自动化。
-- 崩溃安全的数据快照/克隆、签名事务 OTA，以及有界多实例 fleet 编排。
-- App/logcat/JDWP 调试、宿主网络整形、CI instrumentation、零占用 PCAP、可逆系统 CA，以及带验证清理的 opt-in Frida 会话。
+- 设备端 H.264/Opus 流媒体、认证的零依赖 **Xenoid Workbench**、低延迟输入与无常驻无障碍服务的 selector 自动化。
+- 崩溃安全的数据与身份快照、单命令实例克隆，以及有界多实例 fleet 编排。
+- App/logcat/JDWP 调试、宿主网络整形、零占用 PCAP、可逆系统 CA，以及带验证清理的 opt-in Frida 会话。
 - 独立的国家、locale、时区、SIM、运营商、APN 与 LTE 小区画像。
 - 支持 SOCKS5、HTTP(S)、Clash、URI 列表和订阅的 fail-closed 全局代理。
-- 通过 token-gated rootd 提供受控 root 操作，不暴露应用可见的 `su`。
-- KeyMint/keybox、相机媒体注入、传感器、Radio、输入、应用、自动化、OTA、Frida 与 MCP 控制。
+- 通过 token-gated rootd 提供受控 root 操作，不暴露应用可见的 `su`，且无任何端内设置界面。
+- 标准 MCP（stdio + Streamable HTTP `2025-06-18` / `2025-03-26`），面向 AI Agent 收敛为 24+1 个高内聚领域工具。
 - 多实例安全共享的 engine 级 kmod/eBPF 保护。
 - 新实例默认启用镜像内置 microG 组合运行时。
 
@@ -51,26 +51,16 @@ Xenoid 只支持一条生产架构：ARM64 主机运行 Android 13 `64only`。x8
 
 ## 快速开始
 
-### macOS
+`./xenoid init` 自动探测 macOS（`colima-docker`）或 Linux ARM64（`linux-docker`），`./xenoid setup` 实时流式安装宿主机运行时依赖（源码编译时再加 `--with-build-tools`）：
 
 ```bash
-./xenoid install-runtime
-./xenoid init --config examples/config-macos-colima.json
-```
-
-### Linux ARM64
-
-```bash
-sudo ./scripts/setup-linux-binderfs.sh
-./xenoid init --config examples/config-linux-arm.json
-```
-
-新实例默认启用 Google 服务。第一次执行 `up` 时会通过 HTTPS 下载固定的第三方资产，完整校验 release、哈希、证书、包名、签名、SDK 与 ABI，并且只把字节保存在被忽略的 `.xenoid/` 本机状态中：
-
-```bash
+./xenoid setup
+./xenoid init --country US
 ./xenoid up
-./xenoid view
+./xenoid console
 ```
+
+交互终端默认输出易读的状态卡片、对齐表格与实时进度；管道、脚本以及 `--json` 模式 100% 保持标准机器 JSON 输出。
 
 每个实例只执行一次 `init`。后续 `up` 会复用健康的 artifact、镜像、存储和容器。
 
@@ -98,11 +88,11 @@ sudo ./scripts/setup-linux-binderfs.sh
 
 ```bash
 ./xenoid instance list
-./xenoid --instance phone-a init --config examples/config-macos-colima.json --no-google-services
+./xenoid instance create phone-a --country US --no-google-services
+./xenoid instance clone phone-a phone-b --snapshot clean-baseline
 ./xenoid --instance phone-a up
-./xenoid --instance phone-a status
-./xenoid --instance phone-a delete --dry-run
-./xenoid --instance phone-a delete
+./xenoid instance delete phone-a --dry-run
+./xenoid instance delete phone-a
 ```
 
 未指定 `--instance` 时选择 `default`。`delete` 会不可逆地销毁该实例的
@@ -132,29 +122,28 @@ Android 用户数据，并释放其容器、数据卷、Docker 网络、端口�
 ./xenoid proxy off
 
 chmod 600 /path/to/proxy-source
-./xenoid proxy import /path/to/proxy-source
+./xenoid proxy set /path/to/proxy-source --no-ipv6
 ```
 
 秘密不应出现在命令参数中。代理失败时保持 quarantine，不会静默恢复直连。
 
-### Web Console、快照、群控与调试检查
+### Xenoid Workbench、快照、群控与调试检查
 
 ```bash
-# 启动内置零依赖 Web Console（4/9/16/32 群控墙 + 60fps H.264 单机工作台）
-./xenoid console --bind 127.0.0.1 --port 8765 --open-browser
+# 启动 Xenoid Workbench（自动打开浏览器，并通过 stdin 安全复制临时会话 Token 到剪贴板）
+./xenoid console --instance default
 
 # 快速截图、无痕 UI 选择器、快照与带数据克隆
 ./xenoid screenshot --out /tmp/screen.png
 ./xenoid ui dump
 ./xenoid snapshot create clean-baseline
-./xenoid --instance phone-b init --from default --clone-data
+./xenoid instance clone default phone-b --snapshot clean-baseline
 ./xenoid fleet status --all --concurrency 4
 
-# 开发者调试、宿主机网络整形与 CI 自动化测试
+# 开发者调试与宿主机零残留网络整形
 ./xenoid app list --third-party
 ./xenoid logcat --package com.example.app --lines 200
-./xenoid network profile lte-poor
-./xenoid test instrument app.apk test.apk --junit-out /tmp/junit.xml
+./xenoid net-shape profile lte-poor
 
 # 宿主机零残留 PCAP 抓包、可逆系统 CA 与按需 Frida 清理
 ./xenoid capture start --bpf "tcp port 443"
@@ -183,16 +172,18 @@ chmod 600 /path/to/proxy-source
 新实例默认使用 `microg` release `microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0`；仅在创建时通过 `init --no-google-services` 显式关闭。第一次 `up` 会安全获取并校验固定资产；原理和手工导入备用命令见[运维文档](docs/operations.md#google-play-services-default)。
 
 
-### MCP、构建与验证
+### 标准 MCP、远端服务、构建与验证
 
 ```bash
-./xenoid mcp-config
-./xenoid-mcp
+./xenoid mcp config
+./xenoid mcp serve
+./xenoid service token create --name agent --all-instances --scope read --scope control
+./xenoid service serve --bind 127.0.0.1 --port 8765
 
-./xenoid build all
+./xenoid maint build all
 ./scripts/verify.sh --fresh
-./xenoid package-release --version 0.9.4
-./xenoid verify-release dist/release/xenoid-0.9.4.tar.gz
+./xenoid maint package-release --version 0.9.4
+./xenoid maint verify-release dist/release/xenoid-0.9.4.tar.gz
 ```
 
 详细契约：

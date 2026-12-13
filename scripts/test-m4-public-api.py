@@ -20,7 +20,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from xenoid import cli, instrumentation, mcp_server, mock_daemon  # noqa: E402
+from xenoid import cli, mcp_server, mock_daemon  # noqa: E402
 from xenoid.backend import RuntimeManager  # noqa: E402
 from xenoid.config import InstanceError, initialize_instance  # noqa: E402
 from xenoid.daemon_client import DaemonClient, INSPECTION_STATUS_SCHEMA  # noqa: E402
@@ -340,7 +340,6 @@ def parser_paths_cover_all_m4_commands() -> None:
         ["app", "install", "/tmp/a.apk", "--no-replace", "--grant-permissions"],
         ["app", "uninstall", "com.example.app", "--keep-data"],
         ["app", "launch", "com.example.app/.MainActivity", "--wait", "--debug"],
-        ["app", "start", "com.example.app"],
         ["logcat", "--package", "com.example.app", "--tag", "MyTag", "--level", "W", "--lines", "50", "--follow", "--json"],
         ["port", "forward", "9090", "tcp:8080", "--rebind"],
         ["port", "reverse", "8081", "8080", "--rebind"],
@@ -361,7 +360,6 @@ def parser_paths_cover_all_m4_commands() -> None:
         ["network", "status"],
         ["network", "clear"],
         ["network", "reconcile"],
-        ["test", "instrument", "app.apk", "test.apk", "--runner", RUNNER, "--arg", "k=v", "--snapshot", "base", "--junit-out", "out.xml", "--artifacts-dir", "art"],
         ["capture", "start", "--bpf", "tcp port 443", "--duration-sec", "30", "--max-mb", "16"],
         ["capture", "stop", "--out", "cap.pcap"],
         ["capture", "status"],
@@ -433,7 +431,7 @@ def app_commands_exclude_daemon_and_enforce_locks() -> None:
             code, revoked = invoke("--instance", "phone-a", "app", "revoke", "com.example.app", "android.permission.CAMERA")
             require(code == 0 and revoked["action"] == "revoke", f"app revoke: {revoked}")
 
-            code, started = invoke("--instance", "phone-a", "app", "start", "com.example.app")
+            code, started = invoke("--instance", "phone-a", "app", "launch", "com.example.app")
             require(code == 0 and started["component"] == "com.example.app/.MainActivity", f"app start: {started}")
 
             for blocked_argv in (
@@ -444,7 +442,7 @@ def app_commands_exclude_daemon_and_enforce_locks() -> None:
                 ["app", "revoke", PROTECTED_CONTROL_PACKAGE, "android.permission.CAMERA"],
                 ["app", "uninstall", PROTECTED_CONTROL_PACKAGE],
                 ["app", "launch", f"{PROTECTED_CONTROL_PACKAGE}/.MainActivity"],
-                ["app", "start", PROTECTED_CONTROL_PACKAGE],
+                ["app", "launch", PROTECTED_CONTROL_PACKAGE],
             ):
                 code, denied = invoke("--instance", "phone-a", *blocked_argv)
                 require(code == 1 and denied.get("error") == "protected_package", f"daemon allowed for {blocked_argv}: {denied}")
@@ -522,11 +520,11 @@ def app_commands_exclude_daemon_and_enforce_locks() -> None:
             f"unexpected lock coverage: {lock_observations}",
         )
 
-        # MCP app tools reject protected package and respect filter/thirdParty/system
+        # MCP app tools reject protected package and respect scope
         mcp_rt = mcp_server.MCPRuntime(context, config, lease, fake_runtime, fake_daemon)  # type: ignore[arg-type]
-        res = decoded(mcp_server.call_tool(mcp_rt, "xenoid_app_list", {"filter": "third-party"}))
+        res = decoded(mcp_server.call_tool(mcp_rt, "xenoid_app_query", {"op": "list", "scope": "third-party"}))
         require(res["ok"] is True and res["scope"] == "third-party", f"mcp app list: {res}")
-        denied_mcp = decoded(mcp_server.call_tool(mcp_rt, "xenoid_app_launch", {"component": PROTECTED_CONTROL_PACKAGE}))
+        denied_mcp = decoded(mcp_server.call_tool(mcp_rt, "xenoid_app_control", {"op": "launch", "component": PROTECTED_CONTROL_PACKAGE}))
         require(denied_mcp["ok"] is False and denied_mcp["error"] == "protected_package", f"mcp daemon launch: {denied_mcp}")
 
 
@@ -748,28 +746,14 @@ def port_jdwp_and_network_profiles() -> None:
             code, nclr = invoke("--instance", "phone-a", "network", "clear")
             require(code == 0 and nclr["ok"] is True, f"network clear: {nclr}")
 
-        # Verify MCP dispatch for port, jdwp, and network tools
+        # Verify MCP dispatch for network shaping (port/jdwp stay local CLI-only)
         mcp_rt = mcp_server.MCPRuntime(context, config, lease, fake_runtime, fake_daemon)  # type: ignore[arg-type]
         with mock.patch.object(mcp_server, "ResearchController", return_value=ctrl):
-            pf = decoded(mcp_server.call_tool(mcp_rt, "xenoid_port_forward", {"localPort": 9191, "remote": "tcp:8080"}))
-            require(pf["ok"] is True and pf["rule"]["localPort"] == 9191, f"mcp port forward: {pf}")
-            pr = decoded(mcp_server.call_tool(mcp_rt, "xenoid_port_reverse", {"guestPort": 8181, "hostPort": 8080}))
-            require(pr["ok"] is True and pr["rule"]["guestPort"] == 8181, f"mcp port reverse: {pr}")
-            pl = decoded(mcp_server.call_tool(mcp_rt, "xenoid_port_list", {}))
-            require(pl["ok"] is True and len(pl["persisted"]) == 1 and len(pl["persistedReverse"]) == 1, f"mcp port list: {pl}")
-            pc = decoded(mcp_server.call_tool(mcp_rt, "xenoid_port_clear", {"includeReverse": True}))
-            require(pc["ok"] is True and pc["removedCount"] == 2, f"mcp port clear: {pc}")
-            jl = decoded(mcp_server.call_tool(mcp_rt, "xenoid_jdwp_list", {}))
-            require(jl["ok"] is True and [p["package"] for p in jl["processes"]] == ["com.example.app"], f"mcp jdwp list: {jl}")
-            ja = decoded(mcp_server.call_tool(mcp_rt, "xenoid_jdwp_attach", {"target": "com.example.app", "localPort": 8701}))
-            require(ja["ok"] is True and ja["localPort"] == 8701, f"mcp jdwp attach: {ja}")
-            jd = decoded(mcp_server.call_tool(mcp_rt, "xenoid_jdwp_detach", {"localPort": 8701}))
-            require(jd["ok"] is True and jd["detachedCount"] == 1, f"mcp jdwp detach: {jd}")
-            np = decoded(mcp_server.call_tool(mcp_rt, "xenoid_network_profile", {"profile": "custom", "delayMs": 50, "lossPct": 1.0}))
+            np = decoded(mcp_server.call_tool(mcp_rt, "xenoid_network_shaping", {"op": "profile", "profile": "custom", "delayMs": 50, "lossPct": 1.0}))
             require(np["ok"] is True, f"mcp network profile: {np}")
-            ns = decoded(mcp_server.call_tool(mcp_rt, "xenoid_network_status", {}))
+            ns = decoded(mcp_server.call_tool(mcp_rt, "xenoid_network_shaping", {"op": "status"}))
             require(ns["ok"] is True, f"mcp network status: {ns}")
-            nc = decoded(mcp_server.call_tool(mcp_rt, "xenoid_network_clear", {}))
+            nc = decoded(mcp_server.call_tool(mcp_rt, "xenoid_network_shaping", {"op": "clear"}))
             require(nc["ok"] is True, f"mcp network clear: {nc}")
 
 
@@ -1106,19 +1090,19 @@ def capture_and_inspect_ca_frida_and_no_secret_leaks() -> None:
         mcp_rt = mcp_server.MCPRuntime(context, config, lease, fake_runtime, fake_daemon)  # type: ignore[arg-type]
         with mock.patch.object(mcp_server, "ResearchController", return_value=ctrl), \
              mock.patch.object(ctrl, "verify_private_modes", return_value={"ok": True}):
-            mcs = decoded(mcp_server.call_tool(mcp_rt, "xenoid_capture_start", {"filter": "tcp port 443", "maxMb": 16}))
+            mcs = decoded(mcp_server.call_tool(mcp_rt, "xenoid_capture", {"op": "start", "bpf": "tcp port 443", "maxMb": 16}))
             require(mcs["ok"] is True and "enginePath" not in mcs, f"mcp capture start: {mcs}")
-            mcst = decoded(mcp_server.call_tool(mcp_rt, "xenoid_capture_status", {}))
+            mcst = decoded(mcp_server.call_tool(mcp_rt, "xenoid_capture", {"op": "status"}))
             require(mcst["ok"] is True and "enginePath" not in mcst, f"mcp capture status: {mcst}")
-            mcsp = decoded(mcp_server.call_tool(mcp_rt, "xenoid_capture_stop", {}))
+            mcsp = decoded(mcp_server.call_tool(mcp_rt, "xenoid_capture", {"op": "stop"}))
             require(mcsp["ok"] is True and "enginePath" not in json.dumps(mcsp) and "/var/run/xenoid" not in json.dumps(mcsp), f"mcp capture stop: {mcsp}")
-            mfs = decoded(mcp_server.call_tool(mcp_rt, "xenoid_frida_start", {"randomPort": True}))
+            mfs = decoded(mcp_server.call_tool(mcp_rt, "xenoid_frida", {"op": "start", "randomPort": True}))
             require(mfs["ok"] is True and FRIDA_PORT_MIN <= mfs["port"] <= FRIDA_PORT_MAX, f"mcp frida start: {mfs}")
-            mis = decoded(mcp_server.call_tool(mcp_rt, "xenoid_inspect_status", {}))
+            mis = decoded(mcp_server.call_tool(mcp_rt, "xenoid_inspect", {"op": "status"}))
             require(mis["ok"] is True and mis["inspectionClean"] is False and "guestArtifacts" not in json.dumps(mis), f"mcp inspect status: {mis}")
-            mfstop = decoded(mcp_server.call_tool(mcp_rt, "xenoid_frida_stop", {}))
+            mfstop = decoded(mcp_server.call_tool(mcp_rt, "xenoid_frida", {"op": "stop"}))
             require(mfstop["ok"] is True and mfstop["removedForwardPort"] == mfs["port"], f"mcp frida stop: {mfstop}")
-            mic = decoded(mcp_server.call_tool(mcp_rt, "xenoid_inspect_cleanup", {}))
+            mic = decoded(mcp_server.call_tool(mcp_rt, "xenoid_inspect", {"op": "cleanup"}))
             require(mic["ok"] is True and mic["inspectionClean"] is True, f"mcp inspect cleanup: {mic}")
 
 
@@ -1251,7 +1235,6 @@ def main() -> int:
         daemon_install_timeout_precedence,
         logcat_bounded_read_and_actual_cli_follow,
         port_jdwp_and_network_profiles,
-        test_instrument_holds_lock_wires_runner_and_exit_codes,
         capture_and_inspect_ca_frida_and_no_secret_leaks,
     )
     for check in checks:

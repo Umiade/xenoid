@@ -191,14 +191,8 @@ builder.stage(snapshot, destination)
 PY
 
 
-XENOID_ARTIFACT_ROOT="$ARTIFACT_STAGE" XENOID_OTA_OUTPUT_ROOT="$STAGE/ota" \
-  SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
-  "$ROOT/scripts/run-bounded-command.py" --deadline "$RELEASE_DEADLINE" \
-  "$ROOT/scripts/make-ota-bundle.sh" "$VERSION" >/dev/null
-OTA_BUNDLE="$STAGE/ota/xenoid-$VERSION.tar.gz"
-
 ROOT="$ROOT" REL="$REL" ARTIFACT_STAGE="$ARTIFACT_STAGE" \
-  OTA_BUNDLE="$OTA_BUNDLE" RELEASE_VERSION="$VERSION" SOURCE_COMMIT="$SOURCE_COMMIT" \
+  RELEASE_VERSION="$VERSION" SOURCE_COMMIT="$SOURCE_COMMIT" \
   SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" python3 - <<'PY'
 from __future__ import annotations
 
@@ -423,12 +417,7 @@ for destination_name, source_name in aliases.items():
     shutil.copyfile(source, destination)
     destination.chmod(0o755 if source.stat().st_mode & 0o111 else 0o644)
 
-ota = Path(os.environ["OTA_BUNDLE"])
-if not ota.is_file() or ota.is_symlink():
-    raise SystemExit("release_ota_invalid")
 (release / "artifacts").mkdir(exist_ok=True)
-shutil.copyfile(ota, release / "artifacts" / ota.name)
-(release / "artifacts" / ota.name).chmod(0o644)
 
 (release / "config").mkdir(exist_ok=True)
 for name in ("config-macos-colima.json", "config-linux-arm.json"):

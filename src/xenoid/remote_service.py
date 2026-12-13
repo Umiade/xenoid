@@ -44,9 +44,12 @@ from .config import (
     resolve_project_root,
     validate_instance_name,
 )
+from .cellular import CellularError
 from .daemon_client import PROXY_MAX_SOURCE_BYTES, DaemonClient
 from .device_identity import IdentityError, RegenerationJournal
 from .fleet import FLEET_SCHEMA
+from .google_services import PROVIDER_NONE
+from .location import LocationError, LocationStateStore, normalize_country
 from .mcp_server import (
     MCPRuntime,
     call_tool,
@@ -57,10 +60,11 @@ from .operation_lock import instance_operation_lock as shared_operation_lock
 from .proxy_controller import ProxyController
 from .research import ResearchController, ResearchError
 from .snapshots import SnapshotError, SnapshotStore
-from .util import command_timeout
+from .util import command_timeout, which
 
 
-PROTOCOL_VERSION = "2026-07-28"
+PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {"name": "xenoid-service", "version": __version__}
 ACCESS_SCHEMA_VERSION = 1
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -141,9 +145,7 @@ _REMOTE_INSTANCE_OVERRIDE_FIELDS = frozenset(
 _REMOTE_FLEET_ACTIONS = frozenset(
     {"status", "up", "stop", "location", "run", "snapshot"}
 )
-_PROJECT_SCOPED_TOOLS = frozenset(
-    {"xenoid_instances_list", "xenoid_fleet_status", "xenoid_fleet_run"}
-)
+_PROJECT_SCOPED_TOOLS = frozenset({"xenoid_instances", "xenoid_fleet"})
 _PROXY_ENDPOINT_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 _PROXY_URI_SCHEMES = frozenset(
     {
@@ -180,11 +182,40 @@ _LINUX_KEYCODES: dict[str, int] = {
 
 
 @dataclass(frozen=True)
+class OpPolicy:
+    scope: str
+    mutating: bool
+    destructive: bool = False
+
+
+@dataclass(frozen=True)
 class RemoteToolPolicy:
     scope: str
     mutating: bool
     destructive: bool = False
     schema_properties: Optional[frozenset[str]] = None
+    op_policies: Optional[Mapping[str, OpPolicy]] = None
+    project_scoped: bool = False
+
+    def allowed_ops(self, grant: "AccessGrant") -> Optional[list[str]]:
+        if not self.op_policies:
+            return None
+        return [
+            op
+            for op, op_pol in self.op_policies.items()
+            if grant.permits_scope(op_pol.scope)
+        ]
+
+    def effective_for_args(self, arguments: Mapping[str, Any]) -> OpPolicy:
+        if self.op_policies:
+            op = arguments.get("op")
+            if isinstance(op, str) and op in self.op_policies:
+                return self.op_policies[op]
+        return OpPolicy(self.scope, self.mutating, self.destructive)
+
+
+def _op(scope: str, mutating: bool, *, destructive: bool = False) -> OpPolicy:
+    return OpPolicy(scope, mutating, destructive=destructive)
 
 
 def _remote_policy(
@@ -192,132 +223,323 @@ def _remote_policy(
     mutating: bool,
     *properties: str,
     destructive: bool = False,
+    op_policies: Optional[Mapping[str, OpPolicy]] = None,
+    project_scoped: bool = False,
 ) -> RemoteToolPolicy:
     return RemoteToolPolicy(
         scope,
         mutating,
         destructive=destructive,
         schema_properties=frozenset(properties),
+        op_policies=op_policies,
+        project_scoped=project_scoped,
     )
 
 
-# Remote access deliberately excludes every tool that consumes an unrestricted
-# host path, executes host JavaScript, deploys host artifacts, changes host
-# protection, or builds/packages software. Those operations remain local CLI or
-# fixed-instance stdio MCP workflows.
+# Unified 24+1 declarative Action Registry for remote MCP & Workbench.
+# Excludes all unrestricted host file paths (install APK, upload camera, and
+# import proxy credentials use dedicated streaming/secret /v1/ routes).
 REMOTE_TOOL_POLICIES: dict[str, RemoteToolPolicy] = {
-    "xenoid_status": _remote_policy("read", False),
-    "xenoid_daemon_health": _remote_policy("read", False),
-    "xenoid_google_services_status": _remote_policy("read", False, "requireRuntime"),
-    "xenoid_proxy_status": _remote_policy("read", False),
-    # A check records a fresh generation/runtime proof, so serialize it with
-    # other instance mutations. A failed proof may quarantine the proxy, so it
-    # belongs to control rather than read scope.
-    "xenoid_proxy_check": _remote_policy("control", True),
-    "xenoid_location_list": _remote_policy("read", False),
-    "xenoid_location_status": _remote_policy("read", False, "check"),
-    "xenoid_root_status": _remote_policy("read", False),
-    "xenoid_frida_status": _remote_policy("read", False),
-    "xenoid_device_collect": _remote_policy("read", False),
-    "xenoid_profile_helper_status": _remote_policy("read", False),
-    "xenoid_hide_status": _remote_policy("read", False),
-    "xenoid_hide_overlay_status": _remote_policy("read", False),
-    "xenoid_ota_check": _remote_policy("read", False),
-    "xenoid_up": _remote_policy("control", True, "skipBuild"),
+    "xenoid_instances": _remote_policy(
+        "read",
+        False,
+        "op",
+        "name",
+        "source",
+        "snapshot",
+        "country",
+        "noGoogleServices",
+        "keepDeviceIdentity",
+        "cpus",
+        "memoryMb",
+        "gpuMode",
+        "dryRun",
+        project_scoped=True,
+        op_policies={
+            "list": _op("read", False),
+            "create": _op("admin", True),
+            "clone": _op("admin", True),
+            "delete": _op("admin", True, destructive=True),
+        },
+    ),
+    "xenoid_fleet": _remote_policy(
+        "read",
+        False,
+        "op",
+        "instances",
+        "allInstances",
+        "concurrency",
+        "skipBuild",
+        "dryRun",
+        "countryCode",
+        "converge",
+        "script",
+        "name",
+        "timeoutMs",
+        "operation",
+        "snapshotName",
+        "description",
+        project_scoped=True,
+        op_policies={
+            "status": _op("read", False),
+            "up": _op("control", True),
+            "stop": _op("control", True, destructive=True),
+            "location": _op("control", True),
+            "run": _op("control", True),
+            "snapshot": _op("control", True),
+        },
+    ),
+    "xenoid_up": _remote_policy("control", True, "skipBuild", "dryRun"),
     "xenoid_stop": _remote_policy("control", True, destructive=True),
-    "xenoid_google_services_enable": _remote_policy("control", True, "release"),
-    "xenoid_google_services_disable": _remote_policy("control", True, destructive=True),
-    "xenoid_proxy_on": _remote_policy("control", True),
-    "xenoid_proxy_off": _remote_policy("control", True),
-    "xenoid_proxy_clear": _remote_policy(
-        "control",
-        True,
-        "discardUnreadableState",
-        destructive=True,
-    ),
-    "xenoid_proxy_select": _remote_policy("control", True, "name"),
-    "xenoid_location_set": _remote_policy("control", True, "countryCode"),
-    "xenoid_input_tap": _remote_policy("control", True, "x", "y"),
-    "xenoid_input_swipe": _remote_policy(
-        "control", True, "x1", "y1", "x2", "y2", "durationMs"
-    ),
-    # xenoid_app_install accepts a path in the Android guest.  Keep all
-    # free-form path parameters off the network surface so callers cannot
-    # confuse guest and host path semantics through future implementation
-    # changes.  Installation remains available through the local CLI/MCP.
-    "xenoid_app_uninstall": _remote_policy("control", True, "package", destructive=True),
-    "xenoid_app_launch": _remote_policy("control", True, "component"),
-    "xenoid_device_set": _remote_policy("control", True, "field", "value"),
-    # The remote form intentionally removes policyPath. It reapplies only the
-    # daemon's already configured/default policy and cannot read a host file.
-    "xenoid_hide_apply": _remote_policy("control", True),
-    "xenoid_ota_apply": _remote_policy("control", True, "channel"),
-    "xenoid_root_exec": _remote_policy("root", True, "command", destructive=True),
-    "xenoid_frida_start": _remote_policy("inspect", True, "port"),
-    "xenoid_frida_stop": _remote_policy("inspect", True),
-}
-
-# Extended per-instance tools that activate automatically when registered in
-# mcp_server.local_tools(), keeping strict explicit property allowlists.
-_OPTIONAL_REMOTE_TOOL_POLICIES: dict[str, RemoteToolPolicy] = {
+    "xenoid_status": _remote_policy("read", False),
+    "xenoid_doctor": _remote_policy("read", False, "full", "requireRuntime"),
     "xenoid_screenshot": _remote_policy("read", False, "maxSize", "format", "quality"),
     "xenoid_ui_dump": _remote_policy("read", False),
+    "xenoid_logcat": _remote_policy("read", False, "package", "tag", "level", "lines"),
     "xenoid_ui_action": _remote_policy(
+        "read",
+        False,
+        "op",
+        "selector",
+        "text",
+        "direction",
+        "durationMs",
+        "timeoutMs",
+        op_policies={
+            "find": _op("read", False),
+            "exists": _op("read", False),
+            "waitFor": _op("read", False),
+            "tap": _op("control", True),
+            "longPress": _op("control", True),
+            "inputText": _op("control", True),
+            "scroll": _op("control", True),
+        },
+    ),
+    "xenoid_input": _remote_policy(
         "control",
         True,
         "op",
-        "action",
-        "selector",
-        "text",
+        "x",
+        "y",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "cx",
+        "cy",
+        "startRadius",
+        "endRadius",
         "durationMs",
-        "direction",
+        "keyCode",
+        "text",
+        op_policies={
+            "tap": _op("control", True),
+            "swipe": _op("control", True),
+            "longpress": _op("control", True),
+            "pinch": _op("control", True),
+            "key": _op("control", True),
+            "text": _op("control", True),
+        },
+    ),
+    "xenoid_automation_job": _remote_policy(
+        "read",
+        False,
+        "op",
+        "jobId",
+        "name",
+        "script",
         "timeoutMs",
+        op_policies={
+            "list": _op("read", False),
+            "status": _op("read", False),
+            "start": _op("control", True),
+            "cancel": _op("control", True),
+        },
     ),
-    "xenoid_automation_jobs": _remote_policy("read", False),
-    "xenoid_automation_job_status": _remote_policy("read", False, "jobId"),
-    "xenoid_automation_job_start": _remote_policy(
-        "control", True, "name", "script", "timeoutMs"
+    "xenoid_app_query": _remote_policy(
+        "read",
+        False,
+        "op",
+        "scope",
+        "package",
+        op_policies={
+            "list": _op("read", False),
+            "info": _op("read", False),
+        },
     ),
-    "xenoid_automation_job_cancel": _remote_policy("control", True, "jobId"),
-    "xenoid_snapshot_list": _remote_policy("read", False),
-    "xenoid_snapshot_create": _remote_policy("control", True, "name", "description"),
-    "xenoid_snapshot_restore": _remote_policy(
-        "control", True, "name", destructive=True
+    "xenoid_app_control": _remote_policy(
+        "control",
+        True,
+        "op",
+        "package",
+        "component",
+        "keepData",
+        "wait",
+        "debug",
+        "permission",
+        op_policies={
+            "uninstall": _op("control", True, destructive=True),
+            "launch": _op("control", True),
+            "stop": _op("control", True),
+            "clear": _op("control", True, destructive=True),
+            "grant": _op("control", True),
+            "revoke": _op("control", True),
+        },
     ),
-    "xenoid_snapshot_delete": _remote_policy(
-        "control", True, "name", destructive=True
+    "xenoid_device": _remote_policy(
+        "read",
+        False,
+        "op",
+        "field",
+        "value",
+        "dryRun",
+        "googleIdentityMode",
+        op_policies={
+            "collect": _op("read", False),
+            "set": _op("control", True),
+            "regenerate": _op("control", True, destructive=True),
+        },
     ),
-    "xenoid_input_longpress": _remote_policy("control", True, "x", "y", "durationMs"),
-    "xenoid_input_pinch": _remote_policy(
-        "control", True, "cx", "cy", "startRadius", "endRadius", "durationMs"
+    "xenoid_location": _remote_policy(
+        "read",
+        False,
+        "op",
+        "country",
+        "stage",
+        "check",
+        "latitude",
+        "longitude",
+        "altitude",
+        "accuracy",
+        op_policies={
+            "list": _op("read", False),
+            "status": _op("read", False),
+            "set_country": _op("control", True),
+            "set_coords": _op("control", True),
+        },
     ),
-    "xenoid_input_key": _remote_policy("control", True, "keyCode"),
-    "xenoid_input_text": _remote_policy("control", True, "text"),
-    "xenoid_location_set_coords": _remote_policy(
-        "control", True, "latitude", "longitude", "altitudeM", "accuracyM"
+    "xenoid_proxy": _remote_policy(
+        "read",
+        False,
+        "op",
+        "check",
+        "node",
+        "discardUnreadableState",
+        op_policies={
+            "status": _op("read", False),
+            "list": _op("read", False),
+            "on": _op("control", True),
+            "off": _op("control", True),
+            "select": _op("control", True),
+            "clear": _op("control", True, destructive=True),
+        },
     ),
-    "xenoid_camera_status": _remote_policy("read", False),
-    "xenoid_camera_settings": _remote_policy("control", True, "mode"),
-    "xenoid_camera_self_test_start": _remote_policy("control", True),
-    "xenoid_camera_clear": _remote_policy("control", True, "kind", destructive=True),
-    "xenoid_device_regenerate": _remote_policy(
-        "control", True, "googleIdentityMode", destructive=True
+    "xenoid_camera": _remote_policy(
+        "read",
+        False,
+        "op",
+        "mode",
+        "kind",
+        op_policies={
+            "status": _op("read", False),
+            "mode": _op("control", True),
+            "clear": _op("control", True, destructive=True),
+            "self_test": _op("control", True),
+        },
     ),
-    "xenoid_app_list": _remote_policy("read", False, "filter", "thirdParty", "system"),
-    "xenoid_app_info": _remote_policy("read", False, "package"),
-    "xenoid_app_stop": _remote_policy("control", True, "package"),
-    "xenoid_app_clear": _remote_policy("control", True, "package", destructive=True),
-    "xenoid_app_grant": _remote_policy("control", True, "package", "permission"),
-    "xenoid_app_revoke": _remote_policy("control", True, "package", "permission"),
-    "xenoid_logcat": _remote_policy("read", False, "package", "tag", "level", "lines"),
-    "xenoid_inspect_status": _remote_policy("inspect", False),
-    "xenoid_inspect_cleanup": _remote_policy("inspect", True),
-    "xenoid_capture_status": _remote_policy("inspect", False),
-    "xenoid_capture_start": _remote_policy(
-        "inspect", True, "filter", "bpf", "maxMb", "durationSec"
+    "xenoid_snapshot": _remote_policy(
+        "read",
+        False,
+        "op",
+        "name",
+        "description",
+        op_policies={
+            "list": _op("read", False),
+            "create": _op("control", True),
+            "restore": _op("control", True, destructive=True),
+            "delete": _op("control", True, destructive=True),
+        },
     ),
-    "xenoid_capture_stop": _remote_policy("inspect", True),
+    "xenoid_network_shaping": _remote_policy(
+        "read",
+        False,
+        "op",
+        "profile",
+        "delayMs",
+        "jitterMs",
+        "lossPct",
+        "rateKbps",
+        "burstBytes",
+        "tbfLatencyMs",
+        "offline",
+        op_policies={
+            "status": _op("read", False),
+            "profile": _op("control", True),
+            "clear": _op("control", True),
+        },
+    ),
+    "xenoid_google_services": _remote_policy(
+        "read",
+        False,
+        "op",
+        "release",
+        "requireRuntime",
+        op_policies={
+            "status": _op("read", False),
+            "enable": _op("control", True),
+            "disable": _op("control", True, destructive=True),
+            "rollback_store": _op("control", True),
+        },
+    ),
+    "xenoid_inspect": _remote_policy(
+        "read",
+        False,
+        "op",
+        "certPem",
+        "cert",
+        "propagateNamespaces",
+        "restart",
+        op_policies={
+            "status": _op("read", False),
+            "ca_list": _op("read", False),
+            "cleanup": _op("inspect", True),
+            "ca_install": _op("inspect", True),
+            "ca_clear": _op("inspect", True),
+        },
+    ),
+    "xenoid_frida": _remote_policy(
+        "read",
+        False,
+        "op",
+        "port",
+        "randomPort",
+        "hostForward",
+        "restart",
+        op_policies={
+            "status": _op("read", False),
+            "start": _op("inspect", True),
+            "stop": _op("inspect", True),
+        },
+    ),
+    "xenoid_capture": _remote_policy(
+        "read",
+        False,
+        "op",
+        "bpf",
+        "durationSec",
+        "maxMb",
+        "captureId",
+        "purgeEngine",
+        op_policies={
+            "status": _op("read", False),
+            "start": _op("inspect", True),
+            "stop": _op("inspect", True),
+            "purge": _op("inspect", True),
+        },
+    ),
+    "xenoid_root_exec": _remote_policy("root", True, "command", destructive=True),
 }
+_OPTIONAL_REMOTE_TOOL_POLICIES: dict[str, RemoteToolPolicy] = {}
 
 
 class ServiceError(RuntimeError):
@@ -1023,24 +1245,10 @@ def _active_remote_tool_policies(
     return policies
 
 
-def _fleet_status_schema() -> dict[str, Any]:
-    return {
-        **_remote_tool_catalog()["xenoid_fleet_status"]["inputSchema"],
-        "required": [],
-        "additionalProperties": False,
-    }
-
-
-def _fleet_run_schema() -> dict[str, Any]:
-    return {
-        **_remote_tool_catalog()["xenoid_fleet_run"]["inputSchema"],
-        "additionalProperties": False,
-    }
-
-
 def _filtered_schema(
     base: dict[str, Any],
     policy: RemoteToolPolicy,
+    grant: Optional[AccessGrant] = None,
 ) -> dict[str, Any]:
     schema = base.get("inputSchema")
     if not isinstance(schema, dict):
@@ -1054,19 +1262,30 @@ def _filtered_schema(
         for name, definition in properties.items()
         if allowed is None or name in allowed
     }
-    copied["instance"] = {
-        "type": "string",
-        "pattern": r"^[a-z][a-z0-9-]{0,31}$",
-        "description": "Initialized instance name in this Xenoid project",
-        "x-mcp-header": "Instance",
-    }
+    if policy.op_policies is not None and "op" in copied:
+        allowed_ops = (
+            policy.allowed_ops(grant)
+            if grant is not None
+            else list(policy.op_policies.keys())
+        )
+        copied["op"] = {
+            **copied["op"],
+            "type": "string",
+            "enum": list(allowed_ops or []),
+        }
     required = [
         name
         for name in schema.get("required", [])
         if isinstance(name, str) and name in copied
     ]
-    if "instance" not in required:
-        required.append("instance")
+    if not policy.project_scoped:
+        copied["instance"] = {
+            "type": "string",
+            "pattern": r"^[a-z][a-z0-9-]{0,31}$",
+            "description": "Initialized instance name in this Xenoid project",
+        }
+        if "instance" not in required:
+            required.append("instance")
     return {
         "type": "object",
         "properties": copied,
@@ -2028,6 +2247,8 @@ class ServiceApplication:
         grant: AccessGrant,
         instances: Optional[Any],
         all_instances: bool,
+        *,
+        require_explicit: bool = False,
     ) -> list[str]:
         authorized = {
             row["instanceName"]: row for row in self.authorized_instances(grant)
@@ -2037,7 +2258,11 @@ class ServiceApplication:
         )
         if all_instances and has_explicit:
             raise ServiceError("ambiguous_targets", http_status=400)
-        if all_instances or not has_explicit:
+        if not has_explicit and not all_instances:
+            if require_explicit:
+                raise ServiceError("no_targets_selected", http_status=400)
+            return sorted(authorized)
+        if all_instances:
             return sorted(authorized)
         raw_items: list[str]
         if isinstance(instances, str):
@@ -2066,21 +2291,30 @@ class ServiceApplication:
         return selected
 
     def _call_fleet(
-        self, grant: AccessGrant, name: str, arguments: dict[str, Any]
+        self,
+        grant: AccessGrant,
+        arguments: dict[str, Any],
+        *,
+        allowed_instances: list[str],
     ) -> dict[str, Any]:
+        if self._fleet_caller is call_fleet_tool:
+            raw = call_fleet_tool(
+                self.project_root,
+                arguments,
+                state_home=self.state_home,
+                allowed_instances=allowed_instances,
+            )
+            return self.sanitize(raw)
         raw = self._fleet_caller(
-            name,
+            self.project_root,
             arguments,
-            project_root=self.project_root,
             state_home=self.state_home,
-            permits_instance=lambda context: (
-                context.project_root.resolve() == self.project_root
-                and grant.permits_instance(context)
-            ),
-            operation_lock_timeout_seconds=0,
+            allowed_instances=allowed_instances,
         )
-        value, _ = _tool_result_to_value(raw)
-        return self.sanitize(value)
+        if isinstance(raw, dict) and "content" in raw:
+            value, _ = _tool_result_to_value(raw)
+            return self.sanitize(value)
+        return self.sanitize(raw)
 
     def fleet_status(
         self,
@@ -2106,26 +2340,55 @@ class ServiceApplication:
             }
         if len(targets) > 32:
             raise ServiceError("fleet_target_limit", http_status=400)
-        return self._call_fleet(grant, "xenoid_fleet_status", {
-            "instances": targets, "allInstances": False, "concurrency": workers,
-        })
-
-    def fleet_run(
-        self, grant: AccessGrant, payload: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        if not grant.permits_scope("control"):
-            raise ServiceError("insufficient_scope", http_status=403, rpc_code=-32001)
-        validated = _validate_arguments(_fleet_run_schema(), payload)
-        targets = self._authorized_fleet_targets(
-            grant, validated.get("instances"), validated.get("allInstances", False)
+        return self._call_fleet(
+            grant,
+            {"op": "status", "instances": targets, "allInstances": False, "concurrency": workers},
+            allowed_instances=targets,
         )
+
+    def fleet_execute(
+        self,
+        grant: AccessGrant,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        policy = REMOTE_TOOL_POLICIES["xenoid_fleet"]
+        op = payload.get("op")
+        if not isinstance(op, str) or not policy.op_policies or op not in policy.op_policies:
+            raise ServiceError("invalid_tool_arguments", http_status=400)
+        op_pol = policy.op_policies[op]
+        if not grant.permits_scope(op_pol.scope):
+            raise ServiceError("insufficient_scope", http_status=403, rpc_code=-32001)
+        schema = _filtered_schema(_remote_tool_catalog()["xenoid_fleet"], policy, grant)
+        validated = _validate_arguments(schema, payload)
+        if op == "snapshot" and validated.get("operation") not in ("create", "list"):
+            raise ServiceError(
+                "invalid_tool_arguments",
+                http_status=400,
+                data={"detail": "remote fleet snapshot only permits create or list"},
+            )
+        targets = self._authorized_fleet_targets(
+            grant,
+            validated.get("instances"),
+            validated.get("allInstances", False),
+            require_explicit=(op != "status"),
+        )
+        if op == "status" and not targets:
+            return {
+                "ok": True,
+                "schema": FLEET_SCHEMA,
+                "action": "status",
+                "summary": {"total": 0, "succeeded": 0, "failed": 0},
+                "results": [],
+            }
         if not targets:
             raise ServiceError("no_targets_selected", http_status=400)
         if len(targets) > 32:
             raise ServiceError("fleet_target_limit", http_status=400)
-        return self._call_fleet(grant, "xenoid_fleet_run", {
-            **validated, "instances": targets, "allInstances": False,
-        })
+        return self._call_fleet(
+            grant,
+            {**validated, "instances": targets, "allInstances": False},
+            allowed_instances=targets,
+        )
 
     def create_or_clone_instance(
         self,
@@ -2144,9 +2407,23 @@ class ServiceApplication:
             "cloneData",
             "fromSnapshot",
             "keepDeviceIdentity",
+            "country",
+            "noGoogleServices",
             "overrides",
         }
         if set(payload) - allowed:
+            raise ServiceError("invalid_request", http_status=400)
+        staged_country: Optional[str] = None
+        if payload.get("country") is not None:
+            raw_country = payload.get("country")
+            if not isinstance(raw_country, str):
+                raise ServiceError("invalid_request", http_status=400)
+            try:
+                staged_country = normalize_country(raw_country)
+            except (CellularError, LocationError) as exc:
+                raise ServiceError(exc.code, http_status=400) from exc
+        no_google = payload.get("noGoogleServices", False)
+        if not isinstance(no_google, bool):
             raise ServiceError("invalid_request", http_status=400)
         name = payload.get("name")
         if not isinstance(name, str) or not INSTANCE_NAME_RE.fullmatch(name):
@@ -2179,6 +2456,12 @@ class ServiceApplication:
             if set(raw_overrides) - _REMOTE_INSTANCE_OVERRIDE_FIELDS:
                 raise ServiceError("invalid_request", http_status=400)
             overrides = dict(raw_overrides)
+        if no_google:
+            overrides = {
+                **(overrides or {}),
+                "google_services_provider": PROVIDER_NONE,
+                "google_services_release": PROVIDER_NONE,
+            }
         if (clone_data or from_snapshot is not None) and from_instance is None:
             raise ServiceError("invalid_request", http_status=400)
         if from_instance is not None and from_instance == name:
@@ -2203,7 +2486,7 @@ class ServiceApplication:
                         keep_device_identity=keep_identity,
                         overrides=overrides,
                     )
-                new_ctx, _, new_lease = resolve_instance(
+                new_ctx, new_cfg, new_lease = resolve_instance(
                     name,
                     project_root=self.project_root,
                     state_home=self.state_home,
@@ -2211,6 +2494,10 @@ class ServiceApplication:
                 )
                 if new_ctx.project_root.resolve() != self.project_root:
                     raise ServiceError("instance_identity_mismatch", http_status=500)
+                if staged_country is not None:
+                    loc = LocationStateStore(new_ctx.state_root, new_cfg.network_dns_servers)
+                    loc.ensure(new_ctx.instance_id, staged_country)
+                    loc.set_desired(staged_country)
                 return self.sanitize(
                     {
                         "ok": True,
@@ -2221,6 +2508,7 @@ class ServiceApplication:
                         "state": new_lease.state,
                         "sourceInstance": from_instance,
                         "sourceSnapshot": from_snapshot,
+                        **({"stagedCountry": staged_country} if staged_country else {}),
                         "regenerateOnFirstUp": bool(
                             cloned.get("regenerateOnFirstUp", not keep_identity)
                         ),
@@ -2232,7 +2520,7 @@ class ServiceApplication:
                 self.resolve_authorized_runtime(
                     grant, from_instance, required_scope="admin"
                 )
-            context, _, lease = initialize_instance(
+            context, cfg, lease = initialize_instance(
                 name,
                 project_root=self.project_root,
                 state_home=self.state_home,
@@ -2241,6 +2529,10 @@ class ServiceApplication:
             )
             if context.project_root.resolve() != self.project_root:
                 raise ServiceError("instance_identity_mismatch", http_status=500)
+            if staged_country is not None:
+                loc = LocationStateStore(context.state_root, cfg.network_dns_servers)
+                loc.ensure(context.instance_id, staged_country)
+                loc.set_desired(staged_country)
             result: dict[str, Any] = {
                 "ok": True,
                 "cloned": from_instance is not None,
@@ -2248,6 +2540,7 @@ class ServiceApplication:
                 "instance": context.public_dict(),
                 "slot": lease.slot,
                 "state": lease.state,
+                **({"stagedCountry": staged_country} if staged_country else {}),
             }
             if from_instance is not None:
                 result["sourceInstance"] = from_instance
@@ -2835,7 +3128,8 @@ class ServiceApplication:
             stage_path = uploads_dir / f".pcap-download-{secrets.token_hex(16)}.pcap"
             try:
                 controller = self._make_research_controller(current)
-                res = controller.capture_stop(out_path=stage_path, purge_engine=True)
+                # Strictly read-only export: never stop or purge a capture on HTTP GET.
+                res = controller.capture_export(stage_path)
                 if not isinstance(res, Mapping) or res.get("ok") is not True:
                     code = (
                         str(res.get("errorCode") or res.get("error") or "capture_not_available")
@@ -2843,12 +3137,16 @@ class ServiceApplication:
                         else "capture_not_available"
                     )
                     status = (
-                        404
-                        if code in {"capture_not_found", "capture_file_missing"}
+                        409
+                        if code == "capture_still_running"
                         else (
-                            413
-                            if code == "capture_too_large"
-                            else (503 if code == "host_privilege_required" else 502)
+                            404
+                            if code in {"capture_not_found", "capture_file_missing", "capture_not_available"}
+                            else (
+                                413
+                                if code == "capture_too_large"
+                                else (503 if code == "host_privilege_required" else 502)
+                            )
                         )
                     )
                     raise ServiceError(code, http_status=status)
@@ -2892,81 +3190,112 @@ class ServiceApplication:
         catalog = _remote_tool_catalog()
         active_policies = _active_remote_tool_policies(catalog)
         result: list[dict[str, Any]] = []
-        if grant.permits_scope("read"):
-            result.append(
-                {
-                    "name": "xenoid_instances_list",
-                    "description": "List initialized instances authorized for this caller in the fixed Xenoid project",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {},
-                        "additionalProperties": False,
-                    },
-                    "annotations": {"readOnlyHint": True},
-                }
-            )
-            result.append(
-                {
-                    "name": "xenoid_fleet_status",
-                    "description": "Inspect bounded status across authorized instances in the fixed Xenoid project",
-                    "inputSchema": _fleet_status_schema(),
-                    "annotations": {
-                        "readOnlyHint": True,
-                        "destructiveHint": False,
-                        "idempotentHint": True,
-                    },
-                }
-            )
-        if grant.permits_scope("control"):
-            result.append(
-                {
-                    "name": "xenoid_fleet_run",
-                    "description": "Execute a safe bounded fleet action across authorized instances in the fixed Xenoid project",
-                    "inputSchema": _fleet_run_schema(),
-                    "annotations": {
-                        "readOnlyHint": False,
-                        "destructiveHint": True,
-                        "idempotentHint": False,
-                    },
-                }
-            )
         for name in sorted(active_policies):
             policy = active_policies[name]
-            if not grant.permits_scope(policy.scope):
-                continue
+            if policy.op_policies:
+                allowed_ops = policy.allowed_ops(grant) or []
+                if not allowed_ops:
+                    continue
+                any_mutating = any(policy.op_policies[o].mutating for o in allowed_ops)
+                any_destructive = any(policy.op_policies[o].destructive for o in allowed_ops)
+            else:
+                if not grant.permits_scope(policy.scope):
+                    continue
+                any_mutating = policy.mutating
+                any_destructive = policy.destructive or policy.mutating
             base = catalog[name]
+            suffix = "" if policy.project_scoped else "; requires an explicit authorized instance"
             result.append(
                 {
                     "name": name,
-                    "description": base.get("description", name)
-                    + "; requires an explicit authorized instance",
-                    "inputSchema": _filtered_schema(base, policy),
+                    "description": base.get("description", name) + suffix,
+                    "inputSchema": _filtered_schema(base, policy, grant),
                     "annotations": {
-                        "readOnlyHint": not policy.mutating,
-                        # Network callers must treat every mutation as
-                        # potentially destructive and non-idempotent unless a
-                        # future policy proves a narrower contract.
-                        "destructiveHint": policy.destructive or policy.mutating,
-                        "idempotentHint": not policy.mutating,
+                        "readOnlyHint": not any_mutating,
+                        "destructiveHint": any_destructive,
+                        "idempotentHint": not any_mutating,
                     },
                 }
             )
         return result
 
-    def discover(self) -> dict[str, Any]:
+    def initialize_result(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        requested = params.get("protocolVersion") if isinstance(params, Mapping) else None
+        negotiated = (
+            requested
+            if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS
+            else PROTOCOL_VERSION
+        )
         return {
-            "resultType": "complete",
-            "supportedVersions": [PROTOCOL_VERSION],
+            "protocolVersion": negotiated,
             "capabilities": {"tools": {}},
+            "serverInfo": dict(SERVER_INFO),
             "instructions": (
-                "Call xenoid_instances_list first. Every other tool requires an "
-                "explicit instance selected from that authorized list. xenoid_up "
-                "is the production convergence operation."
+                "Call xenoid_instances(op='list') first. Every instance-scoped tool "
+                "requires an explicit authorized instance. xenoid_up is the production "
+                "convergence operation."
             ),
-            "ttlMs": 30000,
-            "cacheScope": "private",
-            "_meta": _server_meta(),
         }
+
+    def _execute_instances_tool(
+        self,
+        grant: AccessGrant,
+        arguments: Any,
+    ) -> dict[str, Any]:
+        policy = REMOTE_TOOL_POLICIES["xenoid_instances"]
+        if not isinstance(arguments, dict) or not isinstance(arguments.get("op"), str):
+            raise ServiceError("invalid_tool_arguments")
+        op = arguments["op"]
+        if not policy.op_policies or op not in policy.op_policies:
+            raise ServiceError("invalid_tool_arguments")
+        op_pol = policy.op_policies[op]
+        if not grant.permits_scope(op_pol.scope):
+            raise ServiceError("insufficient_scope", http_status=403, rpc_code=-32001)
+        schema = _filtered_schema(_remote_tool_catalog()["xenoid_instances"], policy, grant)
+        validated = _validate_arguments(schema, arguments)
+        if op == "list":
+            return _complete_result({"ok": True, "instances": self.authorized_instances(grant)})
+        if op in {"create", "clone"}:
+            payload: dict[str, Any] = {"name": validated.get("name")}
+            if op == "clone":
+                payload["fromInstance"] = validated.get("source")
+                payload["cloneData"] = True
+                if validated.get("snapshot") is not None:
+                    payload["fromSnapshot"] = validated["snapshot"]
+                if validated.get("keepDeviceIdentity") is not None:
+                    payload["keepDeviceIdentity"] = validated["keepDeviceIdentity"]
+            if validated.get("country") is not None:
+                payload["country"] = validated["country"]
+            if validated.get("noGoogleServices") is not None:
+                payload["noGoogleServices"] = validated["noGoogleServices"]
+            overrides: dict[str, Any] = {}
+            if validated.get("cpus") is not None:
+                overrides["cpus"] = validated["cpus"]
+            if validated.get("memoryMb") is not None:
+                overrides["memory_mb"] = validated["memoryMb"]
+            if validated.get("gpuMode") is not None:
+                overrides["gpu_mode"] = validated["gpuMode"]
+            if overrides:
+                payload["overrides"] = overrides
+            try:
+                value = self.create_or_clone_instance(grant, payload)
+                return _complete_result(value, is_error=value.get("ok") is False)
+            except ServiceError as exc:
+                if exc.code == "insufficient_scope":
+                    raise
+                return _complete_result({"ok": False, "error": exc.code}, is_error=True)
+        if op == "delete":
+            target = validated.get("name")
+            if not isinstance(target, str):
+                raise ServiceError("invalid_tool_arguments")
+            try:
+                value = self.delete_instance(grant, target, dry_run=bool(validated.get("dryRun", False)))
+                return _complete_result(value, is_error=value.get("ok") is False)
+            except ServiceError as exc:
+                if exc.code == "insufficient_scope":
+                    raise
+                return _complete_result({"ok": False, "error": exc.code}, is_error=True)
+        raise ServiceError("invalid_tool_arguments")
 
     def _execute_tool(
         self,
@@ -2974,49 +3303,14 @@ class ServiceApplication:
         name: str,
         arguments: Any,
     ) -> dict[str, Any]:
-        if name == "xenoid_instances_list":
-            if not grant.permits_scope("read"):
-                raise ServiceError(
-                    "insufficient_scope", http_status=403, rpc_code=-32001
-                )
-            schema = {
-                "properties": {},
-                "required": [],
-            }
-            _validate_arguments(schema, arguments)
-            value = {"ok": True, "instances": self.authorized_instances(grant)}
-            return _complete_result(value)
-
-        if name == "xenoid_fleet_status":
-            if not grant.permits_scope("read"):
-                raise ServiceError(
-                    "insufficient_scope", http_status=403, rpc_code=-32001
-                )
-            validated = _validate_arguments(_fleet_status_schema(), arguments)
+        if name == "xenoid_instances":
+            return self._execute_instances_tool(grant, arguments)
+        if name == "xenoid_fleet":
             try:
-                value = self.fleet_status(
-                    grant,
-                    instances=validated.get("instances"),
-                    all_instances=bool(validated.get("allInstances", False)),
-                    concurrency=validated.get("concurrency", 4),
-                )
+                value = self.fleet_execute(grant, arguments if isinstance(arguments, Mapping) else {})
                 return _complete_result(value, is_error=value.get("ok") is False)
             except ServiceError as exc:
-                if exc.code == "insufficient_scope":
-                    raise
-                return _complete_result({"ok": False, "error": exc.code}, is_error=True)
-
-        if name == "xenoid_fleet_run":
-            if not grant.permits_scope("control"):
-                raise ServiceError(
-                    "insufficient_scope", http_status=403, rpc_code=-32001
-                )
-            validated = _validate_arguments(_fleet_run_schema(), arguments)
-            try:
-                value = self.fleet_run(grant, validated)
-                return _complete_result(value, is_error=value.get("ok") is False)
-            except ServiceError as exc:
-                if exc.code == "insufficient_scope":
+                if exc.code in {"insufficient_scope", "invalid_tool_arguments"}:
                     raise
                 return _complete_result({"ok": False, "error": exc.code}, is_error=True)
 
@@ -3025,28 +3319,46 @@ class ServiceApplication:
         policy = active_policies.get(name)
         if policy is None:
             raise ServiceError("unknown_tool", f"Unknown tool: {name}")
-        if not grant.permits_scope(policy.scope):
-            raise ServiceError(
-                "insufficient_scope", http_status=403, rpc_code=-32001
-            )
+        if not isinstance(arguments, dict):
+            raise ServiceError("invalid_tool_arguments")
+        if policy.op_policies:
+            raw_op = arguments.get("op")
+            if not isinstance(raw_op, str) or raw_op not in policy.op_policies:
+                raise ServiceError("invalid_tool_arguments")
+            op_pol = policy.op_policies[raw_op]
+            if not grant.permits_scope(op_pol.scope):
+                raise ServiceError("insufficient_scope", http_status=403, rpc_code=-32001)
+        else:
+            op_pol = OpPolicy(policy.scope, policy.mutating, policy.destructive)
+            if not grant.permits_scope(op_pol.scope):
+                raise ServiceError("insufficient_scope", http_status=403, rpc_code=-32001)
+
         base = catalog[name]
-        schema = _filtered_schema(base, policy)
+        schema = _filtered_schema(base, policy, grant)
         validated = _validate_arguments(schema, arguments)
         instance = validated.pop("instance")
+
+        # Proxy check records a fresh proof and may quarantine; enforce control scope + lock.
+        if name == "xenoid_proxy" and validated.get("op") == "status" and bool(validated.get("check", False)):
+            if not grant.permits_scope("control"):
+                raise ServiceError("insufficient_scope", http_status=403, rpc_code=-32001)
+            op_pol = OpPolicy("control", True, False)
+        if name == "xenoid_up" and bool(validated.get("dryRun", False)):
+            op_pol = OpPolicy("read", False, False)
+        if name == "xenoid_device" and validated.get("op") == "regenerate" and bool(validated.get("dryRun", False)):
+            op_pol = OpPolicy("read", False, False)
+
         if not grant.permits_instance_name(instance):
-            value = {"ok": False, "error": "instance_not_available"}
-            return _complete_result(value, is_error=True)
+            return _complete_result({"ok": False, "error": "instance_not_available"}, is_error=True)
         try:
             initial = self._resolve_runtime(instance)
         except (InstanceError, OSError):
-            value = {"ok": False, "error": "instance_not_available"}
-            return _complete_result(value, is_error=True)
+            return _complete_result({"ok": False, "error": "instance_not_available"}, is_error=True)
         if (
             initial.context.project_root.resolve() != self.project_root
             or not grant.permits_instance(initial.context)
         ):
-            value = {"ok": False, "error": "instance_not_available"}
-            return _complete_result(value, is_error=True)
+            return _complete_result({"ok": False, "error": "instance_not_available"}, is_error=True)
 
         def invoke(runtime: MCPRuntime) -> dict[str, Any]:
             private_roots = self._private_roots(runtime.context)
@@ -3054,7 +3366,7 @@ class ServiceApplication:
                 execution_timeout = (
                     7200.0
                     if name == "xenoid_up"
-                    else (900.0 if policy.mutating else 60.0)
+                    else (900.0 if op_pol.mutating else 60.0)
                 )
                 with command_timeout(execution_timeout):
                     raw = self._tool_caller(runtime, name, validated)
@@ -3068,39 +3380,29 @@ class ServiceApplication:
                     and "lines" not in value
                     and isinstance(value.get("entries"), list)
                 ):
-                    value = {
-                        **value,
-                        "lines": _format_logcat_lines(value["entries"]),
-                    }
+                    value = {**value, "lines": _format_logcat_lines(value["entries"])}
                 elif (
-                    name == "xenoid_capture_status"
+                    name == "xenoid_capture"
+                    and validated.get("op") == "status"
                     and isinstance(value, dict)
                     and "active" not in value
                 ):
                     value = {
                         **value,
-                        "active": bool(
-                            value.get("running") or value.get("state") == "running"
-                        ),
+                        "active": bool(value.get("running") or value.get("state") == "running"),
                     }
             except ServiceError:
                 raise
             except subprocess.TimeoutExpired:
-                value, is_error = {
-                    "ok": False,
-                    "error": "remote_operation_timeout",
-                }, True
+                value, is_error = {"ok": False, "error": "remote_operation_timeout"}, True
             except (InstanceError, ResearchError) as exc:
                 value, is_error = {"ok": False, "error": exc.code}, True
             except Exception:
-                value, is_error = {
-                    "ok": False,
-                    "error": "remote_operation_failed",
-                }, True
+                value, is_error = {"ok": False, "error": "remote_operation_failed"}, True
             sanitized = _sanitize_value(value, private_roots)
             return _complete_result(sanitized, is_error=is_error)
 
-        if not policy.mutating:
+        if not op_pol.mutating:
             return invoke(initial)
 
         with self._thread_operation_lock(initial.context.instance_id):
@@ -3108,40 +3410,36 @@ class ServiceApplication:
                 try:
                     current = self._resolve_runtime(instance)
                 except (InstanceError, OSError):
-                    value = {"ok": False, "error": "instance_not_available"}
-                    return _complete_result(value, is_error=True)
+                    return _complete_result({"ok": False, "error": "instance_not_available"}, is_error=True)
                 if (
                     current.context.instance_id != initial.context.instance_id
                     or current.context.project_root.resolve() != self.project_root
                     or not grant.permits_instance(current.context)
                 ):
-                    value = {"ok": False, "error": "instance_not_available"}
-                    return _complete_result(value, is_error=True)
+                    return _complete_result({"ok": False, "error": "instance_not_available"}, is_error=True)
                 current = replace(current, operation_lock_held=True)
                 current.manager.operation_lock_held = True
-                if name not in {
-                    "xenoid_up", "xenoid_snapshot_create", "xenoid_snapshot_restore",
-                    "xenoid_snapshot_delete", "xenoid_device_regenerate",
-                }:
+                is_regeneration = name == "xenoid_device" and validated.get("op") == "regenerate"
+                is_snapshot_mut = name == "xenoid_snapshot" and validated.get("op") in {"create", "restore", "delete"}
+                if name != "xenoid_up" and not is_snapshot_mut and not is_regeneration:
                     try:
                         SnapshotStore.assert_runtime_mutation_allowed(current.manager)
                     except SnapshotError as exc:
                         return _complete_result({"ok": False, "error": exc.code}, is_error=True)
-                if name not in {"xenoid_up", "xenoid_device_regenerate"}:
+                if name != "xenoid_up" and not is_regeneration:
                     try:
-                        regeneration = RegenerationJournal(
-                            current.context
-                        ).load()
+                        regeneration = RegenerationJournal(current.context).load()
                     except IdentityError as exc:
-                        value = {"ok": False, "error": exc.code}
-                        return _complete_result(value, is_error=True)
+                        return _complete_result({"ok": False, "error": exc.code}, is_error=True)
                     if regeneration is not None:
-                        value = {
-                            "ok": False,
-                            "error": "device_regeneration_pending",
-                            "phase": regeneration["phase"],
-                        }
-                        return _complete_result(value, is_error=True)
+                        return _complete_result(
+                            {
+                                "ok": False,
+                                "error": "device_regeneration_pending",
+                                "phase": regeneration["phase"],
+                            },
+                            is_error=True,
+                        )
                 if not bool(validated.get("dryRun", False)):
                     current.manager.migrate_legacy_token_state()
                 return invoke(current)
@@ -3164,17 +3462,16 @@ class ServiceApplication:
         params = request.get("params", {})
         if not isinstance(method, str) or not isinstance(params, dict):
             raise ServiceError("invalid_request", rpc_code=-32600)
-        if method == "server/discover":
-            return _rpc_result(id_, self.discover())
+        if method == "initialize":
+            return _rpc_result(id_, self.initialize_result(params))
+        if method == "ping":
+            return _rpc_result(id_, {})
         if method == "tools/list":
             meta = {**_server_meta(), "scopes": sorted(grant.scopes)}
             return _rpc_result(
                 id_,
                 {
-                    "resultType": "complete",
                     "tools": self.remote_tools(grant),
-                    "ttlMs": 30000,
-                    "cacheScope": "private",
                     "_meta": meta,
                 },
             )
@@ -3445,110 +3742,19 @@ def _normalize_allowed_host(value: str) -> str:
     return candidate
 
 
-def _decode_header_value(value: str) -> str:
-    match = _BASE64_SENTINEL_RE.fullmatch(value)
-    if match is None:
-        if (
-            value != value.strip()
-            or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value)
-        ):
-            raise ServiceError("header_mismatch", rpc_code=-32020)
-        return value
-    try:
-        decoded = base64.b64decode(match.group(1), validate=True).decode("utf-8")
-    except (binascii.Error, UnicodeDecodeError) as exc:
-        raise ServiceError("header_mismatch", rpc_code=-32020) from exc
-    return decoded
-
-
-def _request_meta(request: Mapping[str, Any]) -> Mapping[str, Any]:
-    params = request.get("params")
-    if not isinstance(params, dict):
-        raise ServiceError("invalid_request", rpc_code=-32600)
-    meta = params.get("_meta")
-    if not isinstance(meta, dict):
-        raise ServiceError("request_metadata_missing", rpc_code=-32600)
-    version = meta.get("io.modelcontextprotocol/protocolVersion")
-    capabilities = meta.get("io.modelcontextprotocol/clientCapabilities")
-    client_info = meta.get("io.modelcontextprotocol/clientInfo")
-    if version != PROTOCOL_VERSION or not isinstance(capabilities, dict):
-        if isinstance(version, str) and version != PROTOCOL_VERSION:
-            raise ServiceError(
-                "unsupported_protocol_version",
-                http_status=400,
-                rpc_code=-32022,
-                data={"supported": [PROTOCOL_VERSION], "requested": version},
-            )
-        raise ServiceError("request_metadata_invalid", rpc_code=-32600)
-    if (
-        not isinstance(client_info, dict)
-        or not isinstance(client_info.get("name"), str)
-        or not client_info.get("name")
-        or not isinstance(client_info.get("version"), str)
-        or not client_info.get("version")
-    ):
-        raise ServiceError("request_metadata_invalid", rpc_code=-32600)
-    return meta
-
-
 def _validate_protocol_headers(
     headers: Mapping[str, str],
     request: Mapping[str, Any],
 ) -> None:
-    params = request.get("params")
-    meta = params.get("_meta") if isinstance(params, dict) else None
-    body_version = (
-        meta.get("io.modelcontextprotocol/protocolVersion")
-        if isinstance(meta, dict)
-        else None
-    )
+    """Validate optional standard MCP-Protocol-Version header when provided."""
     version = headers.get("MCP-Protocol-Version")
-    if (
-        isinstance(version, str)
-        and isinstance(body_version, str)
-        and version != body_version
-    ):
-        raise ServiceError("header_mismatch", rpc_code=-32020)
-    _request_meta(request)
-    if version != PROTOCOL_VERSION:
-        if isinstance(version, str) and version != PROTOCOL_VERSION:
-            raise ServiceError(
-                "unsupported_protocol_version",
-                http_status=400,
-                rpc_code=-32022,
-                data={"supported": [PROTOCOL_VERSION], "requested": version},
-            )
-        raise ServiceError("header_mismatch", rpc_code=-32020)
-    method = request.get("method")
-    if not isinstance(method, str) or headers.get("Mcp-Method") != method:
-        raise ServiceError("header_mismatch", rpc_code=-32020)
-    if not isinstance(params, dict):
-        raise ServiceError("invalid_request", rpc_code=-32600)
-    raw_name = headers.get("Mcp-Name")
-    if method == "tools/call":
-        body_name = params.get("name")
-        if not isinstance(body_name, str) or raw_name is None:
-            raise ServiceError("header_mismatch", rpc_code=-32020)
-        if _decode_header_value(raw_name) != body_name:
-            raise ServiceError("header_mismatch", rpc_code=-32020)
-        arguments = params.get("arguments", {})
-        if not isinstance(arguments, dict):
-            raise ServiceError("invalid_tool_arguments")
-        instance_header = headers.get("Mcp-Param-Instance")
-        if body_name in _PROJECT_SCOPED_TOOLS:
-            if instance_header is not None:
-                raise ServiceError("header_mismatch", rpc_code=-32020)
-        elif (
-            body_name in REMOTE_TOOL_POLICIES
-            or body_name in _OPTIONAL_REMOTE_TOOL_POLICIES
-        ):
-            instance = arguments.get("instance")
-            if not isinstance(instance, str) or instance_header is None:
-                raise ServiceError("header_mismatch", rpc_code=-32020)
-            if _decode_header_value(instance_header) != instance:
-                raise ServiceError("header_mismatch", rpc_code=-32020)
-    elif raw_name is not None:
-        raise ServiceError("header_mismatch", rpc_code=-32020)
+    if version is not None and version not in SUPPORTED_PROTOCOL_VERSIONS:
+        raise ServiceError(
+            "unsupported_protocol_version",
+            http_status=400,
+            rpc_code=-32022,
+            data={"supported": list(SUPPORTED_PROTOCOL_VERSIONS), "requested": version},
+        )
 
 
 class XenoidRequestHandler(BaseHTTPRequestHandler):
@@ -4346,8 +4552,7 @@ class XenoidRequestHandler(BaseHTTPRequestHandler):
                 headers={
                     "Access-Control-Allow-Methods": "POST, OPTIONS",
                     "Access-Control-Allow-Headers": (
-                        "Authorization, Content-Type, Accept, MCP-Protocol-Version, "
-                        "Mcp-Method, Mcp-Name, Mcp-Param-Instance"
+                        "Authorization, Content-Type, Accept, MCP-Protocol-Version"
                     ),
                     "Access-Control-Max-Age": "600",
                 },
@@ -4423,47 +4628,6 @@ class XenoidRequestHandler(BaseHTTPRequestHandler):
                 self._handle_websocket_stream(segments[2], parsed.query)
                 return
 
-            if (
-                len(segments) == 4
-                and segments[0] == "v1"
-                and segments[1] == "instances"
-                and segments[3] == "logcat"
-            ):
-                grant = self._authenticate()
-
-                def parse_level(val: str) -> str:
-                    if val not in _LOGCAT_LEVELS:
-                        raise ServiceError("invalid_request", http_status=400)
-                    return val
-
-                def parse_nonempty(val: str) -> str:
-                    stripped = val.strip()
-                    if not stripped or len(stripped) > 128 or "\0" in stripped:
-                        raise ServiceError("invalid_request", http_status=400)
-                    return stripped
-
-                query_params = _parse_allowlisted_query(
-                    parsed.query,
-                    {
-                        "package": parse_nonempty,
-                        "tag": parse_nonempty,
-                        "level": parse_level,
-                        "lines": lambda v: _parse_query_int(
-                            v, minimum=1, maximum=MAX_REMOTE_LOGCAT_LINES
-                        ),
-                    },
-                )
-                result = self.xserver.application.read_logcat(
-                    grant,
-                    segments[2],
-                    package=query_params.get("package"),
-                    tag=query_params.get("tag"),
-                    level=str(query_params.get("level", "V")),
-                    lines=int(query_params.get("lines", 200)),
-                )
-                self._send_json(200 if result.get("ok") is not False else 400, result)
-                return
-
             if segments == ["v1", "fleet", "status"]:
                 grant = self._authenticate()
                 query_params = _parse_allowlisted_query(
@@ -4507,43 +4671,6 @@ class XenoidRequestHandler(BaseHTTPRequestHandler):
                     },
                 }
                 self._send_json(200, value)
-                return
-            if (
-                len(segments) == 5
-                and segments[0] == "v1"
-                and segments[1] == "instances"
-                and segments[3] == "ui"
-                and segments[4] == "hierarchy"
-            ):
-                grant = self._authenticate()
-                result = self.xserver.application.ui_hierarchy(grant, segments[2])
-                self._send_json(200, result)
-                return
-            if (
-                len(segments) == 5
-                and segments[0] == "v1"
-                and segments[1] == "instances"
-                and segments[3] == "automation"
-                and segments[4] == "jobs"
-            ):
-                grant = self._authenticate()
-                result = self.xserver.application.automation_jobs_list(
-                    grant, segments[2]
-                )
-                self._send_json(200, result)
-                return
-            if (
-                len(segments) == 6
-                and segments[0] == "v1"
-                and segments[1] == "instances"
-                and segments[3] == "automation"
-                and segments[4] == "jobs"
-            ):
-                grant = self._authenticate()
-                result = self.xserver.application.automation_job_status(
-                    grant, segments[2], segments[5]
-                )
-                self._send_json(200, result)
                 return
             if (
                 len(segments) == 5
@@ -4599,9 +4726,6 @@ class XenoidRequestHandler(BaseHTTPRequestHandler):
             grant = self._authenticate()
             for name in (
                 "MCP-Protocol-Version",
-                "Mcp-Method",
-                "Mcp-Name",
-                "Mcp-Param-Instance",
                 "Content-Length",
                 "Content-Type",
             ):
@@ -4633,12 +4757,15 @@ class XenoidRequestHandler(BaseHTTPRequestHandler):
                 raise ServiceError(
                     "content_type_invalid", http_status=415, rpc_code=-32600
                 )
-            accept = {
-                item.split(";", 1)[0].strip().lower()
-                for item in ",".join(self._header_values("Accept")).split(",")
-            }
-            if not {"application/json", "text/event-stream"}.issubset(accept):
-                raise ServiceError("accept_invalid", http_status=406, rpc_code=-32600)
+            raw_accept = ",".join(self._header_values("Accept")).strip()
+            if raw_accept:
+                accept = {
+                    item.split(";", 1)[0].strip().lower()
+                    for item in raw_accept.split(",")
+                    if item.strip()
+                }
+                if not accept.intersection({"application/json", "*/*", "application/*"}):
+                    raise ServiceError("accept_invalid", http_status=406, rpc_code=-32600)
             try:
                 raw_request = self.rfile.read(length)
                 self._cancel_request_read_deadline()
@@ -4707,17 +4834,6 @@ class XenoidRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 result = self.xserver.application.create_or_clone_instance(grant, body)
                 self._send_json(201, result)
-                return
-
-            if segments == ["v1", "fleet", "run"]:
-                grant = self._authenticate()
-                if not grant.permits_scope("control"):
-                    raise ServiceError(
-                        "insufficient_scope", http_status=403, rpc_code=-32001
-                    )
-                body = self._read_json_body()
-                result = self.xserver.application.fleet_run(grant, body)
-                self._send_json(200, result)
                 return
 
             if (
@@ -4848,83 +4964,6 @@ class XenoidRequestHandler(BaseHTTPRequestHandler):
                 else:
                     raise ServiceError("content_type_invalid", http_status=415)
                 self._send_json(200 if result.get("ok") is not False else 400, result)
-                return
-
-            if (
-                len(segments) == 5
-                and segments[0] == "v1"
-                and segments[1] == "instances"
-                and segments[3] == "automation"
-                and segments[4] == "jobs"
-            ):
-                grant = self._authenticate()
-                instance = segments[2]
-                self.xserver.application.resolve_authorized_runtime(
-                    grant, instance, required_scope="control"
-                )
-                body = self._read_json_body()
-                result = self.xserver.application.automation_job_start(
-                    grant, instance, body
-                )
-                self._send_json(200, result)
-                return
-
-            if (
-                len(segments) == 7
-                and segments[0] == "v1"
-                and segments[1] == "instances"
-                and segments[3] == "automation"
-                and segments[4] == "jobs"
-                and segments[6] == "cancel"
-            ):
-                grant = self._authenticate()
-                instance = segments[2]
-                job_id = segments[5]
-                self.xserver.application.resolve_authorized_runtime(
-                    grant, instance, required_scope="control"
-                )
-                self._read_json_body(allow_empty=True)
-                result = self.xserver.application.automation_job_cancel(
-                    grant, instance, job_id
-                )
-                self._send_json(200, result)
-                return
-
-            if (
-                len(segments) == 5
-                and segments[0] == "v1"
-                and segments[1] == "instances"
-                and segments[3] == "ui"
-                and segments[4] == "action"
-            ):
-                grant = self._authenticate()
-                instance = segments[2]
-                self.xserver.application.resolve_authorized_runtime(
-                    grant, instance, required_scope="control"
-                )
-                body = self._read_json_body()
-                result = self.xserver.application.ui_action(grant, instance, body)
-                self._send_json(200, result)
-                return
-
-            if (
-                len(segments) == 5
-                and segments[0] == "v1"
-                and segments[1] == "instances"
-                and segments[3] == "input"
-                and segments[4] in {"tap", "swipe", "longpress", "pinch", "key", "text"}
-            ):
-                grant = self._authenticate()
-                instance = segments[2]
-                kind = segments[4]
-                self.xserver.application.resolve_authorized_runtime(
-                    grant, instance, required_scope="control"
-                )
-                body = self._read_json_body(max_bytes=64 * 1024)
-                result = self.xserver.application.remote_input(
-                    grant, instance, kind, body
-                )
-                self._send_json(200, result)
                 return
 
             raise ServiceError("endpoint_not_found", http_status=404, rpc_code=-32601)
@@ -5197,6 +5236,35 @@ def _serve(args: argparse.Namespace, project_root: Path) -> int:
     return 0
 
 
+def _copy_secret_to_clipboard(secret: str) -> bool:
+    """Copy a secret via stdin only (never argv, URL, or disk)."""
+    candidates: list[list[str]] = []
+    if sys.platform == "darwin":
+        pbcopy = which("pbcopy")
+        if pbcopy:
+            candidates.append([pbcopy])
+    else:
+        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+            exe = which(cmd[0])
+            if exe:
+                candidates.append([exe, *cmd[1:]])
+    for cmd in candidates:
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=secret.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
 def serve_console(
     project_root: Union[str, Path],
     *,
@@ -5204,8 +5272,11 @@ def serve_console(
     port: int = 8765,
     open_browser: bool = False,
     state_home: Optional[Path] = None,
-    scopes: Sequence[str] = ("read", "control", "admin"),
+    scopes: Sequence[str] = ("read", "control", "inspect", "admin"),
     token_name: str = "console-session",
+    instance: Optional[str] = None,
+    copy_token: bool = False,
+    human: bool = False,
     max_request_bytes: int = MAX_REQUEST_BYTES,
     request_timeout_seconds: int = 30,
     max_concurrency: int = DEFAULT_CONSOLE_MAX_CONCURRENCY,
@@ -5270,24 +5341,43 @@ def serve_console(
                 ),
             )
         rendered_host = f"[{address[0]}]" if ":" in str(address[0]) else str(address[0])
-        url = f"http://{rendered_host}:{bound_port}/"
+        base_url = f"http://{rendered_host}:{bound_port}/"
+        open_url = base_url
+        if instance is not None:
+            if not INSTANCE_NAME_RE.fullmatch(instance):
+                raise ServiceError("instance_invalid")
+            # Non-secret UI navigation fragment only; tokens never enter URLs.
+            open_url = f"{base_url}#instance={instance}"
+        copied = _copy_secret_to_clipboard(secret) if copy_token else False
         startup: dict[str, Any] = {
             "ok": True,
             "service": "xenoid",
-            "url": url,
-            "webConsole": url,
+            "url": open_url,
+            "webConsole": open_url,
             "listen": f"http://{rendered_host}:{bound_port}/mcp",
             "protocolVersion": PROTOCOL_VERSION,
             "transportSecurity": "loopback",
             "access": grant.public_dict(),
             "token": secret,
+            "tokenCopied": copied,
             "notice": (
-                "Paste this ephemeral session token into the Web Console; "
+                "Paste this ephemeral session token into the Xenoid Workbench; "
                 "it is never stored on disk or passed in URLs."
             ),
         }
         if on_ready is not None:
             on_ready(startup)
+        elif human:
+            clip_note = " (copied to clipboard — click 'Paste & Sign In' in browser)" if copied else ""
+            sys.stderr.write(
+                "\n"
+                f"  Xenoid Workbench : {open_url}\n"
+                f"  MCP Endpoint     : http://{rendered_host}:{bound_port}/mcp ({PROTOCOL_VERSION})\n"
+                f"  Session Token    : {secret}{clip_note}\n"
+                f"  Scopes           : {', '.join(sorted(grant.scopes))}\n"
+                "  Press Ctrl-C to stop.\n\n"
+            )
+            sys.stderr.flush()
         else:
             sys.stdout.write(
                 json.dumps(startup, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
@@ -5296,7 +5386,7 @@ def serve_console(
         if open_browser:
             opener = browser_opener or webbrowser.open
             try:
-                opener(url)
+                opener(open_url)
             except OSError:
                 pass
         try:

@@ -35,9 +35,9 @@ as_root() { # as_root <shell-command-string>
 add() { local name="$1" ok="$2" detail="$3"; [[ "$ok" == true ]] || OK=false; checks+=("$(printf '{"name":%s,"ok":%s,"detail":%s}' "$(printf '%s' "$name"|json_quote)" "$ok" "$(printf '%s' "$detail"|json_quote)")"); }
 if "$ADB_BIN" connect "$ADB_TARGET" >/tmp/xenoid-smoke-adb-connect.out 2>&1; then add adb_connect true "$(cat /tmp/xenoid-smoke-adb-connect.out)"; else add adb_connect false "$(cat /tmp/xenoid-smoke-adb-connect.out)"; fi
 if "$ADB_BIN" -s "$ADB_TARGET" shell getprop sys.boot_completed >/tmp/xenoid-smoke-boot.out 2>&1 && grep -q 1 /tmp/xenoid-smoke-boot.out; then add boot_completed true "$(cat /tmp/xenoid-smoke-boot.out)"; else add boot_completed false "$(cat /tmp/xenoid-smoke-boot.out 2>/dev/null || true)"; fi
-$XENOID_BIN daemon ensure >/tmp/xenoid-smoke-daemon-ensure.out 2>&1 || true
-if $XENOID_BIN daemon health >/tmp/xenoid-smoke-daemon-health.out 2>&1 && ./scripts/json-ok.py </tmp/xenoid-smoke-daemon-health.out; then add daemon_health true "$(cat /tmp/xenoid-smoke-daemon-health.out)"; else add daemon_health false "$(cat /tmp/xenoid-smoke-daemon-health.out) | ensure=$(cat /tmp/xenoid-smoke-daemon-ensure.out 2>/dev/null)"; fi
-for cmd in "root status" "profile status" "profile env" "hide status" "ota check"; do
+$XENOID_BIN maint daemon ensure >/tmp/xenoid-smoke-daemon-ensure.out 2>&1 || true
+if $XENOID_BIN maint daemon health >/tmp/xenoid-smoke-daemon-health.out 2>&1 && ./scripts/json-ok.py </tmp/xenoid-smoke-daemon-health.out; then add daemon_health true "$(cat /tmp/xenoid-smoke-daemon-health.out)"; else add daemon_health false "$(cat /tmp/xenoid-smoke-daemon-health.out) | ensure=$(cat /tmp/xenoid-smoke-daemon-ensure.out 2>/dev/null)"; fi
+for cmd in "root status" "maint profile status" "maint profile env" "maint hide status"; do
   name="${cmd// /_}"
   if $XENOID_BIN $cmd >/tmp/xenoid-smoke-$name.out 2>&1 && ./scripts/json-ok.py </tmp/xenoid-smoke-$name.out; then add "$name" true "$(cat /tmp/xenoid-smoke-$name.out)"; else add "$name" false "$(cat /tmp/xenoid-smoke-$name.out)"; fi
 done
@@ -546,7 +546,7 @@ else
 fi
 
 # eBPF attach smoke: proves the system-layer hook is attached on the engine host.
-EBPF_STATUS="$(./xenoid ebpf status 2>&1 || true)"
+EBPF_STATUS="$(./xenoid maint ebpf status 2>&1 || true)"
 if printf '%s' "$EBPF_STATUS" | grep -q '"loaded":true\|"loaded": true'; then add ebpf_attach true "$(printf '%s' "$EBPF_STATUS" | tail -1)"; else add ebpf_attach false "$(printf '%s' "$EBPF_STATUS" | tail -2)"; fi
 
 

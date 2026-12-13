@@ -15,6 +15,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+import platform
 from typing import Any, Iterator, Mapping, Optional, Union
 
 
@@ -358,12 +359,22 @@ class InstanceLease:
         return lease
 
 
+def default_backend() -> str:
+    """Select the default container backend for the current host OS."""
+    return "linux-docker" if platform.system() == "Linux" else "colima-docker"
+
+
+def default_gpu_mode(backend: str) -> str:
+    """Select the default GPU mode for the given backend."""
+    return "guest" if backend in {"colima-docker", "macos-colima"} else "auto"
+
+
 @dataclass(frozen=True)
 class XenoidConfig:
     instance_name: str
     instance_id: str
     schema_version: int = INSTANCE_SCHEMA_VERSION
-    backend: str = "colima-docker"
+    backend: str = field(default_factory=default_backend)
     image: str = DEFAULT_IMAGE
     android_adb_port: int = DEFAULT_ANDROID_ADB_PORT
     extra_docker_args: list[str] = field(default_factory=list)
@@ -1114,7 +1125,7 @@ def _legacy_policy_and_identity(data: Mapping[str, Any]) -> tuple[dict[str, Any]
 
 def _copy_legacy_state(project_root: Path, context: InstanceContext) -> None:
     legacy_root = project_root / ".xenoid"
-    sources = [legacy_root / name for name in ("logs", "ota", "frida")]
+    sources = [legacy_root / name for name in ("logs", "frida")]
     for source in sources:
         if source.is_symlink():
             raise InstanceError("resource_conflict", "legacy state contains a symlink")
@@ -1122,7 +1133,7 @@ def _copy_legacy_state(project_root: Path, context: InstanceContext) -> None:
             for candidate in source.rglob("*"):
                 if candidate.is_symlink():
                     raise InstanceError("resource_conflict", "legacy state contains a symlink")
-    for name in ("logs", "ota", "frida"):
+    for name in ("logs", "frida"):
         source = legacy_root / name
         destination = context.state_root / name
         if source.is_dir() and not destination.exists():

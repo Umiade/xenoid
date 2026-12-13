@@ -4566,6 +4566,71 @@ class ResearchController:
         except ResearchError as exc:
             return exc.as_dict()
 
+    def capture_export(
+        self,
+        out_path: Union[str, Path],
+        *,
+        capture_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Export an already-finalized capture strictly read-only without stopping or purging."""
+        try:
+            if capture_id is not None and _CAPTURE_ID_RE.fullmatch(capture_id) is None:
+                raise ResearchError("capture_id_invalid", "invalid capture id", schema=CAPTURE_SCHEMA)
+            raw_target = Path(out_path).expanduser()
+            if raw_target.is_symlink() or raw_target.is_dir() or not raw_target.name:
+                raise ResearchError(
+                    "capture_output_unsafe",
+                    "refusing to write capture to symlink or directory path",
+                    schema=CAPTURE_SCHEMA,
+                )
+            target_out = raw_target.parent.resolve() / raw_target.name
+            if target_out.is_symlink() or target_out.is_dir():
+                raise ResearchError(
+                    "capture_output_unsafe",
+                    "refusing to write capture to symlink or directory path",
+                    schema=CAPTURE_SCHEMA,
+                )
+            status = self.capture_status()
+            if not isinstance(status, Mapping) or status.get("ok") is not True:
+                code = str(status.get("errorCode") or status.get("error") or "capture_not_found") if isinstance(status, Mapping) else "capture_not_found"
+                raise ResearchError(code, "capture status unavailable", schema=CAPTURE_SCHEMA)
+            if status.get("running") is True or status.get("state") == "running":
+                raise ResearchError(
+                    "capture_still_running",
+                    "stop the capture before downloading",
+                    schema=CAPTURE_SCHEMA,
+                )
+            final_id = str(capture_id or status.get("captureId") or "")
+            expected_bytes = int(status.get("bytes") or 0)
+            expected_sha = str(status.get("sha256") or "")
+            if not final_id or expected_bytes < 24:
+                raise ResearchError(
+                    "capture_not_found",
+                    "no finalized capture is available to download",
+                    schema=CAPTURE_SCHEMA,
+                )
+            max_mb = int(status.get("maxMb") or MAX_CAPTURE_MB)
+            max_transfer = min(MAX_CAPTURE_MB * 1024 * 1024, max_mb * 1024 * 1024) + 1024 * 1024
+            meta = self._transfer_pcap_atomically(
+                tag=self.lease.resource_tag,
+                capture_id=final_id,
+                expected_bytes=expected_bytes,
+                expected_sha256=expected_sha,
+                max_bytes=max_transfer,
+                out_path=target_out,
+            )
+            return {
+                "ok": True,
+                "schema": CAPTURE_SCHEMA,
+                "captureId": final_id,
+                "bytes": meta["bytes"],
+                "sha256": meta["sha256"],
+                "localPath": meta["localPath"],
+                "guestFootprint": False,
+            }
+        except ResearchError as exc:
+            return exc.as_dict()
+
     def capture_purge(self, *, capture_id: Optional[str] = None) -> dict[str, Any]:
         """Remove finalized capture artifacts from the engine host."""
         try:

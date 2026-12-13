@@ -31,30 +31,25 @@ if [[ "$START_MOCK" == "--mock" ]]; then
   done
 fi
 SMOKE_STATE_ROOT="$(PYTHONPATH="$ROOT/src" python3 -c 'from xenoid.config import resolve_instance; print(resolve_instance()[0].state_root)')"
-./xenoid daemon health
+./xenoid maint daemon health
 if [[ "$START_MOCK" != "--mock" ]]; then
 ./xenoid root status
 ./xenoid frida start
 ./xenoid frida status
 ./xenoid frida stop
-./xenoid profile status
+./xenoid maint profile status
 ./xenoid device keybox status
-./xenoid profile env
-./xenoid profile dump
+./xenoid maint profile env
+./xenoid maint profile dump
 ./xenoid device collect --out "$SMOKE_STATE_ROOT/smoke-fingerprint.json"
-./xenoid device apply examples/fingerprints/pixel-raven-android13.json --keep-unique --generate-frida --frida-out "$SMOKE_STATE_ROOT/smoke-profile.js"
-./xenoid device generate-frida examples/fingerprints/pixel-raven-android13.json --out "$SMOKE_STATE_ROOT/smoke-profile-2.js"
+./xenoid device apply examples/fingerprints/pixel-raven-android13.json --keep-unique
 ./xenoid device set android_id 0011223344556677
 ./xenoid input tap 10 20
 ./xenoid input swipe 10 20 30 40 50
 ./xenoid app launch com.android.settings/.Settings
-./xenoid automation plan examples/automation/ordered-task.js
-./xenoid automation run-host examples/automation/ordered-task.js
-./xenoid automation run examples/automation/ordered-task.js
-./xenoid hide apply examples/hide/default-policy.json
-./xenoid hide status
-./xenoid ota check
-./xenoid ota apply --channel smoke
+./xenoid automation list
+./xenoid maint hide apply examples/hide/default-policy.json
+./xenoid maint hide status
 fi
 if [[ "$START_MOCK" == "--mock" ]]; then
   MOCK_CAMERA_PORT="$PORT" PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY'

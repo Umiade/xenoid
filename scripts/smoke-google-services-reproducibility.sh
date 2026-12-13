@@ -160,7 +160,7 @@ def build_artifact_closure(label):
 
 def desired_input():
     value = xenoid_json(
-        "runtime-build-image", "--dry-run",
+        "maint", "runtime-build-image", "--dry-run",
         timeout=900,
         code="runtime_input_result_invalid",
     )
@@ -284,7 +284,7 @@ def load_record(input_sha):
 def build_runtime_image(label, desired):
     log(f"building clean runtime image {label}")
     value = xenoid_json(
-        "runtime-build-image",
+        "maint", "runtime-build-image",
         timeout=7200,
         code="runtime_image_build_result_invalid",
     )
@@ -334,7 +334,7 @@ def execute():
 
     log("proving verified content-tag reuse")
     reused = xenoid_json(
-        "runtime-build-image",
+        "maint", "runtime-build-image",
         timeout=900,
         code="runtime_image_reuse_result_invalid",
     )
@@ -389,7 +389,7 @@ if exit_code != 0:
     # private record. Best-effort restoration leaves the selected instance
     # usable without weakening the failed gate result.
     try:
-        xenoid("runtime-build-image", timeout=7200, check=False)
+        xenoid("maint", "runtime-build-image", timeout=7200, check=False)
     except Exception:
         pass
 
