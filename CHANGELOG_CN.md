@@ -7,7 +7,7 @@ Xenoid 的所有重要变更都记录在此。格式遵循
 `xenoid-<版本号>`，daemon 的 `versionCode` 计算规则为
 `major * 10000 + minor * 100 + patch`。
 
-## [0.9.4] - 2026-12-12
+## [0.9.5] - 2026-12-14
 
 ### 新增
 
@@ -15,10 +15,59 @@ Xenoid 的所有重要变更都记录在此。格式遵循
   Android 13/15/16 的 Google Pixel 6/6 Pro/7/7 Pro、高通骁龙类原生机型
   （`nothing-phone-1`、`fairphone-5`、`xperia-10-vi`），以及受宿主 SVE2 门禁保护的
   ARMv9 旗舰（`pixel-8-pro-a15`、`pixel-9-pro-a16`，支持 `--allow-isa-mismatch`
-  显式覆盖）。同步引入独立 Widevine DRM AIDL HAL（`drmHal`）、兼容 API 33–36 的
-  KeyMint v4 AIDL 服务、16 KiB ELF 页对齐、面向 A13/A15/A16 的符号/结构级原生与框架
-  补丁器、`DisplayControl`/`ScreenCapture` 流媒体桥接，以及按命名空间隔离的
+  显式覆盖）。同步引入按实例隔离的 eBPF `uname` 塑形、独立 Widevine DRM AIDL HAL
+  （`drmHal`）、兼容 API 33–36 的 KeyMint v4 AIDL 服务、API 34+ AIDL Radio v1 HAL
+  （`xenoid-radio-config`）、16 KiB ELF 页对齐、面向 A13/A15/A16 的符号/结构级原生
+  与框架补丁器、`DisplayControl`/`ScreenCapture` 流媒体桥接，以及按命名空间隔离的
   `google_gs`/`qcom_sm` 内核遥测、UFS 挂载源与 sysfs/属性隐藏。
+- Web Console 体验与低延迟交互全面重构：
+  - `StreamHub` 新增有界最新关键帧与 GOP 缓存（静态画面重连/切页首帧降至 ~3 ms）、
+    `MediaCodec` 低延迟编码提示、daemon `streamPool` 扩至 6 worker，并在 daemon 与
+    WebSocket 流/输入 socket 上全面启用 `TCP_NODELAY`。
+  - 前端触控接入实时 WebSocket `pointerDown`/`pointerMove`/`pointerUp` 类 `scrcpy`
+    推流，支持滚轮平滑滚动、右键返回、中键主页、画布聚焦直接键盘/粘贴输入，并基于
+    `/v1/instances` 物理屏幕尺寸做按比例精确映射。
+  - 新增统一屏幕舞台状态层（连接中、等待首帧、自动退避重连、收敛中、已停机、错误
+    重试与 JPEG 切换），已知运行实例开屏不再阻塞于 `xenoid_status`，补齐暗色原生下拉
+    框与 Fleet / 各 Tab 一致加载态。
+
+### 变更
+
+- 精简 CLI 命令面（运维命令收敛至 `maint`、TTY 默认人类可读输出并支持 `--json` /
+  `--format`、零配置 `init`/`up`），收敛 MCP v1.0 标准工具集（`xenoid_device`、
+  `xenoid_app`、`xenoid_input`、`xenoid_network`、`xenoid_inspect`、`xenoid_snapshot`），
+  移除设备端可见 UI 强化 daemon 隐匿性，并打通多机型 CPU/SoC/GPU/传感器/显示/存储
+  画像一致性。
+
+### 修复
+
+- 修复 `xenoid-zygote` 合成 `prop_info` 记录对齐问题并拦截 `__system_property_read`，
+  解决部分应用（含 TikTok）直接读取合成属性记录导致的崩溃。
+- 多实例归属检查分批读取 Docker 清单，不再因输出过长而误报归属不明；容器缺失或归属
+  重复时仍拒绝操作。
+- `doctor` 的终端输出区分证据不全、跳过检查和全部通过；JSON 结果与退出码不变。
+- 图形与框架共享内存完整脱离 `/dev/ashmem` 依赖：gralloc 使用固定大小且内容可写的
+  `memfd`，Android 16 在 `post-fs-data` 启用 `sys.use_memfd=true`，并由
+  `xenoid_kmod` 在 `do_vfs_ioctl` 上（含 ARM64 32 位返回值符号扩展）为内核挂载的
+  `SB_KERNMOUNT` 匿名 `memfd` 合成 `ASHMEM_GET_SIZE` 大小查询，保障 Linux 6.8+
+  宿主上 `ApplicationSharedMemory` 正常起机。
+- Android 15/16 无线服务（由 `xenoid-radio-config` 统一承载 6 组 AIDL Radio v1
+  接口）同步调制解调器电源、UICC 应用、注册与数据连接状态，发布画像更新与链路恢复
+  通知，对不支持的 SIM 锁与能力协商明确返回错误，并在 API 34+ 保留原版
+  `telephony-common.jar` 以维持磁盘 `boot.oat` 映射完整性。
+- KeyMint HAL（`xenoid-keymint`）新增每实例持久化的 `0600` 128-bit 随机根 KEK
+  种子（`.km_seed`，基于 `hidepid=2` 安全的 `/proc/self` 兼容存量 `persistent.sqlite`
+  旧盘零种子）与跨重启启动状态持久化（`.km_boot`），使二次冷启在 daemon 连通前即可
+  同时解密启动后密钥与首次冷启早期合成密码密钥；同步锁存重放 `earlyBootEnded` /
+  `MODULE_HASH`，并以进程级账本跨配置重载与密钥升级严格执行 `MAX_USES_PER_BOOT`。
+- UI 层级采集初始化新版 Android 无障碍 API 所需的主 Looper，避免一次性辅助进程崩溃。
+- Android 16 的 netd 保留原有服务配置，仅补充启动期 BPF map 检查所需的 `BPF` 权限，
+  不开放宿主机的非特权 BPF。
+
+## [0.9.4] - 2026-12-12
+
+### 新增
+
 - 新增 `gpu_mode`、DRM render node、60/120 Hz、CPU、内存、共享内存与 PID 限制配置。
   Linux DRM 使用 redroid host 渲染器，请求设备不存在时 fail closed；macOS 保持
   guest 渲染。应用 GLES/Vulkan 查询呈现一致的 Mali-G78 身份，同时保留真实
@@ -57,24 +106,6 @@ Xenoid 的所有重要变更都记录在此。格式遵循
 
 ### 修复
 
-- 多实例归属检查分批读取 Docker 清单，不再因输出过长而误报归属不明；容器缺失或归属重复时仍拒绝操作。
-- `doctor` 的终端输出区分证据不全、跳过检查和全部通过；JSON 结果与退出码不变。
-- 图形与框架共享内存完整脱离 `/dev/ashmem` 依赖：gralloc 使用固定大小且内容可写的
-  `memfd`，Android 16 在 `post-fs-data` 启用 `sys.use_memfd=true`，并由
-  `xenoid_kmod` 在 `do_vfs_ioctl` 上为内核挂载的匿名 `memfd` 合成 `ASHMEM_GET_SIZE`
-  大小查询，保障 Linux 6.8+ 宿主上 `ApplicationSharedMemory` 正常起机。
-- Android 15/16 无线服务（由 `xenoid-radio-config` 统一承载 6 组 AIDL Radio v1
-  接口）同步调制解调器电源、UICC 应用、注册与数据连接状态，发布画像更新与链路恢复
-  通知，对不支持的 SIM 锁与能力协商明确返回错误，并在 API 34+ 保留原版
-  `telephony-common.jar` 以维持磁盘 `boot.oat` 映射完整性。
-- KeyMint HAL（`xenoid-keymint`）新增每实例持久化的 `0600` 128-bit 随机根 KEK
-  种子（`.km_seed`，对存量升级实例自动兼容历史零种子）与跨重启启动状态持久化
-  （`.km_boot`），使二次冷启在 daemon 连通前即可同时解密启动后密钥与首次冷启早期
-  合成密码密钥；同步锁存重放 `earlyBootEnded`/`MODULE_HASH`，并以进程级账本跨配置
-  重载与密钥升级严格执行 `MAX_USES_PER_BOOT`。
-- UI 层级采集初始化新版 Android 无障碍 API 所需的主 Looper，避免一次性辅助进程崩溃。
-- Android 16 的 netd 保留原有服务配置，仅补充启动期 BPF map 检查所需的 `BPF` 权限，
-  不开放宿主机的非特权 BPF。
 - 多个本地 Colima 引擎并存时，运行时、快照、保护、代理、存储与 preflight
   的宿主操作不再串到当前 profile；配置的 Docker context 会固定对应的
   Colima profile，已初始化实例的 `build all` 与 `up` 使用同一引擎 context。

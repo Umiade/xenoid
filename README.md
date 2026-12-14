@@ -192,8 +192,8 @@ New instances default to `microg` release `microg-0.3.15.250932-phonesky-30.4.17
 
 ./xenoid maint build all
 ./scripts/verify.sh --fresh
-./xenoid maint package-release --version 0.9.4
-./xenoid maint verify-release dist/release/xenoid-0.9.4.tar.gz
+./xenoid maint package-release --version 0.9.5
+./xenoid maint verify-release dist/release/xenoid-0.9.5.tar.gz
 ```
 
 Detailed contracts:
