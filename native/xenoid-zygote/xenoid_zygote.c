@@ -244,15 +244,37 @@ static int xenoid_property_hidden_uid(const char *name, int is_app){
     }
     if (!strncmp(name + 3, "boottime.", 9)) {
       const char *tail = name + 12;
-      return !strncmp(tail, "redroid", 7) || !strncmp(tail, "xenoid", 6);
+      size_t tlen = strlen(tail);
+      return !strncmp(tail, "redroid", 7) || !strncmp(tail, "xenoid", 6) ||
+             !strncmp(tail, "vendor.xenoid", 13) ||
+             (!strncmp(tail, "vendor.", 7) &&
+              ((tlen > 6 && !strcmp(tail + tlen - 6, "-sysfs")) ||
+               (tlen > 6 && !strcmp(tail + tlen - 6, "-props"))));
     }
     return 0;
   case 'v':
     return !strncmp(name, "vendor.redroid.", 15) ||
            !strcmp(name, "vendor.rild.libpath");
   case 'i':
-    return !strncmp(name, "init.svc.redroid", 16) ||
-           !strncmp(name, "init.svc.xenoid", 15);
+    if (!strncmp(name, "init.svc.", 9)) {
+      const char *tail = name + 9;
+      size_t tlen = strlen(tail);
+      return !strncmp(tail, "redroid", 7) || !strncmp(tail, "xenoid", 6) ||
+             !strncmp(tail, "vendor.xenoid", 13) ||
+             (!strncmp(tail, "vendor.", 7) &&
+              ((tlen > 6 && !strcmp(tail + tlen - 6, "-sysfs")) ||
+               (tlen > 6 && !strcmp(tail + tlen - 6, "-props"))));
+    }
+    if (!strncmp(name, "init.svc_debug_pid.", 19)) {
+      const char *tail = name + 19;
+      size_t tlen = strlen(tail);
+      return !strncmp(tail, "redroid", 7) || !strncmp(tail, "xenoid", 6) ||
+             !strncmp(tail, "vendor.xenoid", 13) ||
+             (!strncmp(tail, "vendor.", 7) &&
+              ((tlen > 6 && !strcmp(tail + tlen - 6, "-sysfs")) ||
+               (tlen > 6 && !strcmp(tail + tlen - 6, "-props"))));
+    }
+    return 0;
   default:
     return 0;
   }

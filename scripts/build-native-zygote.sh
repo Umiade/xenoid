@@ -27,12 +27,10 @@ fi
 [[ -n "$BIN" ]] || { echo "$TOOL not found in $NDK" >&2; exit 1; }
 OUT="$ROOT/native/xenoid-zygote/libxenoid_zygote.so"
 "$BIN" -O2 -fPIC -shared -Wall -Wextra -fstack-protector-strong \
-  -Wl,-z,global -D_FORTIFY_SOURCE=2 -DXENOID_COMBINED_SHIM \
+  -Wl,-z,global -Wl,-z,max-page-size=16384 -D_FORTIFY_SOURCE=2 -DXENOID_COMBINED_SHIM \
   -o "$OUT" \
   "$ROOT/native/xenoid-zygote/xenoid_zygote.c" \
-  "$ROOT/native/xenoid-zygote/xenoid_drm.c" \
   "$ROOT/native/xenoid-zygote/xenoid_gles_vk.c" \
-  "$ROOT/native/xenoid-zygote/xenoid_drm_sret.S" \
   "$ROOT/native/xenoid-shim/xenoid_shim.c" \
   "$ROOT/native/xenoid-hide/xenoid_policy.c" \
   -ldl

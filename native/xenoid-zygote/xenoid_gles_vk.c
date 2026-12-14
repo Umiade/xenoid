@@ -58,11 +58,11 @@ static void load_gpu_field(const char *leaf, char *dst, size_t dst_size) {
   if (written <= 0 || (size_t)written >= sizeof(path)) return;
   FILE *f = fopen(path, "re");
   if (!f) return;
-  char buf[192];
-  if (fgets(buf, sizeof(buf), f)) {
-    buf[strcspn(buf, "\r\n")] = '\0';
-    if (buf[0]) snprintf(dst, dst_size, "%s", buf);
-  }
+  char buf[256];
+  size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+  buf[n] = '\0';
+  while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+  if (buf[0]) snprintf(dst, dst_size, "%s", buf);
   fclose(f);
 }
 

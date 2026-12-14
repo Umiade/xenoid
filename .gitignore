@@ -35,7 +35,10 @@ native/xenoid-profile/xenoid-profile-x86_64
 native/xenoid-netctl/xenoid-netctl
 native/xenoid-netctl/xenoid-netctl-x86_64
 native/xenoid-ril/xenoid-ril-profile-test
+native/xenoid-radio-config/gen/
 native/xenoid-radio-config/android.hardware.radio.config-service.xenoid
+native/xenoid-drmhal/gen/
+native/xenoid-drmhal/android.hardware.drm-service.widevine
 native/xenoid-keymint/xenoid-keymint
 native/xenoid-keymint/.deps/
 native/xenoid-keymint/rust/target/

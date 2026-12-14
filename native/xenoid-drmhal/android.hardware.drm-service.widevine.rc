@@ -1,0 +1,5 @@
+service vendor.drm-widevine-aidl /vendor/bin/hw/android.hardware.drm-service.widevine
+    class hal
+    user root
+    group mediadrm
+    interface aidl android.hardware.drm.IDrmFactory/widevine
