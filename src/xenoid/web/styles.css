@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0c0f14;
   --surface: #141923;
   --surface-2: #1b2230;
@@ -304,6 +305,55 @@ html, body {
   background: var(--danger-bg);
 }
 
+.pill-info {
+  border-color: rgba(59, 130, 246, 0.5);
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+}
+
+/* Loading Spinners & Status States */
+@keyframes xenoid-spin {
+  to { transform: rotate(360deg); }
+}
+
+.spinner {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(148, 163, 184, 0.25);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: xenoid-spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+.spinner-lg {
+  width: 28px;
+  height: 28px;
+  border-width: 3px;
+}
+
+.loading-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--muted);
+}
+
+.loading-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
 /* Fleet View */
 .fleet-view {
   padding: 16px;
@@ -367,14 +417,15 @@ html, body {
 }
 
 .tile-screen {
-  aspect-ratio: 9 / 16;
-  max-height: 260px;
+  width: 100%;
+  height: 240px;
   background: #06080b;
   position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  overflow: hidden;
 }
 
 .tile-screen canvas, .tile-screen img {
@@ -387,6 +438,26 @@ html, body {
   text-align: center;
   padding: 16px;
   color: var(--muted);
+}
+
+.tile-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px;
+  background: rgba(6, 8, 11, 0.82);
+  color: var(--muted);
+  font-size: 11.5px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.tile-loading.tile-loading-error {
+  color: #fca5a5;
 }
 
 .tile-footer {
@@ -465,22 +536,41 @@ html, body {
   border: 1px solid var(--border);
   border-radius: 12px;
   aspect-ratio: 9 / 19.5;
-  max-height: 70vh;
+  max-height: 76vh;
+  margin: 0 auto;
   position: relative;
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.screen-frame:focus-within {
+  border-color: var(--accent);
 }
 
 .device-canvas {
+  width: 100%;
+  height: 100%;
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
-  cursor: crosshair;
+  cursor: pointer;
   outline: none;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
+.device-canvas.dragging {
+  cursor: grabbing;
+}
+
+.stage-overlay,
 .offline-overlay {
   position: absolute;
   inset: 0;
@@ -488,14 +578,75 @@ html, body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  background: rgba(12, 15, 20, 0.88);
+  gap: 8px;
+  padding: 20px;
+  text-align: center;
+  background: rgba(10, 13, 18, 0.84);
+  z-index: 4;
 }
 
+.stage-overlay.stage-subtle {
+  inset: auto 10px 10px 10px;
+  border-radius: 8px;
+  padding: 8px 12px;
+  flex-direction: row;
+  justify-content: flex-start;
+  text-align: left;
+  background: rgba(15, 20, 28, 0.88);
+  border: 1px solid var(--border);
+  pointer-events: none;
+}
+
+.stage-overlay.stage-subtle .spinner-lg {
+  width: 14px;
+  height: 14px;
+  border-width: 2px;
+}
+
+.stage-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.stage-overlay.stage-subtle .stage-title {
+  font-size: 12px;
+}
+
+.stage-detail {
+  margin: 0;
+  font-size: 12px;
+  max-width: 280px;
+}
+
+.stage-overlay.stage-subtle .stage-detail {
+  display: none;
+}
+
+.stage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.screen-hint {
+  margin: 0;
+  font-size: 11px;
+  text-align: center;
+}
+
+.touch-overlay,
 .ui-overlay {
   position: absolute;
   inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
   pointer-events: none;
+  z-index: 3;
 }
 
 .ui-box {

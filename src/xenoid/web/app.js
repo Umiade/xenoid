@@ -314,6 +314,36 @@
     };
   }
 
+  function computeContainedRect(boxWidth, boxHeight, contentWidth, contentHeight) {
+    const bw = Math.max(1, Number(boxWidth) || 1);
+    const bh = Math.max(1, Number(boxHeight) || 1);
+    const cw = Math.max(1, Number(contentWidth) || 1);
+    const ch = Math.max(1, Number(contentHeight) || 1);
+    const boxRatio = bw / bh;
+    const contentRatio = cw / ch;
+    if (contentRatio > boxRatio) {
+      const renderW = bw;
+      const renderH = bw / contentRatio;
+      return { left: 0, top: (bh - renderH) / 2, width: renderW, height: renderH };
+    }
+    const renderH = bh;
+    const renderW = bh * contentRatio;
+    return { left: (bw - renderW) / 2, top: 0, width: renderW, height: renderH };
+  }
+
+  function mapClientPointToDevice(clientX, clientY, boxRect, displayWidth, displayHeight) {
+    const dw = Math.max(1, Number(displayWidth) || 1080);
+    const dh = Math.max(1, Number(displayHeight) || 2340);
+    const rect = boxRect || { left: 0, top: 0, width: 1, height: 1 };
+    const contained = computeContainedRect(rect.width, rect.height, dw, dh);
+    const localX = clientX - rect.left - contained.left;
+    const localY = clientY - rect.top - contained.top;
+    const norm = normalizePointerCoords(localX, localY, contained.width, contained.height);
+    const x = Math.min(dw - 1, Math.max(0, Math.round(norm.xNorm * (dw - 1))));
+    const y = Math.min(dh - 1, Math.max(0, Math.round(norm.yNorm * (dh - 1))));
+    return { x, y, xNorm: norm.xNorm, yNorm: norm.yNorm };
+  }
+
   function parseBounds(bounds) {
     if (Array.isArray(bounds) && bounds.length === 4) {
       return bounds.map(Number);
@@ -423,6 +453,8 @@
     concatAnnexBConfigAndFrame,
     normalizePointerCoords,
     denormalizePointerCoords,
+    computeContainedRect,
+    mapClientPointToDevice,
     hitTestUiNode,
     buildUiSelector,
     generateAutomationScript,
@@ -463,6 +495,8 @@
     captureState: "idle",
     confirmResolve: null,
     audioEnabled: false,
+    fleetLoadedOnce: false,
+    workbenchBusy: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -472,6 +506,21 @@
     if (!el) return;
     while (el.firstChild) el.removeChild(el.firstChild);
     el.textContent = "";
+  }
+
+  function renderLoading(container, label) {
+    if (!container) return;
+    clearChildren(container);
+    const wrap = document.createElement("div");
+    wrap.className = "loading-inline";
+    const spin = document.createElement("span");
+    spin.className = "spinner";
+    spin.setAttribute("aria-hidden", "true");
+    const txt = document.createElement("span");
+    txt.textContent = String(label || "Loading...");
+    wrap.appendChild(spin);
+    wrap.appendChild(txt);
+    container.appendChild(wrap);
   }
 
   function toast(message, kind) {
@@ -641,27 +690,149 @@
       this.opts = opts || {};
       this.ws = null;
       this.decoder = null;
+      this.ctx2d = null;
       this.acc = new XndsFrameAccumulator();
       this.avcConfig = null;
       this.display = { width: 1080, height: 2340, rotation: 0 };
       this.closed = false;
       this.fallbackTimer = null;
+      this.reconnectTimer = null;
+      this.reconnectAttempt = 0;
+      this.hasRenderedFrame = false;
+      this.posterLoaded = false;
+      this.posterTimer = null;
+      this.awaitingKeyframe = true;
+      this.lastIdrRequestMs = 0;
       this.frameCount = 0;
       this.lastFpsTick = nowMs();
+      this._fetchFallbackOnce = null;
+    }
+
+    _emitStatus(status, detail) {
+      if (this.opts.onStatus) {
+        this.opts.onStatus(status, detail || "");
+      }
+    }
+
+    isWsOpen() {
+      return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
     }
 
     start() {
       this.closed = false;
+      this.reconnectAttempt = 0;
+      this._emitStatus("connecting", "Opening low-latency H.264 stream...");
       if (typeof VideoDecoder === "undefined") {
-        this._startFallback();
+        this._startFallback("WebCodecs unavailable in this browser");
         return;
       }
       if (this.opts.queued) {
         state.wsQueue.push(this);
         pumpWsHandshakeQueue();
       } else {
+        this._loadInitialPoster();
         this._openWebSocket();
       }
+    }
+
+    retryStream() {
+      if (this.closed) return;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (this.fallbackTimer) {
+        clearInterval(this.fallbackTimer);
+        this.fallbackTimer = null;
+      }
+      if (this._wallKey) {
+        state.wallScheduler.unregister(this._wallKey);
+        this._wallKey = null;
+      }
+      if (this.ws) {
+        try { this.ws.close(); } catch (_e) {}
+        this.ws = null;
+      }
+      this.reconnectAttempt = 0;
+      this.hasRenderedFrame = false;
+      this.awaitingKeyframe = true;
+      this.acc.reset();
+      this._emitStatus("connecting", "Reopening H.264 stream...");
+      this._openWebSocket();
+    }
+
+    switchToJpeg() {
+      if (this.closed) return;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this._startFallback("Manual JPEG preview mode");
+    }
+
+    refreshFallbackNow() {
+      if (!this.closed && this._fetchFallbackOnce) {
+        this._fetchFallbackOnce().catch(() => {});
+      }
+    }
+
+    async _loadInitialPoster() {
+      if (this.closed || this.hasRenderedFrame) return;
+      try {
+        const maxSz = this.opts.queued ? 360 : 720;
+        const res = await fetch(
+          "/v1/instances/" + encodeURIComponent(this.instance) + "/screenshot?format=jpeg&quality=75&maxSize=" + maxSz,
+          { headers: { "Authorization": "Bearer " + state.token } }
+        );
+        if (!res.ok || this.closed || this.hasRenderedFrame) return;
+        const blob = await res.blob();
+        if (this.closed || this.hasRenderedFrame) return;
+        const url = URL.createObjectURL(blob);
+        if (this.fallbackImg) {
+          const prev = this.fallbackImg.dataset.blobUrl;
+          this.fallbackImg.src = url;
+          this.fallbackImg.dataset.blobUrl = url;
+          this.fallbackImg.classList.remove("hidden");
+          if (this.canvas) this.canvas.classList.add("hidden");
+          if (prev) URL.revokeObjectURL(prev);
+          this.posterLoaded = true;
+          if (!this.hasRenderedFrame) {
+            this._emitStatus(
+              this.isWsOpen() ? "waiting_frame" : "connecting",
+              "Preview loaded · waiting for live H.264 stream"
+            );
+          }
+        }
+      } catch (_err) {
+        // Non-fatal: H.264 stream or fallback timer will still display frames.
+      }
+    }
+
+    _scheduleReconnect(reason) {
+      if (this.closed || this.fallbackTimer || this.reconnectTimer) return;
+      if (this.opts.queued) {
+        this._startFallback(reason);
+        return;
+      }
+      const maxAttempts = 5;
+      if (this.reconnectAttempt >= maxAttempts) {
+        this._emitStatus("error", reason || "Stream disconnected");
+        return;
+      }
+      this.reconnectAttempt += 1;
+      const delayMs = Math.min(4000, 1000 * Math.pow(2, this.reconnectAttempt - 1));
+      this._emitStatus(
+        "reconnecting",
+        "Attempt " + this.reconnectAttempt + "/" + maxAttempts + (reason ? " (" + reason + ")" : "")
+      );
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        if (!this.closed && !this.fallbackTimer) {
+          this.acc.reset();
+          this.awaitingKeyframe = true;
+          this._openWebSocket();
+        }
+      }, delayMs);
     }
 
     _openWebSocket() {
@@ -677,39 +848,81 @@
         }
       };
       this._settleHandshake = settle;
+      let ws;
       try {
-        this.ws = new WebSocket(url, [WS_PROTOCOL_VERSION, WS_TOKEN_PREFIX + state.token]);
-        this.ws.binaryType = "arraybuffer";
+        ws = new WebSocket(url, [WS_PROTOCOL_VERSION, WS_TOKEN_PREFIX + state.token]);
+        ws.binaryType = "arraybuffer";
+        this.ws = ws;
       } catch (_err) {
         settle();
-        this._startFallback();
+        this._startFallback("WebSocket initialization failed");
         return;
       }
-      this.ws.onopen = () => {
+      let opened = false;
+      ws.onopen = () => {
+        if (this.ws !== ws || this.closed) return;
+        opened = true;
+        this.reconnectAttempt = 0;
         settle();
-        if (this.opts.onStatus) this.opts.onStatus("live");
+        if (!this.hasRenderedFrame) {
+          this._emitStatus("waiting_frame", "Connected · waiting for first video frame...");
+          // For standard Fleet walls (<= 9 tiles), if a brand-new static screen has
+          // not produced an H.264 keyframe within 450ms, fetch one lightweight poster
+          // without ever burning HTTP budget on dense 16/32-tile walls.
+          if (this.opts.queued && state.tileSessions.size <= 9 && !this.posterLoaded && !this.posterTimer) {
+            this.posterTimer = setTimeout(() => {
+              this.posterTimer = null;
+              if (!this.closed && !this.hasRenderedFrame && !this.posterLoaded && state.tileSessions.size <= 9) {
+                this._loadInitialPoster();
+              }
+            }, 450);
+          }
+        } else {
+          this._emitStatus("live", "H.264 live stream active");
+        }
+        try {
+          ws.send(JSON.stringify({ type: "requestIdr" }));
+        } catch (_e) {}
       };
-      this.ws.onmessage = (ev) => {
+      ws.onmessage = (ev) => {
+        if (this.ws !== ws || this.closed) return;
         if (!(ev.data instanceof ArrayBuffer)) return;
         let frames = [];
         try {
           frames = this.acc.push(new Uint8Array(ev.data));
         } catch (_err) {
-          this._startFallback();
+          this._startFallback("Stream frame parse error");
           return;
         }
         for (const f of frames) {
           this._handleFrame(f);
         }
       };
-      this.ws.onerror = () => {
+      ws.onerror = () => {
+        if (this.ws !== ws) return;
         settle();
-        if (!this.closed) this._startFallback();
+        if (!opened && !this.closed) {
+          if (this.opts.queued) {
+            this._startFallback("WebSocket handshake failed");
+          }
+        }
       };
-      this.ws.onclose = () => {
+      ws.onclose = (ev) => {
+        if (this.ws !== ws) return;
+        this.ws = null;
         settle();
         if (!this.closed && !this.fallbackTimer) {
-          if (this.opts.onStatus) this.opts.onStatus("offline");
+          if (this.opts.onFps) this.opts.onFps(0);
+          const reason = (ev && ev.reason) || (ev && ev.code ? "code " + ev.code : "connection closed");
+          if (ev && ev.code === 1008) {
+            this._emitStatus("error", "Stream rejected: " + reason);
+            return;
+          }
+          if (!opened && this.opts.queued) {
+            this._startFallback(reason);
+          } else {
+            this._scheduleReconnect(reason);
+          }
         }
       };
     }
@@ -717,6 +930,7 @@
     _handleFrame(frame) {
       if (frame.frameType === XNDS_FRAME.DISPLAY_INFO) {
         this.display = parseDisplayInfoPayload(frame.payload);
+        this.awaitingKeyframe = true;
         if (this.canvas) {
           this.canvas.width = this.display.width;
           this.canvas.height = this.display.height;
@@ -725,21 +939,35 @@
       }
       if (frame.frameType === XNDS_FRAME.AVC_CONFIG) {
         this.avcConfig = frame.payload;
+        this.awaitingKeyframe = true;
         const codec = extractAvcCodecFromAnnexB(frame.payload);
         if (this.decoder) {
           try { this.decoder.close(); } catch (_e) {}
         }
         this.decoder = new VideoDecoder({
           output: (vf) => {
+            if (this.closed) {
+              vf.close();
+              return;
+            }
             if (this.canvas) {
-              const ctx = this.canvas.getContext("2d");
+              if (!this.ctx2d) {
+                this.ctx2d = this.canvas.getContext("2d", { alpha: false, desynchronized: true })
+                  || this.canvas.getContext("2d");
+              }
               if (this.canvas.width !== vf.displayWidth || this.canvas.height !== vf.displayHeight) {
                 this.canvas.width = vf.displayWidth;
                 this.canvas.height = vf.displayHeight;
               }
-              if (ctx) ctx.drawImage(vf, 0, 0);
+              if (this.ctx2d) this.ctx2d.drawImage(vf, 0, 0);
+              this.canvas.classList.remove("hidden");
+              if (this.fallbackImg) this.fallbackImg.classList.add("hidden");
             }
             vf.close();
+            if (!this.hasRenderedFrame) {
+              this.hasRenderedFrame = true;
+              this._emitStatus("live", "H.264 live stream active");
+            }
             this.frameCount += 1;
             const now = nowMs();
             if (now - this.lastFpsTick >= 1000) {
@@ -750,7 +978,7 @@
             }
           },
           error: () => {
-            this._startFallback();
+            this._startFallback("Video decoder error");
           },
         });
         this.decoder.configure({ codec, optimizeForLatency: true });
@@ -759,7 +987,19 @@
       if (frame.frameType === XNDS_FRAME.AVC_KEYFRAME || frame.frameType === XNDS_FRAME.AVC_DELTA) {
         if (!this.decoder || this.decoder.state !== "configured") return;
         const isKey = frame.frameType === XNDS_FRAME.AVC_KEYFRAME;
+        if (!isKey && this.awaitingKeyframe) return;
+        // Keep decode latency strictly bounded: if delta frames queue up, shed until next IDR.
+        if (!isKey && this.decoder.decodeQueueSize > 3) {
+          this.awaitingKeyframe = true;
+          const now = nowMs();
+          if (now - this.lastIdrRequestMs >= 400) {
+            this.lastIdrRequestMs = now;
+            this.sendControl({ type: "requestIdr" });
+          }
+          return;
+        }
         const data = isKey ? concatAnnexBConfigAndFrame(this.avcConfig, frame.payload) : frame.payload;
+        if (isKey) this.awaitingKeyframe = false;
         try {
           this.decoder.decode(
             new EncodedVideoChunk({
@@ -769,44 +1009,60 @@
             })
           );
         } catch (_err) {
-          this._startFallback();
+          this._startFallback("Video decode failed");
         }
       }
     }
 
-    _startFallback() {
-      if (this.closed || this.fallbackTimer) return;
+    _startFallback(reason) {
+      if (this.closed || this.fallbackTimer || this._wallKey) return;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
       if (this.ws) {
         try { this.ws.close(); } catch (_e) {}
         this.ws = null;
       }
-      if (this.opts.onStatus) this.opts.onStatus("jpeg");
+      this._emitStatus("jpeg", reason ? "JPEG preview (" + reason + ")" : "JPEG preview mode");
+      let inFlight = false;
       const fetchOnce = async () => {
-        if (this.closed) return;
-        const maxSz = this.opts.queued ? 480 : 720;
-        const res = await fetch(
-          "/v1/instances/" + encodeURIComponent(this.instance) + "/screenshot?format=jpeg&quality=75&maxSize=" + maxSz,
-          { headers: { "Authorization": "Bearer " + state.token } }
-        );
-        if (res.status === 429) {
-          const err = new Error("http_429");
-          err.status = 429;
-          err.retryAfterSeconds = Number.parseFloat(res.headers.get("Retry-After") || "1") || 1;
-          throw err;
-        }
-        if (res.ok && !this.closed) {
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          if (this.fallbackImg) {
-            const prev = this.fallbackImg.dataset.blobUrl;
-            this.fallbackImg.src = url;
-            this.fallbackImg.dataset.blobUrl = url;
-            this.fallbackImg.classList.remove("hidden");
-            if (this.canvas) this.canvas.classList.add("hidden");
-            if (prev) URL.revokeObjectURL(prev);
+        if (this.closed || inFlight) return;
+        inFlight = true;
+        try {
+          const maxSz = this.opts.queued ? 480 : 720;
+          const res = await fetch(
+            "/v1/instances/" + encodeURIComponent(this.instance) + "/screenshot?format=jpeg&quality=75&maxSize=" + maxSz,
+            { headers: { "Authorization": "Bearer " + state.token } }
+          );
+          if (res.status === 429) {
+            const err = new Error("http_429");
+            err.status = 429;
+            err.retryAfterSeconds = Number.parseFloat(res.headers.get("Retry-After") || "1") || 1;
+            throw err;
           }
+          if (res.ok && !this.closed) {
+            const blob = await res.blob();
+            if (this.closed) return;
+            const url = URL.createObjectURL(blob);
+            if (this.fallbackImg) {
+              const prev = this.fallbackImg.dataset.blobUrl;
+              this.fallbackImg.src = url;
+              this.fallbackImg.dataset.blobUrl = url;
+              this.fallbackImg.classList.remove("hidden");
+              if (this.canvas) this.canvas.classList.add("hidden");
+              if (prev) URL.revokeObjectURL(prev);
+              if (!this.hasRenderedFrame) {
+                this.hasRenderedFrame = true;
+                this._emitStatus("jpeg", "JPEG preview active");
+              }
+            }
+          }
+        } finally {
+          inFlight = false;
         }
       };
+      this._fetchFallbackOnce = fetchOnce;
       if (this.opts.queued) {
         this._wallKey = "wall:" + this.instance;
         state.wallScheduler.register(this._wallKey, fetchOnce);
@@ -834,6 +1090,14 @@
         this._settleHandshake();
         this._settleHandshake = null;
       }
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (this.posterTimer) {
+        clearTimeout(this.posterTimer);
+        this.posterTimer = null;
+      }
       if (this._wallKey) {
         state.wallScheduler.unregister(this._wallKey);
         this._wallKey = null;
@@ -850,6 +1114,8 @@
         try { this.decoder.close(); } catch (_e) {}
         this.decoder = null;
       }
+      this.ctx2d = null;
+      this._fetchFallbackOnce = null;
       if (this.fallbackImg && this.fallbackImg.dataset.blobUrl) {
         URL.revokeObjectURL(this.fallbackImg.dataset.blobUrl);
         delete this.fallbackImg.dataset.blobUrl;
@@ -954,11 +1220,17 @@
   }
 
   async function refreshFleet(silent) {
+    const loader = $("fleet-loading");
+    if (!silent && !state.fleetLoadedOnce && loader) {
+      loader.classList.remove("hidden");
+      $("fleet-empty").classList.add("hidden");
+    }
     try {
       const [instRes, fleetRes] = await Promise.all([
         api.restJson("GET", "/v1/instances"),
         api.restJson("GET", "/v1/fleet/status"),
       ]);
+      state.fleetLoadedOnce = true;
       state.instances = Array.isArray(instRes.instances) ? instRes.instances : [];
       if (instRes && instRes.limits && instRes.limits.requestsPerMinute) {
         state.wallScheduler.configureBudget(instRes.limits.requestsPerMinute);
@@ -975,6 +1247,8 @@
         return;
       }
       if (!silent) toast("Fleet refresh failed: " + err.message, "error");
+    } finally {
+      if (loader) loader.classList.add("hidden");
     }
   }
 
@@ -1077,14 +1351,47 @@
       screen.className = "tile-screen";
       screen.addEventListener("click", () => openWorkbench(name));
 
+      let tileOverlay = null;
+      let tileOverlayLabel = null;
       if (isRunning) {
         const canvas = document.createElement("canvas");
         const img = document.createElement("img");
         img.alt = name + " screen";
         img.className = "hidden";
+        tileOverlay = document.createElement("div");
+        tileOverlay.className = "tile-loading";
+        const spin = document.createElement("span");
+        spin.className = "spinner";
+        spin.setAttribute("aria-hidden", "true");
+        tileOverlayLabel = document.createElement("span");
+        tileOverlayLabel.textContent = "Connecting preview...";
+        tileOverlay.appendChild(spin);
+        tileOverlay.appendChild(tileOverlayLabel);
         screen.appendChild(canvas);
         screen.appendChild(img);
-        const session = new DeviceStreamSession(name, canvas, img, { queued: true });
+        screen.appendChild(tileOverlay);
+        const session = new DeviceStreamSession(name, canvas, img, {
+          queued: true,
+          onStatus: (status, detail) => {
+            if (!tileOverlay || !tileOverlayLabel) return;
+            if (((status === "live" || status === "jpeg") && session.hasRenderedFrame) || session.posterLoaded) {
+              tileOverlay.classList.add("hidden");
+              tileOverlay.classList.remove("tile-loading-error");
+            } else if (status === "error") {
+              tileOverlay.classList.remove("hidden");
+              tileOverlay.classList.add("tile-loading-error");
+              tileOverlayLabel.textContent = detail || "Preview unavailable";
+            } else if (status === "waiting_frame") {
+              tileOverlay.classList.remove("hidden");
+              tileOverlay.classList.remove("tile-loading-error");
+              tileOverlayLabel.textContent = "Waiting for frame...";
+            } else {
+              tileOverlay.classList.remove("hidden");
+              tileOverlay.classList.remove("tile-loading-error");
+              tileOverlayLabel.textContent = status === "jpeg" ? "Loading snapshot..." : "Connecting preview...";
+            }
+          },
+        });
         state.tileSessions.set(name, session);
         session.start();
       } else {
@@ -1112,19 +1419,21 @@
         toggleBtn.textContent = isRunning ? "Stop" : "Start";
         toggleBtn.addEventListener("click", async () => {
           toggleBtn.disabled = true;
+          toggleBtn.textContent = isRunning ? "Stopping..." : "Starting...";
           try {
             if (isRunning) {
               toast("Stopping " + name + "...");
               await api.callTool("xenoid_stop", { instance: name });
               toast("Stopped " + name, "ok");
             } else {
-              toast("Converging " + name + "...");
+              toast("Converging " + name + "... (this may take 15-60s)");
               await api.callTool("xenoid_up", { instance: name });
               toast("Started " + name, "ok");
             }
             await refreshFleet();
           } catch (err) {
             toast(name + ": " + err.message, "error");
+            toggleBtn.textContent = isRunning ? "Stop" : "Start";
           } finally {
             toggleBtn.disabled = false;
           }
@@ -1180,6 +1489,18 @@
   // ---------------------------------------------------------------------------
   // Workbench (Single-Device Deep Lab)
   // ---------------------------------------------------------------------------
+  function physicalDisplayDims() {
+    const inst = state.activeInstance;
+    const item = inst ? state.instances.find((i) => i.instanceName === inst) : null;
+    if (item && item.display && Number(item.display.width) > 0 && Number(item.display.height) > 0) {
+      return { width: Number(item.display.width), height: Number(item.display.height) };
+    }
+    if (state.activeSession && state.activeSession.display && state.activeSession.display.width > 0) {
+      return state.activeSession.display;
+    }
+    return { width: 1440, height: 3120 };
+  }
+
   function openWorkbench(name) {
     stopTileStreams();
     state.activeInstance = name;
@@ -1211,25 +1532,176 @@
     refreshFleet();
   }
 
+  function setWorkbenchStage(opts) {
+    const overlay = $("wb-stage-overlay");
+    if (!overlay) return;
+    if (!opts || opts.hidden) {
+      overlay.classList.add("hidden");
+      overlay.classList.remove("stage-subtle");
+      return;
+    }
+    $("wb-stage-title").textContent = String(opts.title || "Loading...");
+    $("wb-stage-detail").textContent = String(opts.detail || "");
+    $("wb-stage-spinner").classList.toggle("hidden", opts.spinner === false);
+    $("wb-stage-actions").classList.toggle("hidden", !opts.showActions);
+    overlay.classList.toggle("stage-subtle", Boolean(opts.subtle));
+    overlay.classList.remove("hidden");
+  }
+
+  function updateWorkbenchBadges(status) {
+    const badge = $("wb-stream-badge");
+    const inputBadge = $("wb-input-badge");
+    const labels = {
+      connecting: ["connecting", "pill pill-info"],
+      waiting_frame: ["loading frame", "pill pill-info"],
+      live: ["H.264 live", "pill pill-ok"],
+      jpeg: ["JPEG preview", "pill pill-warn"],
+      reconnecting: ["reconnecting", "pill pill-warn"],
+      error: ["stream error", "pill pill-danger"],
+      stopped: ["stopped", "pill"],
+      converging: ["converging", "pill pill-info"],
+      offline: ["offline", "pill"],
+    };
+    const pair = labels[status] || [String(status || "offline"), "pill"];
+    if (badge) {
+      badge.textContent = pair[0];
+      badge.className = pair[1];
+    }
+    if (inputBadge) {
+      const wsReady = Boolean(state.activeSession && state.activeSession.isWsOpen());
+      if (status === "live" || status === "waiting_frame" || status === "jpeg") {
+        inputBadge.classList.remove("hidden");
+        inputBadge.textContent = wsReady ? "WS input" : "HTTP input";
+        inputBadge.className = "pill " + (wsReady ? "pill-ok" : "pill-warn");
+      } else {
+        inputBadge.classList.add("hidden");
+      }
+    }
+  }
+
+  function setWorkbenchLifecycleBusy(busy, title, detail) {
+    state.workbenchBusy = Boolean(busy);
+    for (const id of ["wb-up-btn", "wb-stop-btn", "wb-overlay-up-btn", "wb-delete-btn", "device-regen-btn"]) {
+      const el = $(id);
+      if (el) el.disabled = Boolean(busy);
+    }
+    if (busy) {
+      $("wb-offline-overlay").classList.add("hidden");
+      updateWorkbenchBadges("converging");
+      setWorkbenchStage({
+        title: title || "Working...",
+        detail: detail || "Please wait while the runtime updates.",
+        spinner: true,
+        subtle: false,
+        showActions: false,
+      });
+    }
+  }
+
+  function startWorkbenchStream(inst) {
+    const canvas = $("wb-canvas");
+    const fallbackImg = $("wb-fallback-img");
+    const offlineOverlay = $("wb-offline-overlay");
+    offlineOverlay.classList.add("hidden");
+    canvas.classList.remove("hidden");
+    fallbackImg.classList.add("hidden");
+    const session = new DeviceStreamSession(inst, canvas, fallbackImg, {
+      onStatus: (s, detail) => {
+        if (state.activeSession !== session || state.workbenchBusy) return;
+        updateWorkbenchBadges(s);
+        if (s === "live") {
+          setWorkbenchStage({ hidden: true });
+        } else if (s === "jpeg") {
+          if (session.hasRenderedFrame) {
+            setWorkbenchStage({ hidden: true });
+          } else {
+            setWorkbenchStage({
+              title: "Loading JPEG preview...",
+              detail: detail || "Fetching frame from device",
+              spinner: true,
+              subtle: false,
+              showActions: false,
+            });
+          }
+        } else if (s === "connecting") {
+          setWorkbenchStage({
+            title: session.posterLoaded ? "Connecting live H.264 stream..." : "Connecting to " + inst + "...",
+            detail: detail || "Opening low-latency WebSocket display stream",
+            spinner: true,
+            subtle: session.posterLoaded,
+            showActions: false,
+          });
+        } else if (s === "waiting_frame") {
+          setWorkbenchStage({
+            title: session.posterLoaded ? "Live WS input ready · waiting for H.264 redraw" : "Waiting for first video frame...",
+            detail: detail || "Connected · awaiting display redraw",
+            spinner: true,
+            subtle: session.posterLoaded,
+            showActions: false,
+          });
+        } else if (s === "reconnecting") {
+          setWorkbenchStage({
+            title: "Reconnecting stream...",
+            detail: detail || "Restoring live H.264 display",
+            spinner: true,
+            subtle: false,
+            showActions: true,
+          });
+        } else if (s === "error" || s === "offline") {
+          setWorkbenchStage({
+            title: "Display stream unavailable",
+            detail: detail || "Could not connect to live H.264 stream",
+            spinner: false,
+            subtle: false,
+            showActions: true,
+          });
+        }
+      },
+      onFps: (fps) => {
+        if (state.activeSession === session) {
+          $("wb-fps-badge").textContent = fps + " fps";
+        }
+      },
+    });
+    state.activeSession = session;
+    session.start();
+  }
+
   async function refreshWorkbenchHeaderAndStream() {
     const inst = state.activeInstance;
     if (!inst) return;
-    let running = false;
-    try {
-      const st = await api.callTool("xenoid_status", { instance: inst });
-      const rt = (st && st.runtime) || {};
-      const stName = rt.state || (st && st.running ? "running" : "stopped");
-      running = stName === "running";
-      const pill = $("wb-state-pill");
-      pill.textContent = stName;
-      pill.className = "pill " + (running ? "pill-ok" : "pill-warn");
-    } catch (_err) {
-      $("wb-state-pill").textContent = "error";
+    if (state.activeSession) {
+      state.activeSession.stop();
+      state.activeSession = null;
+    }
+    const canvas = $("wb-canvas");
+    const fallbackImg = $("wb-fallback-img");
+    const offlineOverlay = $("wb-offline-overlay");
+    offlineOverlay.classList.add("hidden");
+    $("wb-fps-badge").textContent = "0 fps";
+
+    // Use already-known Fleet runtime state so live H.264 streaming and WS input
+    // start immediately at t=0ms instead of blocking 5-8s behind xenoid_status.
+    const knownState = instanceRuntimeState(inst);
+    if (knownState === "stopped") {
+      canvas.classList.add("hidden");
+      fallbackImg.classList.add("hidden");
+      setWorkbenchStage({ hidden: true });
+      $("wb-offline-title").textContent = "Instance '" + inst + "' is stopped";
+      offlineOverlay.classList.remove("hidden");
+      $("wb-state-pill").textContent = "stopped";
+      $("wb-state-pill").className = "pill pill-warn";
+      updateWorkbenchBadges("stopped");
+    } else {
+      $("wb-state-pill").textContent = knownState === "running" ? "running" : "checking";
+      $("wb-state-pill").className = "pill " + (knownState === "running" ? "pill-ok" : "pill-info");
+      startWorkbenchStream(inst);
     }
 
-    // Check stealth taint status (readable even with read scope!).
+    // Verify taint & runtime state asynchronously without blocking display or contending on locks.
     try {
-      const insp = await api.callTool("xenoid_inspect", { instance: inst, op: "status" });
+      const insp = await api.callTool("xenoid_inspect", { instance: inst, op: "status" }).catch(() => null);
+      if (state.activeInstance !== inst) return;
       const tainted = Boolean(insp && insp.ok && insp.inspectionClean === false);
       $("stealth-tainted-banner").classList.toggle("hidden", !tainted);
       if (tainted) {
@@ -1240,33 +1712,31 @@
         if (insp.restartRequired) reasons.push("Restart required");
         $("tainted-reason").textContent = reasons.join(" · ") || "Inspection state is active.";
       }
+      if (knownState === "unknown") {
+        const st = await api.callTool("xenoid_status", { instance: inst });
+        if (state.activeInstance !== inst) return;
+        const rt = (st && st.runtime) || {};
+        const stName = rt.state || (st && st.running ? "running" : "stopped");
+        const running = stName === "running";
+        const pill = $("wb-state-pill");
+        pill.textContent = stName;
+        pill.className = "pill " + (running ? "pill-ok" : "pill-warn");
+        if (!running) {
+          if (state.activeSession) {
+            state.activeSession.stop();
+            state.activeSession = null;
+          }
+          canvas.classList.add("hidden");
+          fallbackImg.classList.add("hidden");
+          setWorkbenchStage({ hidden: true });
+          $("wb-offline-title").textContent = "Instance '" + inst + "' is stopped";
+          offlineOverlay.classList.remove("hidden");
+          updateWorkbenchBadges("stopped");
+        }
+      }
     } catch (_err) {
       $("stealth-tainted-banner").classList.add("hidden");
     }
-
-    if (state.activeSession) {
-      state.activeSession.stop();
-      state.activeSession = null;
-    }
-    const canvas = $("wb-canvas");
-    const fallbackImg = $("wb-fallback-img");
-    const overlay = $("wb-offline-overlay");
-    if (!running) {
-      canvas.classList.add("hidden");
-      fallbackImg.classList.add("hidden");
-      overlay.classList.remove("hidden");
-      $("wb-stream-badge").textContent = "stopped";
-      $("wb-fps-badge").textContent = "0 fps";
-      return;
-    }
-    overlay.classList.add("hidden");
-    canvas.classList.remove("hidden");
-    fallbackImg.classList.add("hidden");
-    state.activeSession = new DeviceStreamSession(inst, canvas, fallbackImg, {
-      onStatus: (s) => { $("wb-stream-badge").textContent = s; },
-      onFps: (fps) => { $("wb-fps-badge").textContent = fps + " fps"; },
-    });
-    state.activeSession.start();
   }
 
   function switchTab(tabName) {
@@ -1298,7 +1768,7 @@
     const scope = $("apps-scope-select").value;
     const query = ($("apps-search-input").value || "").trim().toLowerCase();
     const list = $("apps-list");
-    list.textContent = "Loading packages...";
+    renderLoading(list, "Loading installed packages...");
     try {
       const res = await api.callTool("xenoid_app_query", { instance: inst, op: "list", scope });
       const pkgs = ((res && res.packages) || []).filter((p) =>
@@ -1398,6 +1868,7 @@
   async function loadIdentityAndNetwork() {
     const inst = state.activeInstance;
     if (!inst) return;
+    renderLoading($("device-identity-kv"), "Loading device identity & network...");
     const [locList, locStat, devRes, gRes, proxyStat, proxyNodes, netRes] = await Promise.all([
       api.callTool("xenoid_location", { instance: inst, op: "list" }).catch(() => null),
       api.callTool("xenoid_location", { instance: inst, op: "status" }).catch(() => null),
@@ -1500,6 +1971,7 @@
   async function loadCamera() {
     const inst = state.activeInstance;
     if (!inst) return;
+    renderLoading($("camera-status-kv"), "Loading camera status...");
     try {
       const res = await api.callTool("xenoid_camera", { instance: inst, op: "status" });
       if (res && res.mode) $("camera-mode-select").value = res.mode;
@@ -1520,6 +1992,7 @@
     const inst = state.activeInstance;
     if (!inst) return;
     const box = $("auto-jobs-list");
+    renderLoading(box, "Loading automation jobs...");
     try {
       const res = await api.callTool("xenoid_automation_job", { instance: inst, op: "list" });
       const jobs = (res && res.jobs) || [];
@@ -1555,6 +2028,7 @@
     const inst = state.activeInstance;
     if (!inst) return;
     const box = $("snapshot-list");
+    renderLoading(box, "Loading snapshots...");
     try {
       const res = await api.callTool("xenoid_snapshot", { instance: inst, op: "list" });
       const snaps = (res && res.snapshots) || [];
@@ -1633,7 +2107,7 @@
     const inst = state.activeInstance;
     if (!inst) return;
     const box = $("ui-tree-box");
-    box.textContent = "Dumping UI hierarchy...";
+    renderLoading(box, "Dumping live UI hierarchy...");
     try {
       const res = await api.callTool("xenoid_ui_dump", { instance: inst });
       const root = (res && (res.root || res.tree || res.hierarchy)) || res;
@@ -1660,19 +2134,19 @@
           const overlay = $("wb-ui-overlay");
           const bounds = parseBounds(node.bounds);
           if (overlay && overlay.getContext && bounds) {
-            const disp = (state.activeSession && state.activeSession.display) || { width: 1080, height: 2340 };
-            overlay.width = disp.width || 1080;
-            overlay.height = disp.height || 2340;
+            const disp = physicalDisplayDims();
+            overlay.width = disp.width || 1440;
+            overlay.height = disp.height || 3120;
             const ctx = overlay.getContext("2d");
             if (ctx) {
               ctx.clearRect(0, 0, overlay.width, overlay.height);
               ctx.strokeStyle = "#4f8cff";
               ctx.lineWidth = Math.max(4, Math.round(overlay.width / 180));
               ctx.fillStyle = "rgba(79, 140, 255, 0.16)";
-              const bw = Math.max(1, bounds.right - bounds.left);
-              const bh = Math.max(1, bounds.bottom - bounds.top);
-              ctx.fillRect(bounds.left, bounds.top, bw, bh);
-              ctx.strokeRect(bounds.left, bounds.top, bw, bh);
+              const bw = Math.max(1, bounds[2] - bounds[0]);
+              const bh = Math.max(1, bounds[3] - bounds[1]);
+              ctx.fillRect(bounds[0], bounds[1], bw, bh);
+              ctx.strokeRect(bounds[0], bounds[1], bw, bh);
             }
             overlay.classList.remove("hidden");
           }
@@ -1691,6 +2165,9 @@
   async function loadLogcat() {
     const inst = state.activeInstance;
     if (!inst) return;
+    if (!$("logcat-output").textContent) {
+      $("logcat-output").textContent = "Loading logcat...";
+    }
     try {
       const args = {
         instance: inst,
@@ -1951,30 +2428,54 @@
       }
     });
 
-    // Workbench lifecycle buttons
+    // Workbench lifecycle buttons & stream recovery controls
+    $("wb-stage-retry-btn").addEventListener("click", () => {
+      if (state.activeSession) {
+        state.activeSession.retryStream();
+      } else {
+        refreshWorkbenchHeaderAndStream();
+      }
+    });
+    $("wb-stage-jpeg-btn").addEventListener("click", () => {
+      if (state.activeSession) {
+        state.activeSession.switchToJpeg();
+      }
+    });
     const convergeActive = async () => {
       const inst = state.activeInstance;
-      if (!inst) return;
+      if (!inst || state.workbenchBusy) return;
       const skipBuild = $("wb-skip-build-cb").checked;
+      setWorkbenchLifecycleBusy(
+        true,
+        "Converging " + inst + "...",
+        "Starting runtime, protection layers, and identity checks (15-60s)"
+      );
       toast("Converging " + inst + "...");
       try {
         const res = await api.callTool("xenoid_up", { instance: inst, skipBuild });
         toast(res.ok ? inst + " is ready" : "Converge failed: " + (res.error || "error"), res.ok ? "ok" : "error");
-        await refreshWorkbenchHeaderAndStream();
       } catch (err) {
         toast("Converge error: " + err.message, "error");
+      } finally {
+        setWorkbenchLifecycleBusy(false);
+        await refreshWorkbenchHeaderAndStream();
       }
     };
     $("wb-up-btn").addEventListener("click", convergeActive);
     $("wb-overlay-up-btn").addEventListener("click", convergeActive);
     $("wb-stop-btn").addEventListener("click", async () => {
       const inst = state.activeInstance;
-      if (!inst) return;
+      if (!inst || state.workbenchBusy) return;
+      setWorkbenchLifecycleBusy(true, "Stopping " + inst + "...", "Shutting down Android container cleanly");
       try {
         await api.callTool("xenoid_stop", { instance: inst });
         toast("Stopped " + inst, "ok");
+      } catch (err) {
+        toast("Stop failed: " + err.message, "error");
+      } finally {
+        setWorkbenchLifecycleBusy(false);
         await refreshWorkbenchHeaderAndStream();
-      } catch (err) { toast("Stop failed: " + err.message, "error"); }
+      }
     });
     $("wb-status-btn").addEventListener("click", async () => {
       const inst = state.activeInstance;
@@ -1998,20 +2499,36 @@
     $("wb-clone-btn").addEventListener("click", () => openInstanceModal(state.activeInstance || "", ""));
     $("wb-delete-btn").addEventListener("click", () => { if (state.activeInstance) handleDeleteInstance(state.activeInstance); });
 
-    // Hardware buttons & screen touch
+    // Hardware buttons & live scrcpy-like screen interaction (WS uinput + HTTP fallback)
     const KEYCODES = {
       KEY_POWER: 116, KEY_VOLUMEUP: 115, KEY_VOLUMEDOWN: 114,
       KEY_BACK: 158, KEY_HOMEPAGE: 172, KEY_APPSELECT: 580,
+      KEY_ENTER: 28, KEY_BACKSPACE: 14, KEY_TAB: 15, KEY_ESC: 1,
+      KEY_UP: 103, KEY_DOWN: 108, KEY_LEFT: 105, KEY_RIGHT: 106,
+      KEY_PAGEUP: 104, KEY_PAGEDOWN: 109,
     };
+    const sendKeyInput = async (name) => {
+      const inst = state.activeInstance;
+      if (!inst || !name || !hasScope("control")) return;
+      if (state.activeSession && state.activeSession.sendControl({ type: "key", name })) return;
+      try {
+        await api.callTool("xenoid_input", { instance: inst, op: "key", keyCode: KEYCODES[name] });
+        if (state.activeSession) setTimeout(() => state.activeSession && state.activeSession.refreshFallbackNow(), 140);
+      } catch (err) { toast("Key failed: " + err.message, "error"); }
+    };
+    const sendTextInput = async (text) => {
+      const inst = state.activeInstance;
+      if (!inst || !text || !hasScope("control")) return;
+      if (state.activeSession && state.activeSession.sendControl({ type: "text", text })) return;
+      try {
+        await api.callTool("xenoid_input", { instance: inst, op: "text", text });
+        if (state.activeSession) setTimeout(() => state.activeSession && state.activeSession.refreshFallbackNow(), 140);
+      } catch (err) { toast("Text input failed: " + err.message, "error"); }
+    };
+
     document.querySelectorAll("[data-keycode]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const inst = state.activeInstance;
-        const name = btn.getAttribute("data-keycode");
-        if (!inst || !name) return;
-        if (state.activeSession && state.activeSession.sendControl({ type: "key", name })) return;
-        try {
-          await api.callTool("xenoid_input", { instance: inst, op: "key", keyCode: KEYCODES[name] });
-        } catch (err) { toast("Key failed: " + err.message, "error"); }
+      btn.addEventListener("click", () => {
+        sendKeyInput(btn.getAttribute("data-keycode"));
       });
     });
 
@@ -2033,46 +2550,224 @@
       } catch (err) { toast("Screenshot failed: " + err.message, "error"); }
     });
 
-    let dragStart = null;
+    const screenFrame = $("wb-screen-frame");
     const canvas = $("wb-canvas");
-    const pointerToDevice = (ev) => {
-      const rect = canvas.getBoundingClientRect();
-      const disp = (state.activeSession && state.activeSession.display) || { width: 1080, height: 2340 };
-      const norm = normalizePointerCoords(ev.clientX - rect.left, ev.clientY - rect.top, rect.width, rect.height);
-      return denormalizePointerCoords(norm.xNorm, norm.yNorm, disp.width, disp.height);
+    const fallbackImg = $("wb-fallback-img");
+    const touchOverlay = $("wb-touch-overlay");
+    const drawTouchIndicator = (pt) => {
+      if (!touchOverlay || !touchOverlay.getContext) return;
+      const disp = physicalDisplayDims();
+      if (touchOverlay.width !== disp.width || touchOverlay.height !== disp.height) {
+        touchOverlay.width = disp.width;
+        touchOverlay.height = disp.height;
+      }
+      const ctx = touchOverlay.getContext("2d");
+      if (!ctx) return;
+      ctx.clearRect(0, 0, touchOverlay.width, touchOverlay.height);
+      if (!pt) return;
+      const r = Math.max(18, Math.round(Math.min(disp.width, disp.height) * 0.022));
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(79, 140, 255, 0.28)";
+      ctx.fill();
+      ctx.lineWidth = Math.max(3, Math.round(r * 0.16));
+      ctx.strokeStyle = "rgba(147, 197, 253, 0.9)";
+      ctx.stroke();
     };
-    canvas.addEventListener("pointerdown", (ev) => {
-      if (!hasScope("control") || !state.activeInstance) return;
-      dragStart = { ...pointerToDevice(ev), t: nowMs() };
+
+    const activeDisplayEl = () => (!canvas.classList.contains("hidden") ? canvas : fallbackImg);
+    const activeDisplayDims = () => physicalDisplayDims();
+    const pointerToDevice = (ev) => {
+      const el = activeDisplayEl();
+      const rect = el.getBoundingClientRect();
+      const disp = physicalDisplayDims();
+      return mapClientPointToDevice(ev.clientX, ev.clientY, rect, disp.width, disp.height);
+    };
+
+    let activeTouch = null;
+    const isInteractiveSurface = (target) => target === canvas || target === fallbackImg;
+
+    screenFrame.addEventListener("contextmenu", (ev) => {
+      if (isInteractiveSurface(ev.target)) {
+        ev.preventDefault();
+      }
     });
-    canvas.addEventListener("pointerup", async (ev) => {
-      if (!dragStart || !state.activeInstance) return;
-      const end = pointerToDevice(ev);
-      const dt = Math.max(50, Math.round(nowMs() - dragStart.t));
-      const dist = Math.hypot(end.x - dragStart.x, end.y - dragStart.y);
-      const start = dragStart;
-      dragStart = null;
+
+    screenFrame.addEventListener("pointerdown", (ev) => {
+      if (!hasScope("control") || !state.activeInstance || !isInteractiveSurface(ev.target)) return;
+      ev.preventDefault();
+      if (ev.button === 2) {
+        sendKeyInput("KEY_BACK");
+        return;
+      }
+      if (ev.button === 1) {
+        sendKeyInput("KEY_HOMEPAGE");
+        return;
+      }
+      if (ev.button !== 0) return;
+      if (canvas && !canvas.classList.contains("hidden")) {
+        canvas.focus({ preventScroll: true });
+      }
+      const pt = pointerToDevice(ev);
+      const liveWs = Boolean(
+        state.activeSession &&
+        state.activeSession.sendControl({ type: "pointerDown", slot: 0, x: pt.x, y: pt.y, pressure: 50 })
+      );
+      activeTouch = {
+        pointerId: ev.pointerId,
+        liveWs,
+        start: pt,
+        lastSent: pt,
+        pending: null,
+        lastSentAt: nowMs(),
+        t: nowMs(),
+      };
+      try { screenFrame.setPointerCapture(ev.pointerId); } catch (_e) {}
+      canvas.classList.add("dragging");
+      fallbackImg.classList.add("dragging");
+      drawTouchIndicator(pt);
+    });
+
+    screenFrame.addEventListener("pointermove", (ev) => {
+      if (!activeTouch || ev.pointerId !== activeTouch.pointerId) return;
+      const pt = pointerToDevice(ev);
+      drawTouchIndicator(pt);
+      if (!activeTouch.liveWs) {
+        activeTouch.pending = pt;
+        return;
+      }
+      const now = nowMs();
+      const dx = pt.x - activeTouch.lastSent.x;
+      const dy = pt.y - activeTouch.lastSent.y;
+      if (Math.hypot(dx, dy) < 2) return;
+      if (now - activeTouch.lastSentAt >= 8) {
+        if (state.activeSession && state.activeSession.sendControl({ type: "pointerMove", slot: 0, x: pt.x, y: pt.y, pressure: 50 })) {
+          activeTouch.lastSent = pt;
+          activeTouch.lastSentAt = now;
+          activeTouch.pending = null;
+        }
+      } else {
+        activeTouch.pending = pt;
+      }
+    });
+
+    const finishActiveTouch = async (ev, cancelled) => {
+      if (!activeTouch || (ev && ev.pointerId !== activeTouch.pointerId)) return;
+      const touch = activeTouch;
+      activeTouch = null;
+      canvas.classList.remove("dragging");
+      fallbackImg.classList.remove("dragging");
+      drawTouchIndicator(null);
+      try {
+        if (ev && screenFrame.hasPointerCapture && screenFrame.hasPointerCapture(touch.pointerId)) {
+          screenFrame.releasePointerCapture(touch.pointerId);
+        }
+      } catch (_e) {}
+
+      const end = ev ? pointerToDevice(ev) : (touch.pending || touch.lastSent);
+      if (touch.liveWs) {
+        if (!cancelled && state.activeSession) {
+          if (Math.hypot(end.x - touch.lastSent.x, end.y - touch.lastSent.y) >= 2) {
+            state.activeSession.sendControl({ type: "pointerMove", slot: 0, x: end.x, y: end.y, pressure: 50 });
+          }
+          state.activeSession.sendControl({ type: "pointerUp", slot: 0 });
+        } else if (state.activeSession) {
+          state.activeSession.sendControl({ type: "pointerUp", slot: 0 });
+        }
+        return;
+      }
+
+      if (cancelled || !state.activeInstance) return;
+      const dt = Math.max(50, Math.round(nowMs() - touch.t));
+      const dist = Math.hypot(end.x - touch.start.x, end.y - touch.start.y);
       try {
         if (dist < 14) {
           if (dt >= 500) {
-            await api.callTool("xenoid_input", { instance: state.activeInstance, op: "longpress", x: start.x, y: start.y, durationMs: Math.min(3000, dt) });
+            await api.callTool("xenoid_input", { instance: state.activeInstance, op: "longpress", x: touch.start.x, y: touch.start.y, durationMs: Math.min(3000, dt) });
           } else {
-            await api.callTool("xenoid_input", { instance: state.activeInstance, op: "tap", x: start.x, y: start.y });
+            await api.callTool("xenoid_input", { instance: state.activeInstance, op: "tap", x: touch.start.x, y: touch.start.y });
           }
         } else {
-          await api.callTool("xenoid_input", { instance: state.activeInstance, op: "swipe", x1: start.x, y1: start.y, x2: end.x, y2: end.y, durationMs: Math.min(2000, Math.max(120, dt)) });
+          await api.callTool("xenoid_input", { instance: state.activeInstance, op: "swipe", x1: touch.start.x, y1: touch.start.y, x2: end.x, y2: end.y, durationMs: Math.min(2000, Math.max(100, dt)) });
         }
+        if (state.activeSession) setTimeout(() => state.activeSession && state.activeSession.refreshFallbackNow(), 140);
       } catch (err) { toast("Input error: " + err.message, "error"); }
+    };
+
+    screenFrame.addEventListener("pointerup", (ev) => { finishActiveTouch(ev, false); });
+    screenFrame.addEventListener("pointercancel", (ev) => { finishActiveTouch(ev, true); });
+    screenFrame.addEventListener("lostpointercapture", (ev) => { finishActiveTouch(ev, true); });
+
+    // Smooth mouse wheel / trackpad scrolling over live WebSocket
+    let lastWheelSentAt = 0;
+    screenFrame.addEventListener("wheel", (ev) => {
+      if (!hasScope("control") || !state.activeInstance || !isInteractiveSurface(ev.target)) return;
+      ev.preventDefault();
+      const now = nowMs();
+      if (now - lastWheelSentAt < 110) return;
+      lastWheelSentAt = now;
+      const disp = activeDisplayDims();
+      const pt = pointerToDevice(ev);
+      const stepY = Math.round(Math.max(-disp.height * 0.35, Math.min(disp.height * 0.35, -ev.deltaY * 2.4)));
+      const stepX = Math.round(Math.max(-disp.width * 0.35, Math.min(disp.width * 0.35, -ev.deltaX * 2.4)));
+      if (Math.abs(stepY) < 12 && Math.abs(stepX) < 12) return;
+      const x1 = Math.max(20, Math.min(disp.width - 20, pt.x));
+      const y1 = Math.max(20, Math.min(disp.height - 20, pt.y));
+      const x2 = Math.max(0, Math.min(disp.width, x1 + stepX));
+      const y2 = Math.max(0, Math.min(disp.height, y1 + stepY));
+      if (state.activeSession && state.activeSession.sendControl({ type: "swipe", x1, y1, x2, y2, durationMs: 85 })) {
+        return;
+      }
+      api.callTool("xenoid_input", { instance: state.activeInstance, op: "swipe", x1, y1, x2, y2, durationMs: 85 })
+        .then(() => {
+          if (state.activeSession) setTimeout(() => state.activeSession && state.activeSession.refreshFallbackNow(), 160);
+        })
+        .catch(() => {});
+    }, { passive: false });
+
+    // Direct keyboard & paste support when Android display canvas is focused
+    const KEY_MAP = {
+      Escape: "KEY_BACK",
+      Enter: "KEY_ENTER",
+      Backspace: "KEY_BACKSPACE",
+      Tab: "KEY_TAB",
+      ArrowUp: "KEY_UP",
+      ArrowDown: "KEY_DOWN",
+      ArrowLeft: "KEY_LEFT",
+      ArrowRight: "KEY_RIGHT",
+      Home: "KEY_HOMEPAGE",
+      PageUp: "KEY_PAGEUP",
+      PageDown: "KEY_PAGEDOWN",
+    };
+    canvas.addEventListener("keydown", (ev) => {
+      if (!hasScope("control") || !state.activeInstance) return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const mapped = KEY_MAP[ev.key];
+      if (mapped) {
+        ev.preventDefault();
+        sendKeyInput(mapped);
+        return;
+      }
+      if (ev.key && ev.key.length === 1) {
+        ev.preventDefault();
+        sendTextInput(ev.key);
+      }
+    });
+    canvas.addEventListener("paste", (ev) => {
+      if (!hasScope("control") || !state.activeInstance) return;
+      const text = ev.clipboardData && ev.clipboardData.getData("text");
+      if (text) {
+        ev.preventDefault();
+        sendTextInput(text);
+      }
     });
 
     $("wb-text-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const text = $("wb-text-input").value;
       if (!text || !state.activeInstance) return;
-      try {
-        await api.callTool("xenoid_input", { instance: state.activeInstance, op: "text", text });
-        $("wb-text-input").value = "";
-      } catch (err) { toast("Text input failed: " + err.message, "error"); }
+      await sendTextInput(text);
+      $("wb-text-input").value = "";
     });
 
     // Tabs

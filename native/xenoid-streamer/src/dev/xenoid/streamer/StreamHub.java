@@ -90,8 +90,13 @@ final class StreamHub {
         boolean alive = true;
         private volatile boolean stop;
         private long idleSinceNs;
+        private static final int GOP_CACHE_MAX_DELTAS = 32;
+        private static final int GOP_CACHE_MAX_BYTES = 4 * 1024 * 1024;
         private StreamWire.Frame displayInfo;
         private StreamWire.Frame avcConfig;
+        private StreamWire.Frame lastKeyframe;
+        private final ArrayDeque<StreamWire.Frame> gopDeltas = new ArrayDeque<>();
+        private int gopCacheBytes;
         private Thread thread;
 
         Session(StreamRequest.Video options) {
@@ -109,6 +114,12 @@ final class StreamHub {
             clients.add(client);
             if (displayInfo != null) client.enqueue(displayInfo);
             if (avcConfig != null) client.enqueue(avcConfig);
+            if (lastKeyframe != null) {
+                client.enqueue(lastKeyframe);
+                for (StreamWire.Frame delta : gopDeltas) {
+                    client.enqueue(delta);
+                }
+            }
             if (client.initialIdr || avcConfig != null) idr.set(true);
         }
 
@@ -157,8 +168,27 @@ final class StreamHub {
                 if (frame.type == StreamWire.DISPLAY_INFO) {
                     displayInfo = frame;
                     avcConfig = null;
+                    lastKeyframe = null;
+                    gopDeltas.clear();
+                    gopCacheBytes = 0;
                 } else if (frame.type == StreamWire.AVC_CONFIG) {
                     avcConfig = frame;
+                } else if (frame.type == StreamWire.AVC_KEYFRAME) {
+                    lastKeyframe = frame;
+                    gopDeltas.clear();
+                    gopCacheBytes = frame.payload.length;
+                } else if (frame.type == StreamWire.AVC_DELTA && lastKeyframe != null) {
+                    if (gopDeltas.size() < GOP_CACHE_MAX_DELTAS
+                            && gopCacheBytes + frame.payload.length <= GOP_CACHE_MAX_BYTES) {
+                        gopDeltas.addLast(frame);
+                        gopCacheBytes += frame.payload.length;
+                    } else {
+                        // GOP grew too large to replay cleanly; keep only latest keyframe
+                        // once the next IDR arrives.
+                        lastKeyframe = null;
+                        gopDeltas.clear();
+                        gopCacheBytes = 0;
+                    }
                 }
                 targets = new ArrayList<>(clients);
             }

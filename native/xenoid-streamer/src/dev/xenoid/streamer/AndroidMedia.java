@@ -178,8 +178,12 @@ final class AndroidMedia implements StreamWire.Media {
                 MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
         full.setInteger(MediaFormat.KEY_LEVEL, selectAvcLevel(width, height, options.fps));
         full.setInteger(MediaFormat.KEY_OPERATING_RATE, options.fps);
+        full.setInteger(MediaFormat.KEY_PRIORITY, 0);
         if (Build.VERSION.SDK_INT >= 29) {
             full.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            full.setInteger(MediaFormat.KEY_LATENCY, 1);
         }
         try {
             codec.configure(full, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);

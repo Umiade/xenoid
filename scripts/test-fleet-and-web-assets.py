@@ -1047,13 +1047,24 @@ assert.strictEqual(frames[4].payloadLen, 0);
 assert.throws(() => X.parseXndsHeader(new Uint8Array(vectors.badMagic)), /xnds_bad_magic/);
 assert.throws(() => X.parseXndsHeader(new Uint8Array(vectors.oversized)), /xnds_payload_too_large/);
 
-// Coordinate normalization for Sync Master Control
+// Coordinate normalization & letterbox-aware physical display mapping
 const norm = X.normalizePointerCoords(720, 1560, 1440, 3120);
 assert.deepStrictEqual(norm, { xNorm: 0.5, yNorm: 0.5 });
 assert.deepStrictEqual(X.denormalizePointerCoords(norm.xNorm, norm.yNorm, 1080, 2340), {
   x: 540,
   y: 1170,
 });
+// 9:19.5 display inside a wider 400x400 box is pillarboxed horizontally
+const box = X.computeContainedRect(400, 400, 1440, 3120);
+assert(Math.abs(box.height - 400) < 0.01);
+assert(Math.abs(box.width - (400 * 1440 / 3120)) < 0.01);
+assert(box.left > 100);
+// Bottom-right corner clamps strictly to [0..width-1, 0..height-1] for uinput valid_point
+const br = X.mapClientPointToDevice(500, 500, { left: 10, top: 20, width: 400, height: 400 }, 1440, 3120);
+assert.strictEqual(br.x, 1439);
+assert.strictEqual(br.y, 3119);
+const mid = X.mapClientPointToDevice(210, 220, { left: 10, top: 20, width: 400, height: 400 }, 1440, 3120);
+assert(Math.abs(mid.x - 720) <= 1 && Math.abs(mid.y - 1560) <= 1);
 
 // UI Hierarchy hit-test & selector priority
 const tree = {

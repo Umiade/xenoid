@@ -246,6 +246,7 @@ REMOTE_TOOL_POLICIES: dict[str, RemoteToolPolicy] = {
         "op",
         "name",
         "archetype",
+        "allowIsaMismatch",
         "source",
         "snapshot",
         "country",
@@ -2223,7 +2224,7 @@ class ServiceApplication:
             if not isinstance(name, str):
                 continue
             try:
-                context, _, lease = resolve_instance(
+                context, cfg, lease = resolve_instance(
                     name,
                     project_root=self.project_root,
                     state_home=self.state_home,
@@ -2235,13 +2236,28 @@ class ServiceApplication:
                 context.project_root.resolve() == self.project_root
                 and grant.permits_instance(context)
             ):
-                rows.append(
-                    {
-                        **context.public_dict(),
-                        "slot": lease.slot,
-                        "state": lease.state,
+                from .archetypes import ArchetypeError, DEFAULT_ARCHETYPE, load_archetype
+                arch_name = getattr(cfg, "device_archetype", DEFAULT_ARCHETYPE)
+                row_data: dict[str, Any] = {
+                    **context.public_dict(),
+                    "slot": lease.slot,
+                    "state": lease.state,
+                    "archetype": arch_name,
+                }
+                try:
+                    arch = load_archetype(arch_name, self.project_root)
+                except ArchetypeError:
+                    try:
+                        arch = load_archetype(arch_name, Path(__file__).resolve().parents[2])
+                    except ArchetypeError:
+                        arch = None
+                if arch is not None:
+                    row_data["archetype"] = arch.archetype_id
+                    row_data["display"] = {
+                        "width": arch.display_width,
+                        "height": arch.display_height,
                     }
-                )
+                rows.append(row_data)
         return rows
 
     def _authorized_fleet_targets(
@@ -2406,6 +2422,7 @@ class ServiceApplication:
         allowed = {
             "name",
             "archetype",
+            "allowIsaMismatch",
             "fromInstance",
             "cloneData",
             "fromSnapshot",
@@ -2472,13 +2489,18 @@ class ServiceApplication:
                 raise ServiceError("invalid_request", http_status=400)
             overrides = dict(raw_overrides)
         if requested_archetype is not None:
-            from .archetypes import load_archetype
+            from .archetypes import host_isa_compatible, load_archetype
 
             arch = load_archetype(requested_archetype, self.project_root)
+            allow_isa = bool(payload.get("allowIsaMismatch", False))
+            if not host_isa_compatible(arch) and not allow_isa:
+                raise ServiceError("archetype_isa_mismatch", http_status=400)
             overrides = {
+                "image": arch.base_image,
                 "display_refresh_hz": arch.display_refresh_hz,
                 **(overrides or {}),
                 "device_archetype": arch.archetype_id,
+                **({"allow_isa_mismatch": True} if allow_isa else {}),
             }
         if no_google:
             overrides = {
@@ -4303,6 +4325,11 @@ class XenoidRequestHandler(BaseHTTPRequestHandler):
         io_timeout = min(
             WS_STREAM_IO_TIMEOUT_SECONDS, WS_STREAM_AUTH_REVALIDATE_SECONDS
         )
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            upstream_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         try:
             self.connection.settimeout(io_timeout)
             upstream_sock.settimeout(io_timeout)

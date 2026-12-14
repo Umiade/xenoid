@@ -2140,6 +2140,10 @@ class DaemonClient:
                 timeout=bounded_timeout(self.timeout),
             )
             try:
+                try:
+                    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
                 content_type = b"Content-Type: application/json\r\n" if payload else b""
                 connection.sendall(
                     b"POST " + request_path + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n"

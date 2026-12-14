@@ -96,10 +96,14 @@
         </div>
       </section>
 
+      <div id="fleet-loading" class="loading-banner hidden" role="status" aria-live="polite">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>Loading instances and runtime status...</span>
+      </div>
       <div id="fleet-grid" class="fleet-grid density-9" aria-live="polite"></div>
       <div id="fleet-empty" class="empty-state hidden">
         <h2>No instances yet</h2>
-        <p class="muted">Create your first clean-room Android 13 instance, or run <code>./xenoid init &amp;&amp; ./xenoid up</code>.</p>
+        <p class="muted">Create your first clean-room Android instance, or run <code>./xenoid init &amp;&amp; ./xenoid up</code>.</p>
       </div>
     </main>
 
@@ -108,8 +112,9 @@
         <div class="wb-header-left">
           <button id="wb-back-btn" type="button" class="btn btn-sm">&larr; Instances</button>
           <h2 id="wb-instance-name">default</h2>
-          <span id="wb-state-pill" class="pill">unknown</span>
-          <span id="wb-stream-badge" class="pill">offline</span>
+          <span id="wb-state-pill" class="pill">checking</span>
+          <span id="wb-stream-badge" class="pill">connecting</span>
+          <span id="wb-input-badge" class="pill hidden">WS input</span>
           <span id="wb-fps-badge" class="muted">0 fps</span>
         </div>
         <div class="wb-header-right">
@@ -129,13 +134,25 @@
         <section class="workbench-left" aria-label="Live device viewport">
           <div id="wb-screen-frame" class="screen-frame">
             <canvas id="wb-canvas" class="device-canvas" tabindex="0" aria-label="Interactive Android display"></canvas>
-            <img id="wb-fallback-img" class="device-canvas hidden" alt="Live screen fallback">
+            <img id="wb-fallback-img" class="device-canvas hidden" alt="Live screen fallback" draggable="false">
+            <div id="wb-stage-overlay" class="stage-overlay hidden" role="status" aria-live="polite">
+              <span id="wb-stage-spinner" class="spinner spinner-lg" aria-hidden="true"></span>
+              <p id="wb-stage-title" class="stage-title">Connecting to display...</p>
+              <p id="wb-stage-detail" class="stage-detail muted">Opening low-latency H.264 stream</p>
+              <div id="wb-stage-actions" class="stage-actions hidden">
+                <button id="wb-stage-retry-btn" type="button" class="btn btn-sm btn-primary">Retry Live Stream</button>
+                <button id="wb-stage-jpeg-btn" type="button" class="btn btn-sm">Use JPEG Preview</button>
+              </div>
+            </div>
             <div id="wb-offline-overlay" class="offline-overlay hidden">
-              <p class="muted">Instance is stopped.</p>
+              <p id="wb-offline-title" class="stage-title">Instance is stopped</p>
+              <p class="stage-detail muted">Start and converge this instance to view its live display.</p>
               <button id="wb-overlay-up-btn" type="button" class="btn btn-primary" data-require-scope="control">Converge Up</button>
             </div>
+            <canvas id="wb-touch-overlay" class="touch-overlay" aria-hidden="true"></canvas>
             <canvas id="wb-ui-overlay" class="ui-overlay hidden" aria-hidden="true"></canvas>
           </div>
+          <p class="screen-hint muted">Drag directly to scroll · Right-click = Back · Middle-click = Home · Scroll wheel &amp; keyboard supported</p>
 
           <div class="device-controls" data-require-scope="control">
             <button type="button" class="btn btn-sm" data-keycode="KEY_BACK">Back</button>
@@ -441,10 +458,28 @@ await device.sleep(500);</textarea>
       <div>
         <label class="field-label" for="inst-archetype-select">Device Archetype</label>
         <select id="inst-archetype-select" class="select">
-          <option value="pixel-6-pro">Pixel 6 Pro (raven · Tensor G1 · Mali-G78 · 12GB · 120Hz)</option>
-          <option value="pixel-6">Pixel 6 (oriole · Tensor G1 · Mali-G78 · 8GB · 90Hz)</option>
-          <option value="pixel-7">Pixel 7 (panther · Tensor G2 · Mali-G710 · 8GB · 90Hz)</option>
-          <option value="pixel-7-pro">Pixel 7 Pro (cheetah · Tensor G2 · Mali-G710 · 12GB · 120Hz)</option>
+          <optgroup label="Android 15 — ARMv8.2 (Google Pixel &amp; Light-AOSP Qualcomm)">
+            <option value="pixel-7-pro-a15">Pixel 7 Pro · Android 15 (cheetah · GS201 · Mali-G710 · 12GB · 120Hz)</option>
+            <option value="pixel-7-a15">Pixel 7 · Android 15 (panther · GS201 · Mali-G710 · 8GB · 90Hz)</option>
+            <option value="pixel-6-pro-a15">Pixel 6 Pro · Android 15 (raven · Tensor · Mali-G78 · 12GB · 120Hz)</option>
+            <option value="nothing-phone-1">Nothing Phone (1) · Android 15 (Spacewar · SM7325 · Adreno 642L · 8GB · 120Hz)</option>
+            <option value="fairphone-5">Fairphone 5 · Android 15 (FP5 · QCM6490 · Adreno 643 · 8GB · 90Hz)</option>
+          </optgroup>
+          <optgroup label="Android 16 — ARMv8.2 (Google Pixel &amp; Light-AOSP Qualcomm)">
+            <option value="pixel-7-pro-a16">Pixel 7 Pro · Android 16 (cheetah · GS201 · Mali-G710 · 12GB · 120Hz)</option>
+            <option value="pixel-6-pro-a16">Pixel 6 Pro · Android 16 (raven · Tensor · Mali-G78 · 12GB · 120Hz)</option>
+            <option value="xperia-10-vi">Sony Xperia 10 VI · Android 16 (XQ-ES54 · SM6450 · Adreno 710 · 8GB · 60Hz)</option>
+          </optgroup>
+          <optgroup label="Android 13 — ARMv8.2 (Baseline Pixel)">
+            <option value="pixel-6-pro" selected>Pixel 6 Pro · Android 13 (raven · Tensor · Mali-G78 · 12GB · 120Hz)</option>
+            <option value="pixel-6">Pixel 6 · Android 13 (oriole · Tensor · Mali-G78 · 8GB · 90Hz)</option>
+            <option value="pixel-7">Pixel 7 · Android 13 (panther · GS201 · Mali-G710 · 8GB · 90Hz)</option>
+            <option value="pixel-7-pro">Pixel 7 Pro · Android 13 (cheetah · GS201 · Mali-G710 · 12GB · 120Hz)</option>
+          </optgroup>
+          <optgroup label="ARMv9 Flagships (SVE2 Linux ARM64 Host Required)">
+            <option value="pixel-8-pro-a15">Pixel 8 Pro · Android 15 [ARMv9/gated] (husky · Tensor G3 · Mali-G715 · 12GB)</option>
+            <option value="pixel-9-pro-a16">Pixel 9 Pro · Android 16 [ARMv9/gated] (caiman · Tensor G4 · Mali-G715 · 16GB)</option>
+          </optgroup>
         </select>
       </div>
 

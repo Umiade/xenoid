@@ -68,7 +68,7 @@ final class DaemonHttpServer implements Closeable {
     private final ThreadPoolExecutor fastPool = pool(16, 64, "xenoid-http");
     private final ThreadPoolExecutor probePool = pool(6, 16, "xenoid-http-probe");
     private final ThreadPoolExecutor longOpPool = pool(4, 8, "xenoid-http-long");
-    private final ThreadPoolExecutor streamPool = pool(2, 4, "xenoid-http-stream");
+    private final ThreadPoolExecutor streamPool = pool(6, 4, "xenoid-http-stream");
     private final ThreadPoolExecutor inputPool = pool(4, 16, "xenoid-http-input");
     private final Set<Client> clients = Collections.newSetFromMap(
             new ConcurrentHashMap<Client, Boolean>());
