@@ -52,7 +52,7 @@
     "vkDriverInfo": "Mali-G78 r32p1-01eac0 Android 13 Raven",
     "vkVendorId": "0x13B5",
     "vkDeviceId": "0x90910010",
-    "vkDriverId": "8",
+    "vkDriverId": "9",
     "vkDriverVersionMajor": "32",
     "vkDriverVersionMinor": "1"
   },

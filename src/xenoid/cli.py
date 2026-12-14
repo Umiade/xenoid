@@ -24,6 +24,7 @@ from . import __version__
 from .archetypes import (
     ArchetypeError,
     DEFAULT_ARCHETYPE,
+    host_isa_compatible,
     list_archetypes,
     load_archetype,
     normalize_archetype_id,
@@ -1168,12 +1169,23 @@ def cmd_init(args: argparse.Namespace) -> int:
         if value is not None
     }
     requested_archetype = getattr(args, "archetype", None)
+    allow_isa_mismatch = bool(getattr(args, "allow_isa_mismatch", False))
     if requested_archetype is not None:
         try:
             arch = load_archetype(requested_archetype, args.project_root)
         except ArchetypeError as exc:
             raise InstanceError(exc.code, str(exc)) from exc
+        if not host_isa_compatible(arch) and not allow_isa_mismatch:
+            raise InstanceError(
+                "archetype_isa_mismatch",
+                f"archetype '{arch.archetype_id}' requires ARMv9 SVE2 (not supported by Apple Silicon guests); "
+                "use an ARMv8.2 archetype or pass --allow-isa-mismatch for non-stealth compatibility mode",
+            )
         overrides["device_archetype"] = arch.archetype_id
+        if allow_isa_mismatch:
+            overrides["allow_isa_mismatch"] = True
+        if "image" not in overrides and arch.base_image:
+            overrides["image"] = arch.base_image
         if "display_refresh_hz" not in overrides:
             overrides["display_refresh_hz"] = arch.display_refresh_hz
     if bool(args.no_google_services):
@@ -3551,11 +3563,21 @@ def _regeneration_google_preflight(
                 "google_services_runtime_not_ready",
                 "Google runtime binding is not committed",
             )
+        project_root = getattr(manager.context, "project_root", None)
+        runtime_api = (
+            load_archetype(
+                getattr(manager.cfg, "device_archetype", DEFAULT_ARCHETYPE),
+                project_root,
+            ).api_level
+            if project_root is not None
+            else 33
+        )
         spec = resolve_google_runtime_spec(
             manager.context,
             manager.cfg,
             "device-regeneration-preflight",
             require_assets=False,
+            runtime_api=runtime_api,
         )
         if not binding_matches(binding, spec):
             raise GoogleServicesError(
@@ -5509,7 +5531,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--pids-limit", type=int)
 
     s = sub.add_parser("init", help="initialize the selected immutable instance (auto-detects host OS)")
-    s.add_argument("--archetype", metavar="ID", help="device archetype (e.g. pixel-6-pro, pixel-6, pixel-7, pixel-7-pro)")
+    s.add_argument("--archetype", metavar="ID", help="device archetype (run 'device archetypes' to list all A13/A15/A16 profiles)")
+    s.add_argument("--allow-isa-mismatch", action="store_true", help="allow ARMv9 archetypes on non-SVE2 hosts (reduces ISA stealth)")
     s.add_argument("--image")
     s.add_argument("--backend")
     s.add_argument("--country", metavar="ISO", help="stage initial location country (e.g. US, GB, JP) before first boot")
@@ -5586,7 +5609,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     ic = instance_sub.add_parser("create", help="create a new named instance")
     ic.add_argument("name", metavar="NAME")
-    ic.add_argument("--archetype", metavar="ID", help="device archetype (e.g. pixel-6-pro, pixel-6, pixel-7, pixel-7-pro)")
+    ic.add_argument("--archetype", metavar="ID", help="device archetype (run 'device archetypes' to list all A13/A15/A16 profiles)")
+    ic.add_argument("--allow-isa-mismatch", action="store_true", help="allow ARMv9 archetypes on non-SVE2 hosts (reduces ISA stealth)")
     ic.add_argument("--country", metavar="ISO", help="stage initial country (e.g. US, GB, JP) before first boot")
     ic.add_argument("--backend")
     ic.add_argument("--image")

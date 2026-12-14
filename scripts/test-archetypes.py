@@ -17,6 +17,7 @@ from xenoid.archetypes import (
     BUILTIN_ARCHETYPE_IDS,
     DEFAULT_ARCHETYPE,
     ArchetypeError,
+    host_isa_compatible,
     list_archetypes,
     load_archetype,
     normalize_archetype_id,
@@ -34,7 +35,13 @@ def require(cond: bool, msg: str) -> None:
 def test_builtin_catalog_and_aliases() -> None:
     items = list_archetypes(ROOT)
     ids = [item.archetype_id for item in items]
-    require(tuple(ids[:4]) == BUILTIN_ARCHETYPE_IDS, f"unexpected builtin order: {ids}")
+    require(tuple(ids[:len(BUILTIN_ARCHETYPE_IDS)]) == BUILTIN_ARCHETYPE_IDS, f"unexpected builtin order: {ids}")
+    require(len(items) >= 14, f"expected 14 archetypes, got {len(items)}")
+    require(normalize_archetype_id("spacewar") == "nothing-phone-1", "spacewar alias failed")
+    require(normalize_archetype_id("fp5") == "fairphone-5", "fp5 alias failed")
+    require(normalize_archetype_id("pdx246") == "xperia-10-vi", "pdx246 alias failed")
+    require(normalize_archetype_id("husky") == "pixel-8-pro-a15", "husky alias failed")
+    require(normalize_archetype_id("caiman") == "pixel-9-pro-a16", "caiman alias failed")
     require(normalize_archetype_id("raven") == "pixel-6-pro", "raven alias failed")
     require(normalize_archetype_id("oriole") == "pixel-6", "oriole alias failed")
     require(normalize_archetype_id("panther") == "pixel-7", "panther alias failed")
@@ -56,10 +63,37 @@ def test_builtin_catalog_and_aliases() -> None:
     require(len({p6p.imei_tac, p6.imei_tac, p7.imei_tac, p7p.imei_tac}) == 4, "TACs must be model-unique")
     require(len({p6p.bluetooth_oui, p6.bluetooth_oui, p7.bluetooth_oui, p7p.bluetooth_oui}) == 4, "OUIs must be model-unique")
 
-    # Verify cellular carriers.json has at least one compatible band for every country across all 4 archetypes
+    # Verify Vulkan driver IDs (Khronos spec: Qualcomm=8, ARM=9) & OS/SoC/ISA across all 14 archetypes
+    for arch in items:
+        gpu = arch.profile.get("gpu") or {}
+        if arch.soc_family == "qcom_sm":
+            require(gpu.get("vkDriverId") == "8", f"{arch.archetype_id} Qualcomm vkDriverId must be 8")
+            require(gpu.get("vkVendorId") == "0x5143", f"{arch.archetype_id} Qualcomm vkVendorId must be 0x5143")
+            require(arch.profile["storage"]["mountSource"].endswith("1d84000.ufshc/by-name/userdata"), f"{arch.archetype_id} bad qcom UFS path")
+        else:
+            require(gpu.get("vkDriverId") == "9", f"{arch.archetype_id} ARM vkDriverId must be 9")
+            require(gpu.get("vkVendorId") == "0x13B5", f"{arch.archetype_id} ARM vkVendorId must be 0x13B5")
+
+    p7p15 = load_archetype("pixel-7-pro-a15", ROOT)
+    p7p16 = load_archetype("pixel-7-pro-a16", ROOT)
+    np1 = load_archetype("nothing-phone-1", ROOT)
+    xp10 = load_archetype("xperia-10-vi", ROOT)
+    p8p = load_archetype("pixel-8-pro-a15", ROOT)
+    p9p = load_archetype("pixel-9-pro-a16", ROOT)
+    require(p7p15.api_level == 35 and p7p15.android_release == "15" and p7p15.first_api_level == 33, "p7p15 mismatch")
+    require(p7p16.api_level == 36 and p7p16.android_release == "16" and p7p16.base_image.endswith("16.0.0_64only-latest"), "p7p16 mismatch")
+    require(np1.soc_family == "qcom_sm" and np1.api_level == 35 and "Adreno" in np1.gpu_renderer, "np1 mismatch")
+    require(xp10.soc_family == "qcom_sm" and xp10.api_level == 36 and xp10.display_refresh_hz == 60, "xp10 mismatch")
+    require(p8p.isa_level == "armv9" and len(p8p.profile["cpu"]["cores"]) == 9, "p8p 9-core armv9 mismatch")
+    require(p9p.isa_level == "armv9" and p9p.memory_gib == 16 and p9p.api_level == 36, "p9p mismatch")
+    if sys.platform == "darwin":
+        require(host_isa_compatible(p7p15) is True and host_isa_compatible(np1) is True, "armv8.2 must be compatible on macOS")
+        require(host_isa_compatible(p8p) is False and host_isa_compatible(p9p) is False, "armv9 must fail-closed on macOS")
+
+    # Verify cellular carriers.json has at least one compatible band for every country across ALL 14 archetypes
     carriers = json.loads((ROOT / "data/cellular/carriers.json").read_text(encoding="utf-8"))
     countries = carriers.get("countries") or {}
-    for arch in (p6p, p6, p7, p7p):
+    for arch in items:
         bands = set(arch.lte_bands)
         for iso, entry in countries.items():
             for op in entry.get("operators") or []:
@@ -178,12 +212,113 @@ def test_runtime_image_context_hash_distinct_per_archetype() -> None:
     require(len(base64.b64encode(buf.getvalue())) < 4096, "gzipped leaf seed unexpectedly large")
 
 
+def test_armv9_isa_gating_across_cli_mcp_and_remote() -> None:
+    from xenoid import cli, mcp_server, remote_service
+    from xenoid.config import InstanceError
+
+    with tempfile.TemporaryDirectory(prefix="xenoid-arch-isa-") as td:
+        home = Path(td) / "home"
+        state_home = home / ".xenoid"
+        project = Path(td) / "proj"
+        (project / "src" / "xenoid").mkdir(parents=True)
+        (project / "data" / "archetypes").mkdir(parents=True)
+        for arch_id in BUILTIN_ARCHETYPE_IDS:
+            src = ROOT / "data" / "archetypes" / f"{arch_id}.json"
+            (project / "data" / "archetypes" / f"{arch_id}.json").write_text(
+                src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+        (project / "examples").mkdir(parents=True)
+        (project / "examples" / "config-macos-colima.json").write_text(
+            (ROOT / "examples" / "config-macos-colima.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+        with mock.patch.dict(os.environ, {"HOME": str(home), "XENOID_PROJECT": str(project)}), \
+             mock.patch("xenoid.archetypes.host_isa_compatible", side_effect=lambda a: a.isa_level != "armv9"), \
+             mock.patch("xenoid.cli.host_isa_compatible", side_effect=lambda a: a.isa_level != "armv9"), \
+             mock.patch("xenoid.mcp_server.host_isa_compatible", side_effect=lambda a: a.isa_level != "armv9"):
+            # 1. CLI init rejects ARMv9 without --allow-isa-mismatch, succeeds with --allow-isa-mismatch
+            parser = cli.build_parser()
+            bad_args = parser.parse_args(["--instance", "cli-p8p", "init", "--archetype", "pixel-8-pro-a15"])
+            bad_args.project_root = project
+            bad_args.instance_name = "cli-p8p"
+            try:
+                cli.cmd_init(bad_args)
+            except InstanceError as exc:
+                require(exc.code == "archetype_isa_mismatch", f"unexpected CLI error code: {exc.code}")
+            else:
+                raise AssertionError("CLI accepted ARMv9 archetype without --allow-isa-mismatch")
+
+            ok_args = parser.parse_args([
+                "--instance", "cli-p8p", "init", "--archetype", "pixel-8-pro-a15", "--allow-isa-mismatch",
+            ])
+            ok_args.project_root = project
+            ok_args.instance_name = "cli-p8p"
+            with io_suppress():
+                rc = cli.cmd_init(ok_args)
+            require(rc == 0, f"CLI init with --allow-isa-mismatch failed: {rc}")
+            _, cfg_cli, _ = resolve_instance("cli-p8p", project_root=project, state_home=state_home)
+            require(cfg_cli.device_archetype == "pixel-8-pro-a15", "CLI archetype mismatch")
+            require(cfg_cli.allow_isa_mismatch is True, "CLI allow_isa_mismatch not persisted")
+            require(cfg_cli.image == "redroid/redroid:15.0.0_64only-latest", f"CLI image mismatch: {cfg_cli.image}")
+
+            # 2. MCP xenoid_instances rejects ARMv9 without allowIsaMismatch, succeeds with allowIsaMismatch=True
+            try:
+                mcp_server._call_instances_project_tool(
+                    project, {"op": "create", "name": "mcp-p9p", "archetype": "pixel-9-pro-a16"}, state_home=state_home
+                )
+            except InstanceError as mexc:
+                require(mexc.code == "archetype_isa_mismatch", f"unexpected MCP error: {mexc.code}")
+            else:
+                raise AssertionError("MCP accepted ARMv9 without allowIsaMismatch")
+
+            res_mcp_ok = mcp_server._call_instances_project_tool(
+                project,
+                {"op": "create", "name": "mcp-p9p", "archetype": "pixel-9-pro-a16", "allowIsaMismatch": True},
+                state_home=state_home,
+            )
+            require(res_mcp_ok.get("ok") is True, f"MCP allowIsaMismatch=True failed: {res_mcp_ok}")
+            _, cfg_mcp, _ = resolve_instance("mcp-p9p", project_root=project, state_home=state_home)
+            require(cfg_mcp.allow_isa_mismatch is True and cfg_mcp.image.endswith("16.0.0_64only-latest"),
+                    "MCP persisted config mismatch")
+
+            # 3. Remote Service rejects ARMv9 without allowIsaMismatch, succeeds with allowIsaMismatch=True
+            svc = remote_service.ServiceApplication(project, state_home=state_home)
+            grant = remote_service.AccessGrant(
+                name="admin-test", scopes=frozenset({"read", "control", "admin"}),
+                instance_bindings={"*": "*"}, created_at=1,
+            )
+            try:
+                svc.create_or_clone_instance(grant, {"name": "svc-p8p", "archetype": "pixel-8-pro-a15"})
+            except remote_service.ServiceError as sexc:
+                require(sexc.code == "archetype_isa_mismatch", f"unexpected remote error: {sexc.code}")
+            else:
+                raise AssertionError("Remote service accepted ARMv9 without allowIsaMismatch")
+
+            res_svc_ok = svc.create_or_clone_instance(
+                grant, {"name": "svc-p8p", "archetype": "pixel-8-pro-a15", "allowIsaMismatch": True}
+            )
+            require(res_svc_ok.get("ok") is True, f"Remote service allowIsaMismatch=True failed: {res_svc_ok}")
+
+
+class io_suppress:
+    def __enter__(self):
+        import io
+        self._orig = sys.stdout
+        sys.stdout = io.StringIO()
+        return self
+
+    def __exit__(self, *exc):
+        sys.stdout = self._orig
+
+
 def main() -> int:
     cases = [
         test_builtin_catalog_and_aliases,
         test_instance_init_and_tac_isolation,
         test_patch_runtime_props_per_archetype,
         test_runtime_image_context_hash_distinct_per_archetype,
+        test_armv9_isa_gating_across_cli_mcp_and_remote,
     ]
     for fn in cases:
         fn()

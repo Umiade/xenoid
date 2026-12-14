@@ -1937,8 +1937,19 @@ class ResearchController:
             "requested_permissions": tuple(sorted(requested_permissions)) if not split_name else (),
         }
 
+    def _runtime_api_level(self) -> int:
+        try:
+            from .archetypes import DEFAULT_ARCHETYPE, load_archetype
+
+            arch_id = getattr(getattr(self, "config", None), "device_archetype", DEFAULT_ARCHETYPE)
+            return load_archetype(arch_id, self.context.project_root).api_level
+        except Exception:
+            return ANDROID_TARGET_API_LEVEL
+
     @staticmethod
-    def _parse_apksigner_api33_signers(stdout: str) -> tuple[str, ...]:
+    def _parse_apksigner_api33_signers(
+        stdout: str, *, target_api_level: int = ANDROID_TARGET_API_LEVEL
+    ) -> tuple[str, ...]:
         verified_line = False
         plain_signers: list[str] = []
         targeted_signers: list[tuple[int, int, str]] = []
@@ -1971,7 +1982,7 @@ class ResearchController:
                 {
                     digest
                     for low, high, digest in targeted_signers
-                    if low <= ANDROID_TARGET_API_LEVEL <= high
+                    if low <= target_api_level <= high
                 }
             )
             return tuple(covering)
@@ -2026,6 +2037,7 @@ class ResearchController:
                 )
             sig_buf.extend(chunk)
 
+        target_api = self._runtime_api_level()
         sig_res = run_bounded(
             [
                 apksigner,
@@ -2033,9 +2045,9 @@ class ResearchController:
                 "--verbose",
                 "--print-certs",
                 "--min-sdk-version",
-                str(ANDROID_TARGET_API_LEVEL),
+                str(target_api),
                 "--max-sdk-version",
-                str(ANDROID_TARGET_API_LEVEL),
+                str(target_api),
                 str(staged_path),
             ],
             cwd=self.context.project_root,
@@ -2048,10 +2060,13 @@ class ResearchController:
         if not sig_res.ok:
             raise ResearchError(
                 "apk_signer_mismatch",
-                "APK signature failed API 33 verification",
+                f"APK signature failed API {target_api} verification",
                 schema=APP_SCHEMA,
             )
-        signers = self._parse_apksigner_api33_signers(sig_buf.decode("utf-8", errors="replace"))
+        signers = self._parse_apksigner_api33_signers(
+            sig_buf.decode("utf-8", errors="replace"),
+            target_api_level=target_api,
+        )
         if not signers:
             raise ResearchError(
                 "apk_signer_mismatch",

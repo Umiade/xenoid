@@ -1,0 +1,649 @@
+{
+  "schema": "dev.xenoid.fingerprint/v1",
+  "archetype": "pixel-8-pro-a15",
+  "template": "pixel-husky-android15",
+  "build": {
+    "brand": "google",
+    "manufacturer": "Google",
+    "model": "Pixel 8 Pro",
+    "device": "husky",
+    "product": "husky",
+    "board": "husky",
+    "platform": "zuma",
+    "hardware": "husky",
+    "soc_manufacturer": "Google",
+    "soc_model": "Tensor G3",
+    "release": "15",
+    "sdk": "35",
+    "id": "BP1A.250305.019",
+    "incremental": "13003188",
+    "description": "husky-user 15 BP1A.250305.019 13003188 release-keys",
+    "fingerprint": "google/husky/husky:15/BP1A.250305.019/13003188:user/release-keys",
+    "bootloader": "ripcurrent-15.1-12878710",
+    "security_patch": "2025-03-05",
+    "first_api_level": "34",
+    "sku": "G1MNW",
+    "tags": "release-keys",
+    "type": "user",
+    "kernel_build_suffix": "ab12946699",
+    "kernel_version_date": "Tue Jan 21 13:39:43 UTC 2025",
+    "kernel_tty": "ttySAC0",
+    "abi": "arm64-v8a",
+    "abilist": "arm64-v8a",
+    "abilist32": "",
+    "abilist64": "arm64-v8a",
+    "bionic_arch": "arm64",
+    "dalvik_isa_arm64": "arm64",
+    "dalvik_isa_arm": "",
+    "sdk_minor": "0"
+  },
+  "kernel": {
+    "release": "6.1.99-android14-11-gd7dac4b14270-ab12946699",
+    "version": "#1 SMP PREEMPT Tue Jan 21 13:39:43 UTC 2025",
+    "tty": "ttySAC0"
+  },
+  "gpu": {
+    "vendor": "ARM",
+    "renderer": "Mali-G715",
+    "glVersion": "OpenGL ES 3.2 v1.r51p0-00eac0.64d995cc8112bb70fce4e1266de69f44",
+    "glVersion31": "OpenGL ES 3.1 v1.r51p0-00eac0.64d995cc8112bb70fce4e1266de69f44",
+    "glslVersion": "OpenGL ES GLSL ES 3.20",
+    "glslVersion31": "OpenGL ES GLSL ES 3.10",
+    "vkDriverName": "Mali-G715",
+    "vkDriverInfo": "v1.r51p0-00eac0.64d995cc8112bb70fce4e1266de69f44",
+    "vkVendorId": "0x13B5",
+    "vkDeviceId": "0xB8A20000",
+    "vkDriverId": "9",
+    "vkDriverVersionMajor": "51",
+    "vkDriverVersionMinor": "0"
+  },
+  "radio": {
+    "imeiTac": "35323834",
+    "bluetoothOui": "34:C7:E9",
+    "lteBands": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      7,
+      8,
+      12,
+      13,
+      14,
+      17,
+      18,
+      19,
+      20,
+      25,
+      26,
+      28,
+      29,
+      30,
+      38,
+      39,
+      40,
+      41,
+      46,
+      48,
+      66,
+      71
+    ]
+  },
+  "display": {
+    "width": 1344,
+    "height": 2992,
+    "densityDpi": 480,
+    "physicalPpi": 489,
+    "defaultRefreshRateHz": 120,
+    "peakRefreshRateHz": 120,
+    "fbName": "exynos-drm",
+    "supportedRefreshRatesHz": [
+      60,
+      120
+    ],
+    "modes": [
+      {
+        "id": 1,
+        "width": 1344,
+        "height": 2992,
+        "refreshRateHz": 60
+      },
+      {
+        "id": 2,
+        "width": 1344,
+        "height": 2992,
+        "refreshRateHz": 120
+      }
+    ]
+  },
+  "input": {
+    "name": "fts_ts",
+    "busType": 28,
+    "vendorId": 1155,
+    "productId": 22336,
+    "version": 256,
+    "x": {
+      "minimum": 0,
+      "maximum": 1343
+    },
+    "y": {
+      "minimum": 0,
+      "maximum": 2991
+    },
+    "pressure": {
+      "minimum": 0,
+      "maximum": 255
+    },
+    "trackingId": {
+      "minimum": 0,
+      "maximum": 31
+    }
+  },
+  "cpu": {
+    "implementer": "0x41",
+    "allowedFeatures": "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm ssbs sb paca pacg dcpodp sve2 sveaes svepmull svebitperm svesha3 svesm4 flagm2 frint svei8mm svebf16 i8mm bti",
+    "cores": [
+      {
+        "processor": 0,
+        "part": "0xd46",
+        "model": "Cortex-A510",
+        "variant": 1,
+        "revision": 1,
+        "capacity": 193,
+        "minimumFrequencyKhz": 324000,
+        "maximumFrequencyKhz": 1704000
+      },
+      {
+        "processor": 1,
+        "part": "0xd46",
+        "model": "Cortex-A510",
+        "variant": 1,
+        "revision": 1,
+        "capacity": 193,
+        "minimumFrequencyKhz": 324000,
+        "maximumFrequencyKhz": 1704000
+      },
+      {
+        "processor": 2,
+        "part": "0xd46",
+        "model": "Cortex-A510",
+        "variant": 1,
+        "revision": 1,
+        "capacity": 193,
+        "minimumFrequencyKhz": 324000,
+        "maximumFrequencyKhz": 1704000
+      },
+      {
+        "processor": 3,
+        "part": "0xd46",
+        "model": "Cortex-A510",
+        "variant": 1,
+        "revision": 1,
+        "capacity": 193,
+        "minimumFrequencyKhz": 324000,
+        "maximumFrequencyKhz": 1704000
+      },
+      {
+        "processor": 4,
+        "part": "0xd4d",
+        "model": "Cortex-A715",
+        "variant": 1,
+        "revision": 0,
+        "capacity": 927,
+        "minimumFrequencyKhz": 402000,
+        "maximumFrequencyKhz": 2367000
+      },
+      {
+        "processor": 5,
+        "part": "0xd4d",
+        "model": "Cortex-A715",
+        "variant": 1,
+        "revision": 0,
+        "capacity": 927,
+        "minimumFrequencyKhz": 402000,
+        "maximumFrequencyKhz": 2367000
+      },
+      {
+        "processor": 6,
+        "part": "0xd4d",
+        "model": "Cortex-A715",
+        "variant": 1,
+        "revision": 0,
+        "capacity": 927,
+        "minimumFrequencyKhz": 402000,
+        "maximumFrequencyKhz": 2367000
+      },
+      {
+        "processor": 7,
+        "part": "0xd4d",
+        "model": "Cortex-A715",
+        "variant": 1,
+        "revision": 0,
+        "capacity": 927,
+        "minimumFrequencyKhz": 402000,
+        "maximumFrequencyKhz": 2367000
+      },
+      {
+        "processor": 8,
+        "part": "0xd4e",
+        "model": "Cortex-X3",
+        "variant": 1,
+        "revision": 0,
+        "capacity": 1024,
+        "minimumFrequencyKhz": 500000,
+        "maximumFrequencyKhz": 2914000
+      }
+    ]
+  },
+  "memory": {
+    "totalBytes": 12884901888,
+    "totalKiB": 12582912,
+    "swapBytes": 0
+  },
+  "storage": {
+    "variant": "128GB",
+    "capacityBytes": 128000000000,
+    "blockDevice": "sda",
+    "mountSource": "/dev/block/platform/13200000.ufs/by-name/userdata",
+    "sectorSizeBytes": 512,
+    "sectorCount": 250000000,
+    "technology": "UFS 3.1",
+    "filesystem": "f2fs",
+    "removable": false,
+    "sparse": true
+  },
+  "battery": {
+    "level": 83,
+    "scale": 100,
+    "voltage": 4100,
+    "temperature": 310,
+    "status": 3,
+    "plugged": 0,
+    "health": 2,
+    "present": 1,
+    "technology": "Li-ion",
+    "capacityMah": 5050,
+    "minimumCapacityMah": 4950,
+    "chargeFullDesignUah": 5050000,
+    "chargeFullUah": 5050000,
+    "chargeCounterUah": 4191500
+  },
+  "sensors": [
+    {
+      "handle": 1,
+      "type": 1,
+      "typeString": "android.sensor.accelerometer",
+      "name": "ICM45631 Accelerometer",
+      "vendor": "TDK InvenSense",
+      "version": 1,
+      "maximumRange": 78.4532,
+      "resolution": 0.00239563,
+      "powerMa": 0.22,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 2,
+      "type": 4,
+      "typeString": "android.sensor.gyroscope",
+      "name": "ICM45631 Gyroscope",
+      "vendor": "TDK InvenSense",
+      "version": 1,
+      "maximumRange": 34.9066,
+      "resolution": 0.00122173,
+      "powerMa": 0.5,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 3,
+      "type": 2,
+      "typeString": "android.sensor.magnetic_field",
+      "name": "MMC56X3X Magnetometer",
+      "vendor": "MEMSIC",
+      "version": 1,
+      "maximumRange": 3000.0,
+      "resolution": 0.1,
+      "powerMa": 0.2,
+      "minimumDelayUs": 10000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 4,
+      "type": 8,
+      "typeString": "android.sensor.proximity",
+      "name": "TMD3719 Proximity",
+      "vendor": "ams AG",
+      "version": 1,
+      "maximumRange": 5.0,
+      "resolution": 1.0,
+      "powerMa": 0.13,
+      "minimumDelayUs": 0,
+      "maximumDelayUs": 0,
+      "flags": 2
+    },
+    {
+      "handle": 5,
+      "type": 5,
+      "typeString": "android.sensor.light",
+      "name": "TMD3719 Light",
+      "vendor": "ams AG",
+      "version": 1,
+      "maximumRange": 12000.0,
+      "resolution": 1.0,
+      "powerMa": 0.13,
+      "minimumDelayUs": 0,
+      "maximumDelayUs": 0,
+      "flags": 2
+    },
+    {
+      "handle": 6,
+      "type": 6,
+      "typeString": "android.sensor.pressure",
+      "name": "ICP20100 Pressure",
+      "vendor": "TDK InvenSense",
+      "version": 1,
+      "maximumRange": 1100.0,
+      "resolution": 0.0002,
+      "powerMa": 0.02,
+      "minimumDelayUs": 50000,
+      "maximumDelayUs": 1000000,
+      "flags": 0
+    },
+    {
+      "handle": 7,
+      "type": 35,
+      "typeString": "android.sensor.accelerometer_uncalibrated",
+      "name": "ICM45631 Accelerometer Uncalibrated",
+      "vendor": "TDK InvenSense",
+      "version": 1,
+      "maximumRange": 78.4532,
+      "resolution": 0.00239563,
+      "powerMa": 0.22,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 8,
+      "type": 16,
+      "typeString": "android.sensor.gyroscope_uncalibrated",
+      "name": "ICM45631 Gyroscope Uncalibrated",
+      "vendor": "TDK InvenSense",
+      "version": 1,
+      "maximumRange": 34.9066,
+      "resolution": 0.00122173,
+      "powerMa": 0.5,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 9,
+      "type": 14,
+      "typeString": "android.sensor.magnetic_field_uncalibrated",
+      "name": "MMC56X3X Magnetometer Uncalibrated",
+      "vendor": "MEMSIC",
+      "version": 1,
+      "maximumRange": 3000.0,
+      "resolution": 0.1,
+      "powerMa": 0.2,
+      "minimumDelayUs": 10000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 10,
+      "type": 19,
+      "typeString": "android.sensor.step_counter",
+      "name": "CHRE Step Counter",
+      "vendor": "Google LLC",
+      "version": 1,
+      "maximumRange": 1.0,
+      "resolution": 1.0,
+      "powerMa": 0.0,
+      "minimumDelayUs": 0,
+      "maximumDelayUs": 0,
+      "flags": 2
+    },
+    {
+      "handle": 11,
+      "type": 18,
+      "typeString": "android.sensor.step_detector",
+      "name": "CHRE Step Detector",
+      "vendor": "Google LLC",
+      "version": 1,
+      "maximumRange": 1.0,
+      "resolution": 1.0,
+      "powerMa": 0.0,
+      "minimumDelayUs": 0,
+      "maximumDelayUs": 0,
+      "flags": 6
+    },
+    {
+      "handle": 13,
+      "type": 15,
+      "typeString": "android.sensor.game_rotation_vector",
+      "name": "CHRE Game Rotation Vector",
+      "vendor": "Google LLC",
+      "version": 1,
+      "maximumRange": 1.0,
+      "resolution": 1.0,
+      "powerMa": 0.0,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 14,
+      "type": 20,
+      "typeString": "android.sensor.geomagnetic_rotation_vector",
+      "name": "CHRE Geomagnetic Rotation Vector",
+      "vendor": "Google LLC",
+      "version": 1,
+      "maximumRange": 1.0,
+      "resolution": 1.0,
+      "powerMa": 0.0,
+      "minimumDelayUs": 10000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 15,
+      "type": 9,
+      "typeString": "android.sensor.gravity",
+      "name": "CHRE Gravity",
+      "vendor": "Google LLC",
+      "version": 1,
+      "maximumRange": 9.80665,
+      "resolution": 0.001,
+      "powerMa": 0.0,
+      "minimumDelayUs": 10000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 16,
+      "type": 10,
+      "typeString": "android.sensor.linear_acceleration",
+      "name": "CHRE Linear Acceleration",
+      "vendor": "Google LLC",
+      "version": 1,
+      "maximumRange": 78.4532,
+      "resolution": 0.00239563,
+      "powerMa": 0.0,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 17,
+      "type": 11,
+      "typeString": "android.sensor.rotation_vector",
+      "name": "CHRE Rotation Vector",
+      "vendor": "Google LLC",
+      "version": 1,
+      "maximumRange": 1.0,
+      "resolution": 1.0,
+      "powerMa": 0.0,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 18,
+      "type": 3,
+      "typeString": "android.sensor.orientation",
+      "name": "CHRE Orientation",
+      "vendor": "Google LLC",
+      "version": 1,
+      "maximumRange": 360.0,
+      "resolution": 0.01,
+      "powerMa": 0.0,
+      "minimumDelayUs": 10000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 19,
+      "type": 65545,
+      "typeString": "com.google.sensor.rear_light",
+      "name": "VD6282 Rear Light Sensor",
+      "vendor": "STMicroelectronics",
+      "version": 1,
+      "maximumRange": 65535.0,
+      "resolution": 1.0,
+      "powerMa": 0.13,
+      "minimumDelayUs": 0,
+      "maximumDelayUs": 0,
+      "flags": 2
+    }
+  ],
+  "cameras": [
+    {
+      "id": "0",
+      "facing": "back",
+      "sensorPixelArray": {
+        "width": 4080,
+        "height": 3072
+      },
+      "sensorPhysicalSizeMm": {
+        "width": 9.792,
+        "height": 7.3728
+      },
+      "focalLengthMm": 6.81,
+      "aperture": 1.85,
+      "flashAvailable": true,
+      "oisAvailable": false,
+      "physicalCameraIds": [],
+      "outputSizes": [
+        {
+          "width": 4080,
+          "height": 3072
+        },
+        {
+          "width": 3840,
+          "height": 2160
+        },
+        {
+          "width": 1920,
+          "height": 1080
+        },
+        {
+          "width": 1280,
+          "height": 720
+        },
+        {
+          "width": 640,
+          "height": 480
+        },
+        {
+          "width": 320,
+          "height": 240
+        }
+      ]
+    },
+    {
+      "id": "1",
+      "facing": "front",
+      "sensorPixelArray": {
+        "width": 3840,
+        "height": 2880
+      },
+      "sensorPhysicalSizeMm": {
+        "width": 4.6848,
+        "height": 3.5136
+      },
+      "focalLengthMm": 2.79,
+      "aperture": 2.2,
+      "flashAvailable": false,
+      "oisAvailable": false,
+      "physicalCameraIds": [],
+      "outputSizes": [
+        {
+          "width": 3840,
+          "height": 2880
+        },
+        {
+          "width": 1920,
+          "height": 1080
+        },
+        {
+          "width": 1280,
+          "height": 720
+        },
+        {
+          "width": 640,
+          "height": 480
+        },
+        {
+          "width": 320,
+          "height": 240
+        }
+      ]
+    }
+  ],
+  "thermal": {
+    "zone0": {
+      "type": "skin",
+      "temp": 31800
+    },
+    "zone1": {
+      "type": "battery",
+      "temp": 30800
+    },
+    "zone2": {
+      "type": "cpu-0",
+      "temp": 35500
+    },
+    "zone3": {
+      "type": "cpu-1",
+      "temp": 35000
+    },
+    "zone4": {
+      "type": "gpu",
+      "temp": 33500
+    }
+  },
+  "ids": {
+    "android_id": "REGENERATE",
+    "boot_id": "REGENERATE",
+    "serial": "REGENERATE",
+    "imei": "REGENERATE",
+    "imeisv": "REGENERATE"
+  },
+  "usb": {
+    "manufacturer": "Google",
+    "product": "Pixel 8 Pro",
+    "vendor_id": "0x18d1",
+    "product_id": "0x4ee7",
+    "serial": "REGENERATE"
+  },
+  "baseImage": "redroid/redroid:15.0.0_64only-latest",
+  "socFamily": "google_gs",
+  "isaLevel": "armv9"
+}

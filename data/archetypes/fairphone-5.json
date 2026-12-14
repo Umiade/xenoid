@@ -1,0 +1,603 @@
+{
+  "schema": "dev.xenoid.fingerprint/v1",
+  "archetype": "fairphone-5",
+  "template": "fairphone-fp5-android15",
+  "baseImage": "redroid/redroid:15.0.0_64only-latest",
+  "socFamily": "qcom_sm",
+  "isaLevel": "armv8.2",
+  "build": {
+    "brand": "Fairphone",
+    "manufacturer": "Fairphone",
+    "model": "FP5",
+    "device": "FP5",
+    "product": "FP5",
+    "board": "FP5",
+    "platform": "lahaina",
+    "hardware": "qcom",
+    "soc_manufacturer": "QTI",
+    "soc_model": "QCM6490",
+    "release": "15",
+    "sdk": "35",
+    "sdk_minor": "0",
+    "id": "AQ3A.240912.001",
+    "incremental": "VT32",
+    "description": "FP5-user 15 AQ3A.240912.001 VT32 release-keys",
+    "fingerprint": "Fairphone/FP5/FP5:15/AQ3A.240912.001/VT32:user/release-keys",
+    "bootloader": "FP5.VT32",
+    "security_patch": "2026-09-05",
+    "first_api_level": "33",
+    "sku": "FP5",
+    "tags": "release-keys",
+    "type": "user",
+    "kernel_build_suffix": "g4ddb22d91965",
+    "kernel_version_date": "Mon Aug 31 12:00:00 UTC 2026",
+    "kernel_tty": "ttyMSM0",
+    "abi": "arm64-v8a",
+    "abilist": "arm64-v8a",
+    "abilist32": "",
+    "abilist64": "arm64-v8a",
+    "bionic_arch": "arm64",
+    "dalvik_isa_arm64": "arm64",
+    "dalvik_isa_arm": ""
+  },
+  "kernel": {
+    "release": "5.4.289-qgki-g4ddb22d91965",
+    "version": "#1 SMP PREEMPT Mon Aug 31 12:00:00 UTC 2026",
+    "tty": "ttyMSM0"
+  },
+  "gpu": {
+    "vendor": "Qualcomm",
+    "renderer": "Adreno (TM) 643",
+    "glVersion": "OpenGL ES 3.2 V@0530.55 (GIT@923a446bf8, I23d7d7df15, 1725536844) (Date:09/05/24)",
+    "glVersion31": "OpenGL ES 3.1 V@0530.55 (GIT@923a446bf8, I23d7d7df15, 1725536844) (Date:09/05/24)",
+    "glslVersion": "OpenGL ES GLSL ES 3.20",
+    "glslVersion31": "OpenGL ES GLSL ES 3.10",
+    "vkDriverName": "Qualcomm Technologies Inc. Adreno Vulkan Driver",
+    "vkDriverInfo": "Driver Build: 923a446bf8, I23d7d7df15, 1725536844; Date: 09/05/24; Compiler Version: EV031.35.01.12",
+    "vkVendorId": "0x5143",
+    "vkDeviceId": "0x06030500",
+    "vkDriverId": "8",
+    "vkDriverVersionMajor": "512",
+    "vkDriverVersionMinor": "530"
+  },
+  "radio": {
+    "imeiTac": "35521450",
+    "bluetoothOui": "84:CF:BF",
+    "lteBands": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      7,
+      8,
+      12,
+      19,
+      20,
+      28,
+      32,
+      38,
+      40,
+      41,
+      42,
+      48,
+      66,
+      71
+    ]
+  },
+  "display": {
+    "width": 1224,
+    "height": 2700,
+    "densityDpi": 480,
+    "physicalPpi": 458,
+    "defaultRefreshRateHz": 90,
+    "peakRefreshRateHz": 90,
+    "fbName": "msm_drm",
+    "supportedRefreshRatesHz": [
+      60,
+      90
+    ],
+    "modes": [
+      {
+        "id": 1,
+        "width": 1224,
+        "height": 2700,
+        "refreshRateHz": 60
+      },
+      {
+        "id": 2,
+        "width": 1224,
+        "height": 2700,
+        "refreshRateHz": 90
+      }
+    ]
+  },
+  "input": {
+    "name": "goodix_ts",
+    "busType": 24,
+    "vendorId": 1046,
+    "productId": 29200,
+    "version": 256,
+    "x": {
+      "minimum": 0,
+      "maximum": 1223
+    },
+    "y": {
+      "minimum": 0,
+      "maximum": 2699
+    },
+    "pressure": {
+      "minimum": 0,
+      "maximum": 255
+    },
+    "trackingId": {
+      "minimum": 0,
+      "maximum": 31
+    }
+  },
+  "cpu": {
+    "implementer": "0x41",
+    "allowedFeatures": "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp",
+    "cores": [
+      {
+        "processor": 0,
+        "part": "0xd05",
+        "model": "Cortex-A55",
+        "variant": 2,
+        "revision": 0,
+        "capacity": 298,
+        "minimumFrequencyKhz": 300000,
+        "maximumFrequencyKhz": 1958400
+      },
+      {
+        "processor": 1,
+        "part": "0xd05",
+        "model": "Cortex-A55",
+        "variant": 2,
+        "revision": 0,
+        "capacity": 298,
+        "minimumFrequencyKhz": 300000,
+        "maximumFrequencyKhz": 1958400
+      },
+      {
+        "processor": 2,
+        "part": "0xd05",
+        "model": "Cortex-A55",
+        "variant": 2,
+        "revision": 0,
+        "capacity": 298,
+        "minimumFrequencyKhz": 300000,
+        "maximumFrequencyKhz": 1958400
+      },
+      {
+        "processor": 3,
+        "part": "0xd05",
+        "model": "Cortex-A55",
+        "variant": 2,
+        "revision": 0,
+        "capacity": 298,
+        "minimumFrequencyKhz": 300000,
+        "maximumFrequencyKhz": 1958400
+      },
+      {
+        "processor": 4,
+        "part": "0xd41",
+        "model": "Cortex-A78",
+        "variant": 1,
+        "revision": 1,
+        "capacity": 886,
+        "minimumFrequencyKhz": 691200,
+        "maximumFrequencyKhz": 2400000
+      },
+      {
+        "processor": 5,
+        "part": "0xd41",
+        "model": "Cortex-A78",
+        "variant": 1,
+        "revision": 1,
+        "capacity": 886,
+        "minimumFrequencyKhz": 691200,
+        "maximumFrequencyKhz": 2400000
+      },
+      {
+        "processor": 6,
+        "part": "0xd41",
+        "model": "Cortex-A78",
+        "variant": 1,
+        "revision": 1,
+        "capacity": 886,
+        "minimumFrequencyKhz": 691200,
+        "maximumFrequencyKhz": 2400000
+      },
+      {
+        "processor": 7,
+        "part": "0xd41",
+        "model": "Cortex-A78",
+        "variant": 1,
+        "revision": 1,
+        "capacity": 1024,
+        "minimumFrequencyKhz": 806400,
+        "maximumFrequencyKhz": 2707200
+      }
+    ]
+  },
+  "memory": {
+    "totalBytes": 8589934592,
+    "totalKiB": 8388608,
+    "swapBytes": 0
+  },
+  "storage": {
+    "variant": "256GB",
+    "capacityBytes": 256000000000,
+    "blockDevice": "sda",
+    "mountSource": "/dev/block/platform/soc/1d84000.ufshc/by-name/userdata",
+    "sectorSizeBytes": 512,
+    "sectorCount": 500000000,
+    "technology": "UFS 2.2",
+    "filesystem": "f2fs",
+    "removable": false,
+    "sparse": true
+  },
+  "battery": {
+    "level": 80,
+    "scale": 100,
+    "voltage": 4090,
+    "temperature": 308,
+    "status": 3,
+    "plugged": 0,
+    "health": 2,
+    "present": 1,
+    "technology": "Li-ion",
+    "capacityMah": 4200,
+    "minimumCapacityMah": 4090,
+    "chargeFullDesignUah": 4200000,
+    "chargeFullUah": 4200000,
+    "chargeCounterUah": 3360000
+  },
+  "sensors": [
+    {
+      "handle": 1,
+      "type": 1,
+      "typeString": "android.sensor.accelerometer",
+      "name": "icm4x6xx Accelerometer",
+      "vendor": "TDK-InvenSense",
+      "version": 1,
+      "maximumRange": 78.4532,
+      "resolution": 0.00239563,
+      "powerMa": 0.25,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 2,
+      "type": 4,
+      "typeString": "android.sensor.gyroscope",
+      "name": "icm4x6xx Gyroscope",
+      "vendor": "TDK-InvenSense",
+      "version": 1,
+      "maximumRange": 34.9066,
+      "resolution": 0.00122173,
+      "powerMa": 0.55,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 3,
+      "type": 2,
+      "typeString": "android.sensor.magnetic_field",
+      "name": "mmc56x3x Magnetometer",
+      "vendor": "MEMSIC",
+      "version": 1,
+      "maximumRange": 3000.0,
+      "resolution": 0.1,
+      "powerMa": 0.2,
+      "minimumDelayUs": 10000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 4,
+      "type": 8,
+      "typeString": "android.sensor.proximity",
+      "name": "stk3a6x Proximity Sensor",
+      "vendor": "Sensortek",
+      "version": 1,
+      "maximumRange": 5.0,
+      "resolution": 1.0,
+      "powerMa": 0.13,
+      "minimumDelayUs": 0,
+      "maximumDelayUs": 0,
+      "flags": 2
+    },
+    {
+      "handle": 5,
+      "type": 5,
+      "typeString": "android.sensor.light",
+      "name": "stk3a6x Ambient Light Sensor",
+      "vendor": "Sensortek",
+      "version": 1,
+      "maximumRange": 12000.0,
+      "resolution": 1.0,
+      "powerMa": 0.13,
+      "minimumDelayUs": 0,
+      "maximumDelayUs": 0,
+      "flags": 2
+    },
+    {
+      "handle": 7,
+      "type": 35,
+      "typeString": "android.sensor.accelerometer_uncalibrated",
+      "name": "icm4x6xx Accelerometer Uncalibrated",
+      "vendor": "TDK-InvenSense",
+      "version": 1,
+      "maximumRange": 78.4532,
+      "resolution": 0.00239563,
+      "powerMa": 0.25,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 8,
+      "type": 16,
+      "typeString": "android.sensor.gyroscope_uncalibrated",
+      "name": "icm4x6xx Gyroscope Uncalibrated",
+      "vendor": "TDK-InvenSense",
+      "version": 1,
+      "maximumRange": 34.9066,
+      "resolution": 0.00122173,
+      "powerMa": 0.55,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 9,
+      "type": 14,
+      "typeString": "android.sensor.magnetic_field_uncalibrated",
+      "name": "mmc56x3x Magnetometer Uncalibrated",
+      "vendor": "MEMSIC",
+      "version": 1,
+      "maximumRange": 3000.0,
+      "resolution": 0.1,
+      "powerMa": 0.2,
+      "minimumDelayUs": 10000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 10,
+      "type": 19,
+      "typeString": "android.sensor.step_counter",
+      "name": "Step Counter",
+      "vendor": "QTI",
+      "version": 1,
+      "maximumRange": 1.0,
+      "resolution": 1.0,
+      "powerMa": 0.0,
+      "minimumDelayUs": 0,
+      "maximumDelayUs": 0,
+      "flags": 2
+    },
+    {
+      "handle": 11,
+      "type": 18,
+      "typeString": "android.sensor.step_detector",
+      "name": "Step Detector",
+      "vendor": "QTI",
+      "version": 1,
+      "maximumRange": 1.0,
+      "resolution": 1.0,
+      "powerMa": 0.0,
+      "minimumDelayUs": 0,
+      "maximumDelayUs": 0,
+      "flags": 6
+    },
+    {
+      "handle": 13,
+      "type": 15,
+      "typeString": "android.sensor.game_rotation_vector",
+      "name": "Game Rotation Vector",
+      "vendor": "QTI",
+      "version": 1,
+      "maximumRange": 1.0,
+      "resolution": 1.0,
+      "powerMa": 0.0,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 14,
+      "type": 20,
+      "typeString": "android.sensor.geomagnetic_rotation_vector",
+      "name": "Geomagnetic Rotation Vector",
+      "vendor": "QTI",
+      "version": 1,
+      "maximumRange": 1.0,
+      "resolution": 1.0,
+      "powerMa": 0.0,
+      "minimumDelayUs": 10000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 15,
+      "type": 9,
+      "typeString": "android.sensor.gravity",
+      "name": "Gravity",
+      "vendor": "QTI",
+      "version": 1,
+      "maximumRange": 9.80665,
+      "resolution": 0.001,
+      "powerMa": 0.0,
+      "minimumDelayUs": 10000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 16,
+      "type": 10,
+      "typeString": "android.sensor.linear_acceleration",
+      "name": "Linear Acceleration",
+      "vendor": "QTI",
+      "version": 1,
+      "maximumRange": 78.4532,
+      "resolution": 0.00239563,
+      "powerMa": 0.0,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 17,
+      "type": 11,
+      "typeString": "android.sensor.rotation_vector",
+      "name": "Rotation Vector",
+      "vendor": "QTI",
+      "version": 1,
+      "maximumRange": 1.0,
+      "resolution": 1.0,
+      "powerMa": 0.0,
+      "minimumDelayUs": 5000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    },
+    {
+      "handle": 18,
+      "type": 3,
+      "typeString": "android.sensor.orientation",
+      "name": "Orientation",
+      "vendor": "QTI",
+      "version": 1,
+      "maximumRange": 360.0,
+      "resolution": 0.01,
+      "powerMa": 0.0,
+      "minimumDelayUs": 10000,
+      "maximumDelayUs": 200000,
+      "flags": 0
+    }
+  ],
+  "cameras": [
+    {
+      "id": "0",
+      "facing": "back",
+      "sensorPixelArray": {
+        "width": 4096,
+        "height": 3072
+      },
+      "sensorPhysicalSizeMm": {
+        "width": 8.8,
+        "height": 6.6
+      },
+      "focalLengthMm": 6.46,
+      "aperture": 1.88,
+      "flashAvailable": true,
+      "oisAvailable": true,
+      "physicalCameraIds": [],
+      "outputSizes": [
+        {
+          "width": 4096,
+          "height": 3072
+        },
+        {
+          "width": 3840,
+          "height": 2160
+        },
+        {
+          "width": 1920,
+          "height": 1080
+        },
+        {
+          "width": 1280,
+          "height": 720
+        },
+        {
+          "width": 640,
+          "height": 480
+        },
+        {
+          "width": 320,
+          "height": 240
+        }
+      ]
+    },
+    {
+      "id": "1",
+      "facing": "front",
+      "sensorPixelArray": {
+        "width": 3840,
+        "height": 2880
+      },
+      "sensorPhysicalSizeMm": {
+        "width": 5.22,
+        "height": 3.93
+      },
+      "focalLengthMm": 3.55,
+      "aperture": 2.45,
+      "flashAvailable": false,
+      "oisAvailable": false,
+      "physicalCameraIds": [],
+      "outputSizes": [
+        {
+          "width": 3840,
+          "height": 2880
+        },
+        {
+          "width": 1920,
+          "height": 1080
+        },
+        {
+          "width": 1280,
+          "height": 720
+        },
+        {
+          "width": 640,
+          "height": 480
+        },
+        {
+          "width": 320,
+          "height": 240
+        }
+      ]
+    }
+  ],
+  "thermal": {
+    "zone0": {
+      "type": "skin",
+      "temp": 31200
+    },
+    "zone1": {
+      "type": "battery",
+      "temp": 30200
+    },
+    "zone2": {
+      "type": "cpu-0",
+      "temp": 34800
+    },
+    "zone3": {
+      "type": "cpu-1",
+      "temp": 34300
+    },
+    "zone4": {
+      "type": "gpu",
+      "temp": 32800
+    }
+  },
+  "ids": {
+    "android_id": "REGENERATE",
+    "boot_id": "REGENERATE",
+    "serial": "REGENERATE",
+    "imei": "REGENERATE",
+    "imeisv": "REGENERATE"
+  },
+  "usb": {
+    "manufacturer": "Fairphone",
+    "product": "FP5",
+    "vendor_id": "0x18d1",
+    "product_id": "0x4ee7",
+    "serial": "REGENERATE"
+  }
+}

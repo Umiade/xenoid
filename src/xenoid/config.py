@@ -45,6 +45,7 @@ _INIT_RUNTIME_OVERRIDE_FIELDS = frozenset(RUNTIME_RESOURCE_FIELDS) | {
     "google_services_provider",
     "google_services_release",
     "device_archetype",
+    "allow_isa_mismatch",
 }
 INSTANCE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 RESOURCE_TAG_RE = re.compile(r"^[0-9a-f]{12}$")
@@ -385,6 +386,7 @@ class XenoidConfig:
     google_services_provider: str = DEFAULT_GOOGLE_SERVICES_PROVIDER
     google_services_release: str = DEFAULT_GOOGLE_SERVICES_RELEASE
     device_archetype: str = "pixel-6-pro"
+    allow_isa_mismatch: bool = False
     network_dns_servers: list[str] = field(
         default_factory=lambda: ["1.1.1.1", "8.8.8.8"]
     )
@@ -441,6 +443,8 @@ def _validate_config(cfg: XenoidConfig) -> None:
         cfg.device_archetype in ARCHETYPE_ALIASES or ARCHETYPE_ID_RE.fullmatch(cfg.device_archetype)
     ):
         raise InstanceError("archetype_invalid", "invalid device_archetype")
+    if type(cfg.allow_isa_mismatch) is not bool:
+        raise InstanceError("config_invalid", "allow_isa_mismatch must be boolean")
     if type(cfg.android_adb_port) is not int or not 1024 <= cfg.android_adb_port <= 65535:
         raise InstanceError("resource_conflict", "invalid Android ADB port")
     if cfg.gpu_mode not in ("auto", "drm", "guest"):

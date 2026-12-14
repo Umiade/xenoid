@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
 from . import __version__
-from .archetypes import ArchetypeError, DEFAULT_ARCHETYPE, list_archetypes, load_archetype
+from .archetypes import ArchetypeError, DEFAULT_ARCHETYPE, host_isa_compatible, list_archetypes, load_archetype
 from .backend import RuntimeManager
 from .cellular import CellularError
 from .cli import (
@@ -238,7 +238,8 @@ def tools() -> list[dict[str, Any]]:
                 "op": {"type": "string", "enum": ["list", "create", "clone", "delete"]},
                 "name": {"type": "string", "description": "Target instance name for create/clone/delete"},
                 "source": {"type": "string", "description": "Source instance name for clone"},
-                "archetype": {"type": "string", "description": "Device archetype (pixel-6-pro, pixel-6, pixel-7, pixel-7-pro)"},
+                "archetype": {"type": "string", "description": "Device archetype ID (call xenoid_device op='archetypes' to list A13/A15/A16 options)"},
+                "allowIsaMismatch": {"type": "boolean", "description": "Allow ARMv9 archetypes on non-SVE2 hosts (reduces ISA stealth)"},
                 "snapshot": {"type": "string", "description": "Optional source snapshot name for clone"},
                 "country": {"type": "string", "description": "Optional ISO country code (e.g. US, GB, JP) to stage before first boot"},
                 "noGoogleServices": {"type": "boolean"},
@@ -690,7 +691,17 @@ def _call_instances_project_tool(
                 arch = load_archetype(_require_str(args, "archetype"), project_root)
             except ArchetypeError as exc:
                 raise InstanceError(exc.code, str(exc)) from exc
+            allow_isa = _opt_bool(args, "allowIsaMismatch", False)
+            if not host_isa_compatible(arch) and not allow_isa:
+                raise InstanceError(
+                    "archetype_isa_mismatch",
+                    f"archetype '{arch.archetype_id}' requires ARMv9 SVE2 (not supported on this host); "
+                    "pass allowIsaMismatch=true for non-stealth compatibility mode",
+                )
             overrides["device_archetype"] = arch.archetype_id
+            if allow_isa:
+                overrides["allow_isa_mismatch"] = True
+            overrides.setdefault("image", arch.base_image)
             overrides.setdefault("display_refresh_hz", arch.display_refresh_hz)
         if _opt_bool(args, "noGoogleServices", False):
             overrides["google_services_provider"] = PROVIDER_NONE

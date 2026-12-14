@@ -7,11 +7,20 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Optional
 
+import platform as _platform
+
 DEFAULT_ARCHETYPE = "pixel-6-pro"
 ARCHETYPE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
 _TAC_RE = re.compile(r"^[0-9]{8}$")
 _OUI_RE = re.compile(r"^[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}$")
 _KERNEL_TEXT_RE = re.compile(r"^[A-Za-z0-9._+#:(),/@ -]{1,64}$")
+
+DEFAULT_BASE_IMAGES_BY_API: dict[int, str] = {
+    33: "redroid/redroid:13.0.0_64only-latest",
+    34: "redroid/redroid:14.0.0_64only-latest",
+    35: "redroid/redroid:15.0.0_64only-latest",
+    36: "redroid/redroid:16.0.0_64only-latest",
+}
 
 ARCHETYPE_ALIASES: dict[str, str] = {
     "pixel-6-pro": "pixel-6-pro",
@@ -22,6 +31,21 @@ ARCHETYPE_ALIASES: dict[str, str] = {
     "panther": "pixel-7",
     "pixel-7-pro": "pixel-7-pro",
     "cheetah": "pixel-7-pro",
+    "pixel-6-pro-a15": "pixel-6-pro-a15",
+    "pixel-7-a15": "pixel-7-a15",
+    "pixel-7-pro-a15": "pixel-7-pro-a15",
+    "pixel-6-pro-a16": "pixel-6-pro-a16",
+    "pixel-7-pro-a16": "pixel-7-pro-a16",
+    "nothing-phone-1": "nothing-phone-1",
+    "spacewar": "nothing-phone-1",
+    "fairphone-5": "fairphone-5",
+    "fp5": "fairphone-5",
+    "xperia-10-vi": "xperia-10-vi",
+    "pdx246": "xperia-10-vi",
+    "pixel-8-pro-a15": "pixel-8-pro-a15",
+    "husky": "pixel-8-pro-a15",
+    "pixel-9-pro-a16": "pixel-9-pro-a16",
+    "caiman": "pixel-9-pro-a16",
 }
 
 BUILTIN_ARCHETYPE_IDS = (
@@ -29,6 +53,16 @@ BUILTIN_ARCHETYPE_IDS = (
     "pixel-6",
     "pixel-7",
     "pixel-7-pro",
+    "pixel-6-pro-a15",
+    "pixel-7-a15",
+    "pixel-7-pro-a15",
+    "pixel-6-pro-a16",
+    "pixel-7-pro-a16",
+    "nothing-phone-1",
+    "fairphone-5",
+    "xperia-10-vi",
+    "pixel-8-pro-a15",
+    "pixel-9-pro-a16",
 )
 
 
@@ -66,14 +100,25 @@ class DeviceArchetype:
     display_refresh_hz: int
     memory_gib: int
     first_api_level: int
+    android_release: str = "13"
+    api_level: int = 33
+    base_image: str = "redroid/redroid:13.0.0_64only-latest"
+    soc_family: str = "google_gs"
+    isa_level: str = "armv8.2"
 
     def summary(self) -> dict[str, Any]:
         return {
             "id": self.archetype_id,
             "codename": self.device,
             "model": self.model,
+            "androidRelease": self.android_release,
+            "apiLevel": self.api_level,
+            "baseImage": self.base_image,
             "hardware": self.hardware,
             "platform": self.platform,
+            "socFamily": self.soc_family,
+            "isaLevel": self.isa_level,
+            "hostCompatible": host_isa_compatible(self),
             "sku": self.sku,
             "soc": self.soc_model,
             "gpu": self.gpu_renderer,
@@ -85,6 +130,32 @@ class DeviceArchetype:
             "kernelRelease": self.kernel_release,
             "fingerprint": self.profile["build"]["fingerprint"],
         }
+
+
+def host_supports_sve2() -> bool:
+    """Detect whether the current host exposes ARMv9 SVE2 to Linux ARM64 guests.
+
+    Apple Silicon (M1-M4) does not implement SVE/SVE2 in Linux Virtualization.framework
+    guests, so Darwin hosts always return False. On Linux ARM64 hosts, inspect
+    /proc/cpuinfo Features for sve2.
+    """
+    if _platform.system() != "Linux":
+        return False
+    try:
+        text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        if line.startswith("Features"):
+            tokens = set(line.split(":", 1)[-1].split())
+            return "sve2" in tokens
+    return False
+
+
+def host_isa_compatible(archetype: DeviceArchetype) -> bool:
+    if archetype.isa_level != "armv9":
+        return True
+    return host_supports_sve2()
 
 
 def normalize_archetype_id(name: Optional[str]) -> str:
@@ -171,6 +242,20 @@ def load_archetype(name: Optional[str], project_root: Path) -> DeviceArchetype:
     radio = doc.get("radio") or {}
     display = doc["display"]
     memory = doc["memory"]
+    android_release = str(build.get("release") or "13")
+    api_level = int(build.get("sdk") or 33)
+    base_image = str(
+        doc.get("baseImage")
+        or DEFAULT_BASE_IMAGES_BY_API.get(api_level, "redroid/redroid:13.0.0_64only-latest")
+    )
+    plat_lower = str(build["platform"]).lower()
+    default_soc_family = (
+        "qcom_sm"
+        if plat_lower.startswith(("sm", "qcm", "sdm", "lahaina", "taro", "kalama", "parrot", "holi", "blair"))
+        else "google_gs"
+    )
+    soc_family = str(doc.get("socFamily") or default_soc_family)
+    isa_level = str(doc.get("isaLevel") or "armv8.2")
     return DeviceArchetype(
         archetype_id=archetype_id,
         path=path,
@@ -193,6 +278,11 @@ def load_archetype(name: Optional[str], project_root: Path) -> DeviceArchetype:
         display_refresh_hz=int(display["defaultRefreshRateHz"]),
         memory_gib=max(1, round(int(memory["totalBytes"]) / (1024 ** 3))),
         first_api_level=int(build["first_api_level"]),
+        android_release=android_release,
+        api_level=api_level,
+        base_image=base_image,
+        soc_family=soc_family,
+        isa_level=isa_level,
     )
 
 
