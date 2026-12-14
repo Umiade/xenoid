@@ -9223,7 +9223,7 @@ cat >/dev/null
         public: list[dict[str, Any]] = []
         for name in _CONVERGENCE_ARTIFACT_TARGETS:
             target = TARGETS[name]
-            record_path = cache / "v1" / f"{name}.json"
+            record_path = builder._record_root / f"{name}.json"
             try:
                 info = record_path.lstat()
                 if (
@@ -9270,7 +9270,7 @@ cat >/dev/null
                         or re.fullmatch(r"0[0-7]{3}", mode_value) is None
                     ):
                         raise ValueError
-                    object_path = cache / "objects" / "sha256" / digest
+                    object_path = builder._object_root / digest
                     object_info = object_path.lstat()
                     if (
                         not stat.S_ISREG(object_info.st_mode)
