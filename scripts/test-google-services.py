@@ -1905,8 +1905,37 @@ def test_multi_api_and_non_raven_microg_support() -> None:
         )
 
 
+def test_container_effective_image_identity_uses_preobserved_desired() -> None:
+    """Version-bump / daemon-only upgrades reuse a boot-compatible image without
+    building a new image record for the bumped inputSha256; passing desired_runtime
+    must resolve exact identity instead of failing with runtime_image_required."""
+    from xenoid.backend import RuntimeManager
+
+    manager = object.__new__(RuntimeManager)
+
+    def _fail_selected():
+        raise InstanceError("runtime_image_required", "no image for bumped input")
+
+    manager.selected_runtime_image = _fail_selected  # type: ignore[method-assign]
+    desired = {
+        "imageId": "sha256:" + "a" * 64,
+        "inputSha256": "1" * 64,
+        "bootInputSha256": "2" * 64,
+    }
+    container = {"Image": desired["imageId"]}
+    identity = manager._container_effective_image_identity(
+        container,
+        desired_runtime=desired,
+    )
+    assert identity["ok"] is True, identity
+    assert identity["match"] == "exact", identity
+    assert identity["containerInputSha256"] == desired["inputSha256"], identity
+    assert identity["containerBootInputSha256"] == desired["bootInputSha256"], identity
+
+
 def main() -> int:
     test_registry_and_metadata()
+    test_container_effective_image_identity_uses_preobserved_desired()
     test_multi_api_and_non_raven_microg_support()
     test_config_pairs_and_retired_resolution()
     test_initialize_defaults_and_explicit_disable()

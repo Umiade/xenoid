@@ -3156,15 +3156,20 @@ cat >/dev/null
     def _container_effective_image_identity(
         self,
         container: Mapping[str, Any],
+        *,
+        desired_runtime: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
-        try:
-            desired = self.selected_runtime_image()
-        except (GoogleServicesError, InstanceError, OSError, RuntimeError, ValueError) as exc:
-            return {
-                "ok": False,
-                "error": getattr(exc, "code", "runtime_image_record_invalid"),
-                "message": str(exc),
-            }
+        if isinstance(desired_runtime, Mapping) and desired_runtime.get("imageId"):
+            desired = dict(desired_runtime)
+        else:
+            try:
+                desired = self.selected_runtime_image()
+            except (GoogleServicesError, InstanceError, OSError, RuntimeError, ValueError) as exc:
+                return {
+                    "ok": False,
+                    "error": getattr(exc, "code", "runtime_image_record_invalid"),
+                    "message": str(exc),
+                }
         desired_id = str(desired.get("imageId") or "")
         container_id = str(container.get("Image") or "")
         result: dict[str, Any] = {
@@ -3181,7 +3186,14 @@ cat >/dev/null
             result["error"] = "runtime_image_record_invalid"
             return result
         if container_id == desired_id:
-            result.update({"ok": True, "match": "exact"})
+            result.update(
+                {
+                    "ok": True,
+                    "match": "exact",
+                    "containerInputSha256": desired.get("inputSha256"),
+                    "containerBootInputSha256": desired.get("bootInputSha256"),
+                }
+            )
             return result
         current_image, inspect = self._inspect_docker_object("image", container_id)
         config = (
@@ -8977,7 +8989,10 @@ cat >/dev/null
             }
         else:
             container_identity = (
-                self._container_effective_image_identity(container)
+                self._container_effective_image_identity(
+                    container,
+                    desired_runtime=desired_runtime,
+                )
                 if owned_container and isinstance(container, dict)
                 else {"ok": False, "match": "absent"}
             )
