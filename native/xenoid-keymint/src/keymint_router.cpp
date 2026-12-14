@@ -12,6 +12,9 @@
 #include <aidl/android/hardware/security/keymint/BnKeyMintOperation.h>
 #include <android/binder_ibinder.h>  // AIBinder_getCallingUid
 
+#include <sys/system_properties.h>
+
+#include <array>
 #include <ctime>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +25,7 @@
 #include <vector>
 
 #include "control.h"
+#include "keymint_persistence.h"
 #include "logging.hpp"
 #include "teesim_km.h"
 
@@ -75,9 +79,39 @@ struct Profile {
   }
 };
 
-// Live routing, swapped atomically by teesim_cfg_commit under g_cfg_mu.
+struct BootTaPair {
+  TaPtr tee;
+  TaPtr strongbox;
+
+  const TaPtr& For(SecurityLevel level) const {
+    return level == SecurityLevel::STRONGBOX ? strongbox : tee;
+  }
+};
+
+constexpr const char* kKeystoreDir = "/data/misc/keystore";
+// Android mounts /proc with hidepid=2, so uid=1017 (keystore) gets ENOENT on
+// /proc/1. /proc/self is always readable and created in early_hal before
+// keystore2 opens persistent.sqlite, so st_mtime < /proc/self st_ctime still
+// cleanly distinguishes pre-existing legacy databases from fresh boots.
+constexpr const char* kInitProcPath = "/proc/self";
+
+// Live routing and boot-persistent state, guarded by g_cfg_mu.
 std::mutex g_cfg_mu;
 std::vector<Profile> g_profiles;
+std::vector<uint8_t> g_active_cfg_sig;
+
+// Per-instance 128-bit root KEK seed (.km_seed) and non-secret boot RoT (.km_boot).
+std::array<uint8_t, km_persist::kRootSeedLen> g_root_kek{};
+bool g_seed_ready = false;
+bool g_saw_missing_legacy_db = false;
+bool g_saved_boot_checked = false;
+bool g_saved_boot_valid = false;
+bool g_boot_state_corrupt = false;
+km_persist::PersistedBootConfig g_saved_boot_cfg;
+BootTaPair g_saved_boot;  // cold-boot TA matching the previously committed daemon BootInfo
+BootTaPair g_zero_boot;   // first-boot TA matching Boot #1 pre-daemon zero BootInfo
+
+bool g_early_boot_ended = false;
 bool g_strongbox_ok = false;  // device can patch real StrongBox keys; else StrongBox forces generation
 // The device-wide MODULE_HASH to seed a freshly built TA with, so a generation-mode key carries the
 // tag keystore2 only sends once per boot (and never resends to a TA built afterwards). Preference:
@@ -88,6 +122,9 @@ std::vector<uint8_t> g_module_hash;
 
 // Staging state built up by teesim_cfg_begin/add_profile before the swap.
 std::vector<Profile> g_staging;
+std::vector<uint8_t> g_stage_cfg_sig;
+km_persist::PersistedBootConfig g_stage_boot_persist;
+bool g_stage_has_boot_persist = false;
 std::vector<uint8_t> g_stage_vb_key;
 std::vector<uint8_t> g_stage_vb_hash;
 std::vector<uint8_t> g_stage_module_hash;  // MODULE_HASH to seed each TA with at creation (may be empty)
@@ -194,30 +231,6 @@ RequestTarget ProfileForRequest(const std::vector<KeyParameter>& params, uid_t c
   return {};
 }
 
-// The TA used for operations on an existing blob of ours (begin/upgrade/etc.), at the level the op
-// arrived on. Any profile's TA can decrypt any of our blobs (the KEK is level- and profile-
-// independent), but the level must match so the reference TA finds the key's characteristics at its
-// own level; the front profile's instance for `level` serves as that default.
-TaPtr DefaultTaFor(SecurityLevel level) {
-  std::lock_guard<std::mutex> lk(g_cfg_mu);
-  if (g_profiles.empty()) return {};
-  return g_profiles.front().TaFor(level);
-}
-
-// A snapshot of every configured profile's TA, for device-state transitions (earlyBootEnded /
-// setAdditionalAttestationInfo) that must reach all our keys, not just the default profile. The list
-// is copied under the config lock so the calls themselves run unlocked.
-std::vector<TaPtr> AllProfileTas() {
-  std::lock_guard<std::mutex> lk(g_cfg_mu);
-  std::vector<TaPtr> tas;
-  tas.reserve(g_profiles.size() * 2);
-  for (const auto& p : g_profiles) {
-    if (p.ta_tee) tas.push_back(p.ta_tee);
-    if (p.ta_strongbox) tas.push_back(p.ta_strongbox);
-  }
-  return tas;
-}
-
 // Record `hash` on `ta` as Tag::MODULE_HASH so a generation-mode key it mints carries the module
 // hash. No-op for an empty hash. Setting the value a TA already holds is idempotent in the reference
 // TA (a repeat of the same bytes is ignored), so the later keystore2 forward over the same value is
@@ -230,6 +243,146 @@ void SeedModuleHash(const TaPtr& ta, const std::vector<uint8_t>& hash) {
   p.blob_len = hash.size();
   int32_t rc = teesim_km_set_additional_attestation_info(ta.get(), &p, 1);
   if (rc != 0) LOGW("SeedModuleHash: TA rejected (%d)", rc);
+}
+
+void ApplyBootLifecycleState(const TaPtr& ta, const std::vector<uint8_t>& hash,
+                             bool early_boot_ended) {
+  if (!ta) return;
+  SeedModuleHash(ta, hash);
+  if (early_boot_ended) {
+    int32_t rc = teesim_km_early_boot_ended(ta.get());
+    if (rc != 0) LOGW("ApplyBootLifecycleState: earlyBootEnded rejected (%d)", rc);
+  }
+}
+
+bool BuildBootTaPair(const std::array<uint8_t, km_persist::kRootSeedLen>& root_kek,
+                     const km_persist::PersistedBootConfig& cfg,
+                     const std::vector<uint8_t>& module_hash,
+                     bool early_boot_ended,
+                     BootTaPair* out) {
+  auto makeLevel = [&](SecurityLevel level) -> TaPtr {
+    ::Ta* raw = teesim_km_init_ex_with_kek(
+        nullptr, 0, static_cast<int32_t>(level), cfg.os_version, cfg.os_patchlevel,
+        cfg.vendor_patchlevel, cfg.boot_patchlevel, cfg.vb_key.data(), cfg.vb_key.size(),
+        cfg.vb_hash.data(), cfg.vb_hash.size(), cfg.device_locked, cfg.verified_boot_state,
+        cfg.attest_version_tee, cfg.attest_version_strongbox, nullptr,
+        root_kek.data(), root_kek.size());
+    if (!raw) return {};
+    TaPtr wrapped = WrapTa(raw);
+    ApplyBootLifecycleState(wrapped, module_hash, early_boot_ended);
+    return wrapped;
+  };
+  TaPtr tee = makeLevel(SecurityLevel::TRUSTED_ENVIRONMENT);
+  TaPtr sb = makeLevel(SecurityLevel::STRONGBOX);
+  if (!tee || !sb) return false;
+  out->tee = std::move(tee);
+  out->strongbox = std::move(sb);
+  return true;
+}
+
+km_persist::PersistedBootConfig ReadSystemBuildBootConfig() {
+  char rel[PROP_VALUE_MAX] = {};
+  char patch[PROP_VALUE_MAX] = {};
+  char sdk[PROP_VALUE_MAX] = {};
+  __system_property_get("ro.build.version.release", rel);
+  __system_property_get("ro.build.version.security_patch", patch);
+  __system_property_get("ro.build.version.sdk", sdk);
+  return km_persist::DeriveBuildBootConfig(rel, patch, sdk);
+}
+
+bool EnsureBootTasLocked(bool early_probe) {
+  if (!km_persist::EnsureSeedInDir(kKeystoreDir, kInitProcPath, early_probe,
+                                   &g_saw_missing_legacy_db, &g_seed_ready, &g_root_kek)) {
+    if (!early_probe) LOGE("keymint: root seed unavailable in %s", kKeystoreDir);
+    return false;
+  }
+  if (g_boot_state_corrupt) return false;
+
+  if (!g_saved_boot_checked) {
+    km_persist::PersistedBootConfig loaded;
+    bool corrupt = false;
+    if (km_persist::LoadBootConfigChecked(kKeystoreDir, &loaded, &corrupt)) {
+      BootTaPair pair;
+      if (!BuildBootTaPair(g_root_kek, loaded, g_module_hash, g_early_boot_ended, &pair)) {
+        g_boot_state_corrupt = true;
+        LOGE("keymint: failed to construct saved boot TA");
+        return false;
+      }
+      g_saved_boot = std::move(pair);
+      g_saved_boot_cfg = std::move(loaded);
+      g_saved_boot_valid = true;
+    } else if (corrupt) {
+      g_boot_state_corrupt = true;
+      LOGE("keymint: corrupt persisted boot state in %s", kKeystoreDir);
+      return false;
+    }
+    g_saved_boot_checked = true;
+  }
+
+  if (!g_zero_boot.tee || !g_zero_boot.strongbox) {
+    // Legacy instances (all-zero seed) retain the exact historical defaults so
+    // any pre-existing early-boot keys keep matching OS/patchlevel metadata;
+    // fresh instances match ro.build.* so Boot #1 early-boot keys align with
+    // the configured Android 13/15/16 image.
+    km_persist::PersistedBootConfig zero_cfg = km_persist::IsAllZeroSeed(g_root_kek)
+        ? km_persist::PersistedBootConfig{}
+        : ReadSystemBuildBootConfig();
+    if (!BuildBootTaPair(g_root_kek, zero_cfg, g_module_hash, g_early_boot_ended, &g_zero_boot)) {
+      LOGE("keymint: failed to construct zero-boot fallback TA");
+      return false;
+    }
+  }
+  return true;
+}
+
+TaPtr PrimaryStandaloneTaFor(SecurityLevel level) {
+  std::lock_guard<std::mutex> lk(g_cfg_mu);
+  if (!EnsureBootTasLocked(/*early_probe=*/false)) return {};
+  return g_saved_boot_valid ? g_saved_boot.For(level) : g_zero_boot.For(level);
+}
+
+void PushUniqueTa(std::vector<TaPtr>* out, const TaPtr& candidate) {
+  if (!candidate) return;
+  for (const auto& existing : *out) {
+    if (existing.get() == candidate.get()) return;
+  }
+  out->push_back(candidate);
+}
+
+// Ordered candidate TAs for an existing marked blob: active profile TA first,
+// then saved cold-boot TA, then Boot #1 zero-VBK fallback TA.
+std::vector<TaPtr> CandidateTasForExistingBlob(SecurityLevel level, bool has_real_hal) {
+  std::lock_guard<std::mutex> lk(g_cfg_mu);
+  std::vector<TaPtr> tas;
+  tas.reserve(3);
+  if (!has_real_hal && !EnsureBootTasLocked(/*early_probe=*/false) && g_profiles.empty()) {
+    return tas;
+  }
+  if (!g_profiles.empty()) {
+    PushUniqueTa(&tas, g_profiles.front().TaFor(level));
+  }
+  if (!has_real_hal) {
+    if (g_saved_boot_valid) PushUniqueTa(&tas, g_saved_boot.For(level));
+    PushUniqueTa(&tas, g_zero_boot.For(level));
+  }
+  return tas;
+}
+
+// Snapshot every live TA (profiles + boot fallbacks) for device-wide state
+// transitions (earlyBootEnded / setAdditionalAttestationInfo).
+std::vector<TaPtr> AllActiveTas() {
+  std::lock_guard<std::mutex> lk(g_cfg_mu);
+  std::vector<TaPtr> tas;
+  tas.reserve(g_profiles.size() * 2 + 4);
+  PushUniqueTa(&tas, g_saved_boot.tee);
+  PushUniqueTa(&tas, g_saved_boot.strongbox);
+  PushUniqueTa(&tas, g_zero_boot.tee);
+  PushUniqueTa(&tas, g_zero_boot.strongbox);
+  for (const auto& p : g_profiles) {
+    PushUniqueTa(&tas, p.ta_tee);
+    PushUniqueTa(&tas, p.ta_strongbox);
+  }
+  return tas;
 }
 
 // --- AIDL KeyParameter <-> flat KmParam --------------------------------------
@@ -543,7 +696,8 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
         ForwardGuard g;
         return real_->generateKey(keyParams, attestationKey, out);
       }
-      return Status(-100);
+      t.ta = PrimaryStandaloneTaFor(level_);
+      if (!t.ta) return Status(-100);
     }
     // Creating an ATTESTATION KEY (ATTEST_KEY purpose) always mints it in the TA (ours) and IGNORES any
     // attest key keystore2 injected to attest it. This MUST come before the attestationKey branch below:
@@ -603,7 +757,8 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
         ForwardGuard g;
         return real_->importKey(keyParams, keyFormat, keyData, attestationKey, out);
       }
-      return Status(-100);
+      ta = PrimaryStandaloneTaFor(level_);
+      if (!ta) return Status(-100);
     }
     // As in generateKey: a foreign attest key can't be used by our TA — forward instead.
     if (attestationKey && !IsOurs(attestationKey->keyBlob)) {
@@ -640,14 +795,20 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       }
       return Status(-100);
     }
-    TaPtr ta = DefaultTaFor(level_);
-    if (!ta) return Status(-100);
+    auto candidates = CandidateTasForExistingBlob(level_, real_ != nullptr);
+    if (candidates.empty()) return Status(-100);
     auto km = ToKmVec(params);
     TsAuthToken at;
     TsBeginResult* res = nullptr;
-    int32_t rc = teesim_km_begin(ta.get(), static_cast<int32_t>(purpose), keyBlob.data(),
-                                 keyBlob.size(), km.data(), km.size(), FlattenAuth(authToken, &at),
-                                 &res);
+    TaPtr ta;
+    int32_t rc = -33;
+    for (auto& candidate : candidates) {
+      ta = candidate;
+      rc = teesim_km_begin(ta.get(), static_cast<int32_t>(purpose), keyBlob.data(),
+                           keyBlob.size(), km.data(), km.size(), FlattenAuth(authToken, &at),
+                           &res);
+      if (rc != -33) break;
+    }
     if (rc != 0) return Status(rc);
     out->challenge = teesim_km_begin_challenge(res);
     size_t n = teesim_km_begin_num_params(res);
@@ -672,9 +833,9 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       }
       return ndk::ScopedAStatus::ok();
     }
-    TaPtr ta = DefaultTaFor(level_);
-    if (!ta) return ndk::ScopedAStatus::ok();
-    return Status(teesim_km_delete_key(ta.get(), keyBlob.data(), keyBlob.size()));
+    auto candidates = CandidateTasForExistingBlob(level_, real_ != nullptr);
+    if (candidates.empty()) return ndk::ScopedAStatus::ok();
+    return Status(teesim_km_delete_key(candidates.front().get(), keyBlob.data(), keyBlob.size()));
   }
 
   ndk::ScopedAStatus upgradeKey(const std::vector<uint8_t>& keyBlobToUpgrade,
@@ -688,13 +849,17 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       }
       return Status(-100);
     }
-    TaPtr ta = DefaultTaFor(level_);
-    if (!ta) return Status(-100);
+    auto candidates = CandidateTasForExistingBlob(level_, real_ != nullptr);
+    if (candidates.empty()) return Status(-100);
     auto km = ToKmVec(upgradeParams);
     uint8_t* buf = nullptr;
     size_t len = 0;
-    int32_t rc = teesim_km_upgrade_key(ta.get(), keyBlobToUpgrade.data(), keyBlobToUpgrade.size(),
-                                       km.data(), km.size(), &buf, &len);
+    int32_t rc = -33;
+    for (auto& candidate : candidates) {
+      rc = teesim_km_upgrade_key(candidate.get(), keyBlobToUpgrade.data(), keyBlobToUpgrade.size(),
+                                 km.data(), km.size(), &buf, &len);
+      if (rc != -33) break;
+    }
     if (rc != 0) return Status(rc);
     out->assign(buf, buf + len);
     teesim_km_free_buf(buf, len);
@@ -713,12 +878,16 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       }
       return Status(-100);
     }
-    TaPtr ta = DefaultTaFor(level_);
-    if (!ta) return Status(-100);
+    auto candidates = CandidateTasForExistingBlob(level_, real_ != nullptr);
+    if (candidates.empty()) return Status(-100);
     TsCharacteristics* res = nullptr;
-    int32_t rc = teesim_km_get_key_characteristics(ta.get(), keyBlob.data(), keyBlob.size(),
-                                                   appId.data(), appId.size(), appData.data(),
-                                                   appData.size(), &res);
+    int32_t rc = -33;
+    for (auto& candidate : candidates) {
+      rc = teesim_km_get_key_characteristics(candidate.get(), keyBlob.data(), keyBlob.size(),
+                                             appId.data(), appId.size(), appData.data(),
+                                             appData.size(), &res);
+      if (rc != -33) break;
+    }
     if (rc != 0) return Status(rc);
     size_t n_chars = teesim_km_chars_num(res);
     out->resize(n_chars);
@@ -787,9 +956,13 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
 #pragma clang diagnostic pop
   }
   ndk::ScopedAStatus earlyBootEnded() override {
-    // Latch end-of-early-boot on our keys too, so an EARLY_BOOT_ONLY key we minted stops working at
-    // the same point keystore2 signals the real HAL. Best-effort: a TA that rejects is only logged.
-    for (const auto& ta : AllProfileTas()) {
+    // Latch end-of-early-boot persistently for this boot so TAs constructed
+    // later by daemon config pushes also reject EARLY_BOOT_ONLY keys.
+    {
+      std::lock_guard<std::mutex> lk(g_cfg_mu);
+      g_early_boot_ended = true;
+    }
+    for (const auto& ta : AllActiveTas()) {
       int32_t rc = teesim_km_early_boot_ended(ta.get());
       if (rc != 0) LOGW("earlyBootEnded: TA rejected (%d)", rc);
     }
@@ -822,7 +995,7 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       }
     }
     auto km = ToKmVec(info);
-    for (const auto& ta : AllProfileTas()) {
+    for (const auto& ta : AllActiveTas()) {
       int32_t rc = teesim_km_set_additional_attestation_info(ta.get(), km.data(), km.size());
       if (rc != 0) LOGW("setAdditionalAttestationInfo: TA rejected (%d)", rc);
     }
@@ -962,6 +1135,8 @@ extern "C" char* teesim_usage_json_alloc(void) {
 // the control thread before the swap; only teesim_cfg_commit touches live tables.
 extern "C" void teesim_cfg_begin(const TsBootInfo* boot) {
   g_staging.clear();
+  g_stage_cfg_sig.clear();
+  g_stage_has_boot_persist = false;
   g_stage_vb_key.assign(boot->verified_boot_key,
                         boot->verified_boot_key + boot->verified_boot_key_len);
   g_stage_vb_hash.assign(boot->verified_boot_hash,
@@ -972,20 +1147,92 @@ extern "C" void teesim_cfg_begin(const TsBootInfo* boot) {
   g_stage_strongbox_ok = boot->strongbox_available;
   g_stage_attest_version_tee = boot->attest_version_tee;
   g_stage_attest_version_strongbox = boot->attest_version_strongbox;
+
+  km_persist::AppendBytesSig(&g_stage_cfg_sig, g_stage_vb_key.data(), g_stage_vb_key.size());
+  km_persist::AppendBytesSig(&g_stage_cfg_sig, g_stage_vb_hash.data(), g_stage_vb_hash.size());
+  km_persist::AppendBytesSig(&g_stage_cfg_sig, g_stage_module_hash.data(),
+                             g_stage_module_hash.size());
+  g_stage_cfg_sig.push_back(g_stage_locked ? 1u : 0u);
+  g_stage_cfg_sig.push_back(g_stage_strongbox_ok ? 1u : 0u);
+  km_persist::PutLe32(&g_stage_cfg_sig, static_cast<uint32_t>(g_stage_vb_state));
+  km_persist::PutLe32(&g_stage_cfg_sig, static_cast<uint32_t>(g_stage_attest_version_tee));
+  km_persist::PutLe32(&g_stage_cfg_sig, static_cast<uint32_t>(g_stage_attest_version_strongbox));
 }
 
 extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
+  std::array<uint8_t, km_persist::kRootSeedLen> root_kek{};
+  std::vector<uint8_t> seed_hash;
+  bool early_ended = false;
+  {
+    std::lock_guard<std::mutex> lk(g_cfg_mu);
+    if (!EnsureBootTasLocked(/*early_probe=*/false)) {
+      LOGE("keymint: refusing profile '%s' without persisted root seed", p->id ? p->id : "?");
+      return false;
+    }
+    root_kek = g_root_kek;
+    seed_hash = g_module_hash.empty() ? g_stage_module_hash : g_module_hash;
+    early_ended = g_early_boot_ended;
+  }
+
+  // Record every input that affects TA construction or request routing into the
+  // staged config fingerprint so redundant revalidate() pushes short-circuit.
+  km_persist::AppendStrSig(&g_stage_cfg_sig, p->id);
+  km_persist::AppendBytesSig(&g_stage_cfg_sig, p->keybox, p->keybox_len);
+  km_persist::AppendStrSig(&g_stage_cfg_sig, p->mode);
+  km_persist::PutLe32(&g_stage_cfg_sig, static_cast<uint32_t>(p->security_level));
+  km_persist::PutLe32(&g_stage_cfg_sig, p->os_version);
+  km_persist::PutLe32(&g_stage_cfg_sig, p->os_patchlevel);
+  km_persist::PutLe32(&g_stage_cfg_sig, p->vendor_patchlevel);
+  km_persist::PutLe32(&g_stage_cfg_sig, p->boot_patchlevel);
+  if (p->ids) {
+    g_stage_cfg_sig.push_back(1u);
+    km_persist::AppendBytesSig(&g_stage_cfg_sig, p->ids->brand, p->ids->brand_len);
+    km_persist::AppendBytesSig(&g_stage_cfg_sig, p->ids->device, p->ids->device_len);
+    km_persist::AppendBytesSig(&g_stage_cfg_sig, p->ids->product, p->ids->product_len);
+    km_persist::AppendBytesSig(&g_stage_cfg_sig, p->ids->serial, p->ids->serial_len);
+    km_persist::AppendBytesSig(&g_stage_cfg_sig, p->ids->imei, p->ids->imei_len);
+    km_persist::AppendBytesSig(&g_stage_cfg_sig, p->ids->imei2, p->ids->imei2_len);
+    km_persist::AppendBytesSig(&g_stage_cfg_sig, p->ids->meid, p->ids->meid_len);
+    km_persist::AppendBytesSig(&g_stage_cfg_sig, p->ids->manufacturer, p->ids->manufacturer_len);
+    km_persist::AppendBytesSig(&g_stage_cfg_sig, p->ids->model, p->ids->model_len);
+  } else {
+    g_stage_cfg_sig.push_back(0u);
+  }
+  km_persist::PutLe32(&g_stage_cfg_sig, static_cast<uint32_t>(p->n_packages));
+  for (int i = 0; i < p->n_packages && p->packages; ++i) {
+    km_persist::AppendStrSig(&g_stage_cfg_sig, p->packages[i]);
+    const int32_t u = p->package_users ? p->package_users[i] : 0;
+    km_persist::PutLe32(&g_stage_cfg_sig, static_cast<uint32_t>(u));
+  }
+  km_persist::PutLe32(&g_stage_cfg_sig, static_cast<uint32_t>(p->n_uids));
+  for (int i = 0; i < p->n_uids && p->uids; ++i) {
+    km_persist::PutLe32(&g_stage_cfg_sig, static_cast<uint32_t>(p->uids[i]));
+  }
+
+  if (!g_stage_has_boot_persist) {
+    g_stage_boot_persist.os_version = p->os_version;
+    g_stage_boot_persist.os_patchlevel = p->os_patchlevel;
+    g_stage_boot_persist.vendor_patchlevel = p->vendor_patchlevel;
+    g_stage_boot_persist.boot_patchlevel = p->boot_patchlevel;
+    g_stage_boot_persist.verified_boot_state = g_stage_vb_state;
+    g_stage_boot_persist.attest_version_tee = g_stage_attest_version_tee;
+    g_stage_boot_persist.attest_version_strongbox = g_stage_attest_version_strongbox;
+    g_stage_boot_persist.device_locked = g_stage_locked;
+    g_stage_boot_persist.vb_key = g_stage_vb_key;
+    g_stage_boot_persist.vb_hash = g_stage_vb_hash;
+    g_stage_has_boot_persist = true;
+  }
+
   // A real device runs a separate KeyMint instance per security level; we mirror that with one fixed-
-  // level TA per level. Both are built from the same keybox and boot state, so their key-encryption
-  // keys match and any of our blobs decrypts under either — but each stamps its own level into the
-  // keys it mints, so operations read a key's characteristics at the level it was minted at with no
-  // per-request override. `p->security_level` is retained only for the staged-profile log line.
+  // level TA per level. Both are built from the same keybox, root seed, and boot state, so their
+  // key-encryption keys match and any of our blobs decrypts under either.
   auto buildTa = [&](int32_t level) -> ::Ta* {
-    return teesim_km_init_ex(p->keybox, p->keybox_len, level, p->os_version, p->os_patchlevel,
-                             p->vendor_patchlevel, p->boot_patchlevel, g_stage_vb_key.data(),
-                             g_stage_vb_key.size(), g_stage_vb_hash.data(), g_stage_vb_hash.size(),
-                             g_stage_locked, g_stage_vb_state, g_stage_attest_version_tee,
-                             g_stage_attest_version_strongbox, p->ids);
+    return teesim_km_init_ex_with_kek(
+        p->keybox, p->keybox_len, level, p->os_version, p->os_patchlevel,
+        p->vendor_patchlevel, p->boot_patchlevel, g_stage_vb_key.data(),
+        g_stage_vb_key.size(), g_stage_vb_hash.data(), g_stage_vb_hash.size(),
+        g_stage_locked, g_stage_vb_state, g_stage_attest_version_tee,
+        g_stage_attest_version_strongbox, p->ids, root_kek.data(), root_kek.size());
   };
   ::Ta* ta_tee = buildTa(static_cast<int32_t>(SecurityLevel::TRUSTED_ENVIRONMENT));
   ::Ta* ta_sb = buildTa(static_cast<int32_t>(SecurityLevel::STRONGBOX));
@@ -1000,19 +1247,8 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
   prof.ta_tee = WrapTa(ta_tee);
   prof.ta_strongbox = WrapTa(ta_sb);
   prof.patch_mode = p->mode && std::string(p->mode) == "patch";
-  // Seed both instances with the device-wide MODULE_HASH so a generation-mode key either mints carries
-  // the tag, independent of keystore2's one-shot delivery. Prefer keystore2's captured bytes; fall
-  // back to the daemon's computed value when we never saw that call. The reference TA emits the tag
-  // only for KeyMint v4+ attestations, so seeding an older-version profile is harmless.
-  {
-    std::vector<uint8_t> seed;
-    {
-      std::lock_guard<std::mutex> lk(g_cfg_mu);
-      seed = g_module_hash.empty() ? g_stage_module_hash : g_module_hash;
-    }
-    SeedModuleHash(prof.ta_tee, seed);
-    SeedModuleHash(prof.ta_strongbox, seed);
-  }
+  ApplyBootLifecycleState(prof.ta_tee, seed_hash, early_ended);
+  ApplyBootLifecycleState(prof.ta_strongbox, seed_hash, early_ended);
   for (int i = 0; i < p->n_packages && p->packages; ++i) {
     if (!p->packages[i]) continue;
     // No package_users[] at all means an older daemon that only ever targeted the primary user.
@@ -1028,10 +1264,52 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
   return true;
 }
 
-extern "C" int teesim_cfg_commit(uint64_t /*epoch*/, char* /*err*/, size_t /*err_len*/) {
+extern "C" int teesim_cfg_commit(uint64_t /*epoch*/, char* err, size_t err_len) {
   std::lock_guard<std::mutex> lk(g_cfg_mu);
+  if (g_stage_has_boot_persist) {
+    if (!EnsureBootTasLocked(/*early_probe=*/false)) {
+      g_staging.clear();
+      if (err && err_len > 0) snprintf(err, err_len, "root_seed_unavailable");
+      return -1;
+    }
+    if (!g_saved_boot_valid || !(g_saved_boot_cfg == g_stage_boot_persist)) {
+      BootTaPair next_saved;
+      const std::vector<uint8_t>& mh =
+          g_module_hash.empty() ? g_stage_module_hash : g_module_hash;
+      if (!km_persist::SaveBootConfigAtomic(kKeystoreDir, g_stage_boot_persist) ||
+          !BuildBootTaPair(g_root_kek, g_stage_boot_persist, mh, g_early_boot_ended,
+                           &next_saved)) {
+        g_staging.clear();
+        if (err && err_len > 0) snprintf(err, err_len, "boot_state_persist_failed");
+        return -1;
+      }
+      g_saved_boot = std::move(next_saved);
+      g_saved_boot_cfg = g_stage_boot_persist;
+      g_saved_boot_valid = true;
+    }
+  }
+
+  const std::vector<uint8_t>& active_mh =
+      g_module_hash.empty() ? g_stage_module_hash : g_module_hash;
+  if (!g_profiles.empty() && g_stage_cfg_sig == g_active_cfg_sig) {
+    // Identical revalidate() push: keep existing live TA instances in place.
+    g_staging.clear();
+    for (const auto& prof : g_profiles) {
+      ApplyBootLifecycleState(prof.ta_tee, active_mh, g_early_boot_ended);
+      ApplyBootLifecycleState(prof.ta_strongbox, active_mh, g_early_boot_ended);
+    }
+    return static_cast<int>(g_profiles.size());
+  }
+
+  // Close any race between unlocked teesim_cfg_add_profile() and concurrent
+  // keystore2 earlyBootEnded() / setAdditionalAttestationInfo() calls.
+  for (const auto& prof : g_staging) {
+    ApplyBootLifecycleState(prof.ta_tee, active_mh, g_early_boot_ended);
+    ApplyBootLifecycleState(prof.ta_strongbox, active_mh, g_early_boot_ended);
+  }
   g_profiles = std::move(g_staging);
   g_staging.clear();
+  g_active_cfg_sig = std::move(g_stage_cfg_sig);
   g_strongbox_ok = g_stage_strongbox_ok;
   return static_cast<int>(g_profiles.size());
 }
@@ -1151,6 +1429,13 @@ extern "C" AIBinder* teesim_router_new_device(int32_t security_level, AIBinder* 
 // injected hook cannot engage). Pair it with a "*" target profile so every
 // request is served by the TA; without one, requests fail cleanly.
 extern "C" AIBinder* teesim_router_new_sim_device(int32_t security_level) {
+  {
+    // Probe /data/misc/keystore before keystore2 starts so legacy vs fresh
+    // instance state is captured deterministically; if post-fs-data has not
+    // created the directory yet, initialization completes lazily on first use.
+    std::lock_guard<std::mutex> lk(g_cfg_mu);
+    (void)EnsureBootTasLocked(/*early_probe=*/true);
+  }
   auto dev = ndk::SharedRefBase::make<TeesimKeyMintDevice>(
       static_cast<SecurityLevel>(security_level), nullptr);
   ndk::SpAIBinder b = dev->asBinder();

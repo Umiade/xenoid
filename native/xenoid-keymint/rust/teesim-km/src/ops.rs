@@ -6,10 +6,32 @@
 // TA; blobs we hand back get the marker applied so later operations route here.
 
 use crate::{as_array, device, mark_blob, strip_marker, OpError, Ta};
+use kmr_common::crypto::Sha256;
+use kmr_crypto_boring::sha256::BoringSha256;
 use kmr_wire::keymint::{
-    AttestationKey, DateTime, HardwareAuthToken, KeyCharacteristics, KeyCreationResult, KeyFormat,
-    KeyParam, KeyPurpose, Tag,
+    AttestationKey, DateTime, ErrorCode, HardwareAuthToken, KeyCharacteristics, KeyCreationResult,
+    KeyFormat, KeyParam, KeyPurpose, Tag,
 };
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+#[derive(Clone, Copy)]
+struct BootBlobUse {
+    max_uses: Option<u32>,
+    used: u64,
+}
+
+// Process-wide MAX_USES_PER_BOOT ledger shared across every TA instance for the
+// lifetime of this boot, so config commits, fallback routing, or key upgrades
+// can never reset a key's per-boot operation counter.
+static BOOT_USE_COUNTS: Mutex<BTreeMap<[u8; 32], BootBlobUse>> = Mutex::new(BTreeMap::new());
+
+fn blob_digest(stripped_blob: &[u8]) -> Result<[u8; 32], OpError> {
+    BoringSha256.hash(stripped_blob).map_err(|e| OpError {
+        code: ErrorCode::UnknownError as i32,
+        msg: alloc::format!("sha256 failed: {e:?}"),
+    })
+}
 use kmr_wire::secureclock::TimeStampToken;
 use kmr_wire::{
     cbor, read_to_value, AbortRequest, AbortResponse, AsCborValue, BeginRequest, BeginResponse,
@@ -124,12 +146,91 @@ impl Ta {
             key_blob.len(),
             params.len()
         );
+        let stripped = strip_marker(key_blob);
+        let digest = blob_digest(stripped)?;
+        let already_known = {
+            let guard = BOOT_USE_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&digest) {
+                if let Some(max_uses) = entry.max_uses {
+                    if entry.used >= u64::from(max_uses) {
+                        return Err(OpError {
+                            code: ErrorCode::KeyMaxOpsExceeded as i32,
+                            msg: "max uses per boot exceeded".into(),
+                        });
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut app_id = Vec::new();
+        let mut app_data = Vec::new();
+        if !already_known {
+            for p in &params {
+                match p {
+                    KeyParam::ApplicationId(b) => app_id = b.clone(),
+                    KeyParam::ApplicationData(b) => app_data = b.clone(),
+                    _ => {}
+                }
+            }
+        }
+
         let resp: BeginResponse = self.perform(BeginRequest {
             purpose,
-            key_blob: strip_marker(key_blob).to_vec(),
+            key_blob: stripped.to_vec(),
             params,
             auth_token,
         })?;
+
+        if already_known {
+            let mut guard = BOOT_USE_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&digest) {
+                entry.used = entry.used.saturating_add(1);
+            }
+        } else {
+            let mut discovered_max: Option<u32> = None;
+            if let Ok(chars_resp) = self.perform::<_, GetKeyCharacteristicsResponse>(
+                GetKeyCharacteristicsRequest {
+                    key_blob: stripped.to_vec(),
+                    app_id,
+                    app_data,
+                },
+            ) {
+                for kc in &chars_resp.ret {
+                    for auth in &kc.authorizations {
+                        if let KeyParam::MaxUsesPerBoot(m) = auth {
+                            discovered_max = Some(match discovered_max {
+                                Some(cur) => cur.min(*m),
+                                None => *m,
+                            });
+                        }
+                    }
+                }
+            }
+            let mut guard = BOOT_USE_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.entry(digest).or_insert(BootBlobUse {
+                max_uses: discovered_max,
+                used: 0,
+            });
+            if entry.max_uses.is_none() {
+                entry.max_uses = discovered_max;
+            }
+            if let Some(max_uses) = entry.max_uses {
+                if entry.used >= u64::from(max_uses) {
+                    let _ = self.perform::<_, AbortResponse>(AbortRequest {
+                        op_handle: resp.ret.op_handle,
+                    });
+                    return Err(OpError {
+                        code: ErrorCode::KeyMaxOpsExceeded as i32,
+                        msg: "max uses per boot exceeded".into(),
+                    });
+                }
+            }
+            entry.used = entry.used.saturating_add(1);
+        }
+
         Ok(resp.ret)
     }
 
@@ -231,10 +332,23 @@ impl Ta {
             key_blob.len(),
             upgrade_params.len()
         );
+        let stripped = strip_marker(key_blob);
+        let old_digest = blob_digest(stripped)?;
         let resp: UpgradeKeyResponse = self.perform(UpgradeKeyRequest {
-            key_blob_to_upgrade: strip_marker(key_blob).to_vec(),
+            key_blob_to_upgrade: stripped.to_vec(),
             upgrade_params,
         })?;
+        let new_digest = blob_digest(&resp.ret)?;
+        {
+            let mut guard = BOOT_USE_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old_entry) = guard.get(&old_digest).copied() {
+                let target = guard.entry(new_digest).or_insert(old_entry);
+                target.used = target.used.max(old_entry.used);
+                if target.max_uses.is_none() {
+                    target.max_uses = old_entry.max_uses;
+                }
+            }
+        }
         Ok(mark_blob(&resp.ret))
     }
 

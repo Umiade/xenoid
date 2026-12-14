@@ -11,18 +11,24 @@ use kmr_ta::device::{
 };
 use kmr_wire::types::AttestationIdInfo;
 
-/// Fixed root key material.
-pub struct Keys;
+/// Instance-scoped root key material.
+pub struct Keys {
+    pub root_kek: [u8; 16],
+}
 
 impl RetrieveKeyMaterial for Keys {
     fn root_kek(&self, _context: &[u8]) -> Result<crypto::OpaqueOr<crypto::hmac::Key>, Error> {
-        Ok(crypto::hmac::Key::new([0; 16].to_vec()).into())
+        Ok(crypto::hmac::Key::new(self.root_kek.to_vec()).into())
     }
     fn kak(&self) -> Result<crypto::OpaqueOr<crypto::aes::Key>, Error> {
         Ok(crypto::aes::Key::Aes256([0; 32]).into())
     }
     fn unique_id_hbk(&self, _ckdf: &dyn crypto::Ckdf) -> Result<crypto::hmac::Key, Error> {
-        crypto::hmac::Key::new_from(b"MustBeRandomBits")
+        if self.root_kek == [0u8; 16] {
+            crypto::hmac::Key::new_from(b"MustBeRandomBits")
+        } else {
+            crypto::hmac::Key::new_from(&self.root_kek)
+        }
     }
 }
 

@@ -422,7 +422,7 @@ final class KeyboxManager {
 
     private String exchangeConfig(byte[] xml, byte[] seed, boolean migrate) {
         try {
-            if (Build.VERSION.SDK_INT != 33) return "native_unavailable";
+            if (Build.VERSION.SDK_INT < 33 || Build.VERSION.SDK_INT > 36) return "native_unavailable";
             writeControlConfig(xml, seed, migrate);
             String result = RootHelper.runKeyboxClient(apkPath, xml == null ? "clear" : "apply");
             if ("ok".equals(result) || "native_rejected".equals(result)
@@ -439,7 +439,7 @@ final class KeyboxManager {
 
     private String convergeEmpty(byte[] seed) {
         try {
-            if (Build.VERSION.SDK_INT != 33) return "native_unavailable";
+            if (Build.VERSION.SDK_INT < 33 || Build.VERSION.SDK_INT > 36) return "native_unavailable";
             writeControlConfig(null, seed, false);
             String result = RootHelper.runKeyboxClient(apkPath, "clear");
             return "ok".equals(result) ? "ok" : "clear_failed";
@@ -820,8 +820,10 @@ final class KeyboxManager {
                     .put("deviceLocked", true)
                     .put("verifiedBootState", 0)
                     .put("strongBoxAvailable", false)
-                    .put("attestVersionTee", 200)
-                    .put("attestVersionStrongBox", 200);
+                    .put("attestVersionTee", Build.VERSION.SDK_INT >= 36 ? 400
+                            : (Build.VERSION.SDK_INT >= 34 ? 300 : 200))
+                    .put("attestVersionStrongBox", Build.VERSION.SDK_INT >= 36 ? 400
+                            : (Build.VERSION.SDK_INT >= 34 ? 300 : 200));
         } finally {
             Arrays.fill(verifiedBootKey, (byte) 0);
             Arrays.fill(verifiedBootHash, (byte) 0);
@@ -882,7 +884,7 @@ final class KeyboxManager {
             int major = components.length > 0 ? Integer.parseInt(components[0]) : 0;
             int minor = components.length > 1 ? Integer.parseInt(components[1]) : 0;
             int sub = components.length > 2 ? Integer.parseInt(components[2]) : 0;
-            if (major != 13 || minor < 0 || minor > 99 || sub < 0 || sub > 99) {
+            if (major < 13 || major > 16 || minor < 0 || minor > 99 || sub < 0 || sub > 99) {
                 throw new NumberFormatException();
             }
             return major * 10000 + minor * 100 + sub;

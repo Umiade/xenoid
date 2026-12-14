@@ -61,10 +61,36 @@ pub struct TsDeviceIds {
 ///
 /// # Safety
 /// `keybox_ptr` must point to `keybox_len` readable bytes.
+unsafe fn take_root_kek(ptr: *const u8, len: usize) -> Option<[u8; 16]> {
+    if ptr.is_null() || len != 16 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(slice::from_raw_parts(ptr, 16));
+    Some(out)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn teesim_km_init(keybox_ptr: *const u8, keybox_len: usize) -> *mut Ta {
+    let zero = [0u8; 16];
+    teesim_km_init_with_kek(keybox_ptr, keybox_len, zero.as_ptr(), zero.len())
+}
+
+/// Create a TA with the historical defaults and an explicit 16-byte root KEK seed.
+///
+/// # Safety
+/// `keybox_ptr` must point to `keybox_len` readable bytes; `root_kek_ptr` must
+/// point to `root_kek_len` (16) readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn teesim_km_init_with_kek(
+    keybox_ptr: *const u8,
+    keybox_len: usize,
+    root_kek_ptr: *const u8,
+    root_kek_len: usize,
+) -> *mut Ta {
     init_logging();
     let result = catch_unwind(AssertUnwindSafe(|| {
+        let root_kek = take_root_kek(root_kek_ptr, root_kek_len)?;
         let xml = if keybox_len == 0 {
             ""
         } else {
@@ -73,10 +99,10 @@ pub unsafe extern "C" fn teesim_km_init(keybox_ptr: *const u8, keybox_len: usize
             }
             std::str::from_utf8(slice::from_raw_parts(keybox_ptr, keybox_len)).ok()?
         };
-        match Ta::new(xml) {
+        match Ta::new_with_kek(xml, root_kek) {
             Ok(ta) => Some(Box::into_raw(Box::new(ta))),
             Err(e) => {
-                log::error!("teesim_km_init: {e}");
+                log::error!("teesim_km_init_with_kek: {e}");
                 None
             }
         }
@@ -111,8 +137,60 @@ pub unsafe extern "C" fn teesim_km_init_ex(
     attest_version_strongbox: i32,
     ids: *const TsDeviceIds,
 ) -> *mut Ta {
+    let zero = [0u8; 16];
+    teesim_km_init_ex_with_kek(
+        keybox_ptr,
+        keybox_len,
+        security_level,
+        os_version,
+        os_patchlevel,
+        vendor_patchlevel,
+        boot_patchlevel,
+        vb_key,
+        vb_key_len,
+        vb_hash,
+        vb_hash_len,
+        device_locked,
+        verified_boot_state,
+        attest_version_tee,
+        attest_version_strongbox,
+        ids,
+        zero.as_ptr(),
+        zero.len(),
+    )
+}
+
+/// Create a TA from a fully resolved profile configuration and an explicit 16-byte
+/// root KEK seed. Returns an opaque handle, or null on failure.
+///
+/// # Safety
+/// Same pointer contracts as `teesim_km_init_ex`, plus `root_kek_ptr` must point
+/// to `root_kek_len` (16) readable bytes.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn teesim_km_init_ex_with_kek(
+    keybox_ptr: *const u8,
+    keybox_len: usize,
+    security_level: i32,
+    os_version: u32,
+    os_patchlevel: u32,
+    vendor_patchlevel: u32,
+    boot_patchlevel: u32,
+    vb_key: *const u8,
+    vb_key_len: usize,
+    vb_hash: *const u8,
+    vb_hash_len: usize,
+    device_locked: bool,
+    verified_boot_state: i32,
+    attest_version_tee: i32,
+    attest_version_strongbox: i32,
+    ids: *const TsDeviceIds,
+    root_kek_ptr: *const u8,
+    root_kek_len: usize,
+) -> *mut Ta {
     init_logging();
     let result = catch_unwind(AssertUnwindSafe(|| {
+        let root_kek = take_root_kek(root_kek_ptr, root_kek_len)?;
         let xml = if keybox_len == 0 {
             ""
         } else {
@@ -172,11 +250,12 @@ pub unsafe extern "C" fn teesim_km_init_ex(
             attest_version_tee,
             attest_version_strongbox,
             attestation_ids,
+            root_kek,
         };
         match Ta::new_ex(cfg) {
             Ok(ta) => Some(Box::into_raw(Box::new(ta))),
             Err(e) => {
-                log::error!("teesim_km_init_ex: {e}");
+                log::error!("teesim_km_init_ex_with_kek: {e}");
                 None
             }
         }

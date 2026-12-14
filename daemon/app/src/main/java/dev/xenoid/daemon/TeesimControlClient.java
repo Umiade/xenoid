@@ -384,10 +384,11 @@ public final class TeesimControlClient {
             }
             helloFrame = readFrame(socket);
             JSONObject hello = parseFrame(helloFrame);
+            int androidApi = strictInt(hello, "androidApi");
             if (!"hello".equals(hello.optString("type", ""))
                     || !"lib".equals(hello.optString("role", ""))
                     || strictInt(hello, "protocol") != 1
-                    || strictInt(hello, "androidApi") != 33
+                    || androidApi < 33 || androidApi > 36
                     || strictInt(hello, "keystorePid") <= 0) {
                 return false;
             }

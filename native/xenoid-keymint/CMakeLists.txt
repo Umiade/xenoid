@@ -52,12 +52,24 @@ set(SC_AIDL ${SEC}/secureclock/aidl)
 set(SS_AIDL ${SEC}/sharedsecret/aidl)
 set(AIDL_GEN ${CMAKE_BINARY_DIR}/aidl-gen)
 
-if(NOT EXISTS ${AIDL_GEN}/.done)
+# Emit versioned VINTF AIDL stubs so Android 15/16 keystore2's
+# getInterfaceVersion() / getInterfaceHash() calls succeed instead of
+# returning UNKNOWN_TRANSACTION (-129).
+set(_VER_keymint "4")
+set(_HASH_keymint "a05c8079586139db45b0762a528cdd9745ad15ce")
+set(_VER_secureclock "1")
+set(_HASH_secureclock "cd55ca9963c6a57fa5f2f120a45c6e0c4fafb423")
+set(_VER_sharedsecret "1")
+set(_HASH_sharedsecret "aea3745b559d2977f0676952e510fb0547a52140")
+
+if(NOT EXISTS ${AIDL_GEN}/.done_v4)
+  file(REMOVE_RECURSE ${AIDL_GEN})
   file(MAKE_DIRECTORY ${AIDL_GEN}/src ${AIDL_GEN}/include)
   foreach(pkg keymint secureclock sharedsecret)
     file(GLOB _aidls ${SEC}/${pkg}/aidl/android/hardware/security/${pkg}/*.aidl)
     execute_process(
       COMMAND ${AIDL_BIN} --lang=ndk --structured --stability=vintf --min_sdk_version=29
+              --version ${_VER_${pkg}} --hash ${_HASH_${pkg}}
               -I ${KM_AIDL} -I ${SC_AIDL} -I ${SS_AIDL}
               -o ${AIDL_GEN}/src -h ${AIDL_GEN}/include ${_aidls}
       RESULT_VARIABLE _rc)
@@ -68,7 +80,7 @@ if(NOT EXISTS ${AIDL_GEN}/.done)
   if(NOT EXISTS ${AIDL_GEN}/src/android/hardware/security/keymint/IKeyMintDevice.cpp)
     message(FATAL_ERROR "keymint: aidl did not generate IKeyMintDevice.cpp")
   endif()
-  file(TOUCH ${AIDL_GEN}/.done)
+  file(TOUCH ${AIDL_GEN}/.done_v4)
 endif()
 
 set(FN ${DEPS_DIR}/frameworks-native/libs/binder/ndk)
@@ -139,5 +151,6 @@ target_link_options(xenoid_keymint_service PRIVATE
     # Binder/log calls newer than the min-SDK are absent from the NDK stub; let
     # them stay undefined here and resolve at runtime against the device's
     # libraries.
+    -Wl,-z,max-page-size=16384
     -Wl,-z,undefs
     -Wl,--gc-sections)

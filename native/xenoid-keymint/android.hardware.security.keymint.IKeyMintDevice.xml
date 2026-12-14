@@ -6,7 +6,7 @@
          unsupported, matching the stock runtime. -->
     <hal format="aidl">
         <name>android.hardware.security.keymint</name>
-        <version>1</version>
+        <version>2</version>
         <fqname>IKeyMintDevice/default</fqname>
     </hal>
 </manifest>

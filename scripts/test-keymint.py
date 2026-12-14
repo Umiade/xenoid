@@ -518,6 +518,8 @@ namespace {
 std::string g_usage_json = "[]";
 uint64_t g_last_epoch = 0;
 int g_profiles_added = 0;
+uint32_t g_last_os_version = 0;
+const char *g_mock_sdk = "33";
 
 int64_t nowMs() {
   struct timespec ts{};
@@ -800,6 +802,31 @@ void testProtocolRoundTrip() {
 
   close(fds[1]);
   srv.join();
+
+  // Verify Android 15 (API 35 / osVersion 150000) and Android 16 (API 36 / osVersion 160000) handshakes.
+  struct ApiCase { const char *sdk; uint32_t os_ver; };
+  for (const ApiCase &ac : {ApiCase{"35", 150000u}, ApiCase{"36", 160000u}}) {
+    g_mock_sdk = ac.sdk;
+    g_last_os_version = 0;
+    int afds[2];
+    makeSocketPair(afds);
+    std::thread asrv([&]() { teesim_control_test_handle_connection(afds[0]); });
+    std::string ahello;
+    assert(peerReadFrame(afds[1], ahello, 1000));
+    std::string expectedApi = std::string("\"androidApi\":") + ac.sdk;
+    assert(ahello.find(expectedApi) != std::string::npos);
+    assert(peerWriteFrame(afds[1], "{\"type\":\"hello\",\"role\":\"daemon\",\"protocol\":1}", 1000));
+    std::string cfg = std::string("{\"type\":\"config\",\"epoch\":101,\"profiles\":[{\"id\":\"default\",\"keyboxB64\":\"AQID\",\"osVersion\":")
+        + std::to_string(ac.os_ver) + "}]}";
+    assert(peerWriteFrame(afds[1], cfg, 1000));
+    std::string aack;
+    assert(peerReadFrame(afds[1], aack, 1000));
+    assert(aack == "{\"type\":\"ack\",\"epoch\":101,\"ok\":true,\"profilesApplied\":1,\"profilesFailed\":0}");
+    assert(g_last_os_version == ac.os_ver);
+    close(afds[1]);
+    asrv.join();
+  }
+  g_mock_sdk = "33";
 }
 
 void testAuthAndInvalidFrameRejections() {
@@ -928,8 +955,8 @@ extern "C" {
 
 int __system_property_get(const char *name, char *value) {
   if (std::strcmp(name, "ro.build.version.sdk") == 0) {
-    std::strcpy(value, "33");
-    return 2;
+    std::strcpy(value, g_mock_sdk);
+    return static_cast<int>(std::strlen(g_mock_sdk));
   }
   value[0] = '\0';
   return 0;
@@ -939,7 +966,8 @@ void teesim_cfg_begin(const TsBootInfo *) {
   g_profiles_added = 0;
 }
 
-bool teesim_cfg_add_profile(const TsProfile *) {
+bool teesim_cfg_add_profile(const TsProfile *p) {
+  if (p) g_last_os_version = p->os_version;
   ++g_profiles_added;
   return true;
 }
@@ -1103,10 +1131,336 @@ def test_keybox_status_check() -> dict[str, object]:
             "legacyStatusUnchanged": True}
 
 
+PERSISTENCE_HARNESS = r'''
+#include "keymint_persistence.h"
+
+#include <assert.h>
+#include <fcntl.h>
+#include <map>
+#include <string>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+bool FailingRng(uint8_t*, size_t) { return false; }
+
+bool AllZeroRng(uint8_t* out, size_t len) {
+  memset(out, 0, len);
+  return true;
+}
+
+void WriteFile(const std::string& path, const void* data, size_t len, mode_t mode) {
+  int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+  assert(fd >= 0);
+  assert(fchmod(fd, mode) == 0);
+  assert(km_persist::WriteFull(fd, static_cast<const uint8_t*>(data), len));
+  assert(close(fd) == 0);
+}
+
+void TestSeedIsolationAndLegacyUpgrade(const std::string& base) {
+  const std::string init_marker = base + "/proc1_marker";
+  WriteFile(init_marker, "1", 1, 0600);
+
+  // 1. Fresh instance A probed before post-fs-data creates keystore dir, then
+  //    initialized after post-fs-data -> random non-zero 16-byte seed.
+  const std::string dir_a = base + "/inst_a";
+  bool saw_missing_a = false;
+  bool ready_a = false;
+  std::array<uint8_t, 16> seed_a{};
+  assert(!km_persist::EnsureSeedInDir(dir_a.c_str(), init_marker.c_str(),
+                                      /*early_probe=*/true, &saw_missing_a, &ready_a, &seed_a));
+  assert(saw_missing_a && !ready_a);
+
+  assert(mkdir(dir_a.c_str(), 0700) == 0);
+  // Even if persistent.sqlite appears with an old mtime afterwards, early_probe
+  // already observed the fresh /data state.
+  const std::string db_a = dir_a + "/persistent.sqlite";
+  WriteFile(db_a, "sqlite", 6, 0600);
+  struct timeval old_tv[2] = {{1000000, 0}, {1000000, 0}};
+  assert(utimes(db_a.c_str(), old_tv) == 0);
+
+  assert(km_persist::EnsureSeedInDir(dir_a.c_str(), init_marker.c_str(),
+                                     /*early_probe=*/false, &saw_missing_a, &ready_a, &seed_a));
+  assert(ready_a && !km_persist::IsAllZeroSeed(seed_a));
+
+  // Reboot of instance A reloads exact persisted seed even with FailingRng.
+  bool saw_reboot_a = false;
+  bool ready_reboot_a = false;
+  std::array<uint8_t, 16> seed_reboot_a{};
+  assert(km_persist::EnsureSeedInDir(dir_a.c_str(), init_marker.c_str(),
+                                     /*early_probe=*/true, &saw_reboot_a, &ready_reboot_a,
+                                     &seed_reboot_a, &FailingRng));
+  assert(ready_reboot_a && seed_reboot_a == seed_a);
+
+  // 2. Fresh instance B gets a distinct non-zero 128-bit seed.
+  const std::string dir_b = base + "/inst_b";
+  assert(mkdir(dir_b.c_str(), 0700) == 0);
+  bool saw_b = false;
+  bool ready_b = false;
+  std::array<uint8_t, 16> seed_b{};
+  assert(km_persist::EnsureSeedInDir(dir_b.c_str(), init_marker.c_str(),
+                                     /*early_probe=*/true, &saw_b, &ready_b, &seed_b));
+  assert(ready_b && !km_persist::IsAllZeroSeed(seed_b));
+  assert(seed_a != seed_b);
+
+  // Degenerate all-zero RNG output is clamped away from legacy [0; 16].
+  const std::string dir_clamp = base + "/inst_clamp";
+  assert(mkdir(dir_clamp.c_str(), 0700) == 0);
+  bool saw_c = false;
+  bool ready_c = false;
+  std::array<uint8_t, 16> seed_c{};
+  assert(km_persist::EnsureSeedInDir(dir_clamp.c_str(), init_marker.c_str(),
+                                     /*early_probe=*/false, &saw_c, &ready_c, &seed_c,
+                                     &AllZeroRng));
+  assert(ready_c && !km_persist::IsAllZeroSeed(seed_c) && seed_c[0] == 1);
+
+  // 3. First-boot race without early_probe: persistent.sqlite created AFTER
+  //    init_marker -> classified as fresh (non-zero seed), NOT legacy.
+  const std::string dir_race = base + "/inst_race";
+  assert(mkdir(dir_race.c_str(), 0700) == 0);
+  const std::string init_old = base + "/proc1_early";
+  WriteFile(init_old, "1", 1, 0600);
+  usleep(20000);
+  WriteFile(dir_race + "/persistent.sqlite", "sqlite", 6, 0600);
+  bool saw_race = false;
+  bool ready_race = false;
+  std::array<uint8_t, 16> seed_race{};
+  assert(km_persist::EnsureSeedInDir(dir_race.c_str(), init_old.c_str(),
+                                     /*early_probe=*/false, &saw_race, &ready_race, &seed_race));
+  assert(ready_race && !km_persist::IsAllZeroSeed(seed_race));
+
+  // 4. Legacy upgraded instance: persistent.sqlite mtime strictly precedes
+  //    init_marker ctime -> preserves legacy [0; 16] KEK compatibility.
+  const std::string dir_leg = base + "/inst_legacy";
+  assert(mkdir(dir_leg.c_str(), 0700) == 0);
+  const std::string db_leg = dir_leg + "/persistent.sqlite";
+  WriteFile(db_leg, "legacy-sqlite", 13, 0600);
+  assert(utimes(db_leg.c_str(), old_tv) == 0);
+  const std::string init_new = base + "/proc1_newboot";
+  WriteFile(init_new, "1", 1, 0600);
+
+  bool saw_leg = false;
+  bool ready_leg = false;
+  std::array<uint8_t, 16> seed_leg{};
+  seed_leg.fill(0xff);
+  assert(km_persist::EnsureSeedInDir(dir_leg.c_str(), init_new.c_str(),
+                                     /*early_probe=*/true, &saw_leg, &ready_leg, &seed_leg));
+  assert(ready_leg && km_persist::IsAllZeroSeed(seed_leg));
+
+  // 5. Fail-closed checks: RNG failure, wrong permissions, truncated seed, symlink.
+  const std::string dir_fail = base + "/inst_fail";
+  assert(mkdir(dir_fail.c_str(), 0700) == 0);
+  bool saw_f = false;
+  bool ready_f = false;
+  std::array<uint8_t, 16> seed_f{};
+  assert(!km_persist::EnsureSeedInDir(dir_fail.c_str(), init_new.c_str(),
+                                      /*early_probe=*/false, &saw_f, &ready_f, &seed_f,
+                                      &FailingRng));
+  assert(!ready_f);
+
+  // Wrong mode (0644) on .km_seed fails closed.
+  assert(chmod((dir_a + "/.km_seed").c_str(), 0644) == 0);
+  bool ready_bad_mode = false;
+  assert(!km_persist::EnsureSeedInDir(dir_a.c_str(), init_new.c_str(),
+                                      /*early_probe=*/false, &saw_f, &ready_bad_mode, &seed_f));
+  assert(!ready_bad_mode);
+  assert(chmod((dir_a + "/.km_seed").c_str(), 0600) == 0);
+
+  // Truncated .km_seed fails closed and is NOT overwritten.
+  const std::string dir_trunc = base + "/inst_trunc";
+  assert(mkdir(dir_trunc.c_str(), 0700) == 0);
+  WriteFile(dir_trunc + "/.km_seed", "short", 5, 0600);
+  bool ready_trunc = false;
+  assert(!km_persist::EnsureSeedInDir(dir_trunc.c_str(), init_new.c_str(),
+                                      /*early_probe=*/false, &saw_f, &ready_trunc, &seed_f));
+  assert(!ready_trunc);
+
+  // Symlink .km_seed fails closed.
+  const std::string dir_sym = base + "/inst_sym";
+  assert(mkdir(dir_sym.c_str(), 0700) == 0);
+  assert(symlink((dir_a + "/.km_seed").c_str(), (dir_sym + "/.km_seed").c_str()) == 0);
+  bool ready_sym = false;
+  assert(!km_persist::EnsureSeedInDir(dir_sym.c_str(), init_new.c_str(),
+                                      /*early_probe=*/false, &saw_f, &ready_sym, &seed_f));
+  assert(!ready_sym);
+}
+
+void TestBootConfigPersistenceAndSplitBrain(const std::string& base) {
+  // Verify build property derivation across Android 13, 15, and 16.
+  auto c13 = km_persist::DeriveBuildBootConfig("13", "2022-10-05", "33");
+  assert(c13.os_version == 130000u && c13.os_patchlevel == 202210u &&
+         c13.vendor_patchlevel == 20221005u && c13.boot_patchlevel == 20221005u &&
+         c13.attest_version_tee == 200);
+  auto c15 = km_persist::DeriveBuildBootConfig("15", "2024-12-05", "35");
+  assert(c15.os_version == 150000u && c15.os_patchlevel == 202412u &&
+         c15.vendor_patchlevel == 20241205u && c15.boot_patchlevel == 20241205u &&
+         c15.attest_version_tee == 300);
+  auto c16 = km_persist::DeriveBuildBootConfig("16.0.1", "2026-07-05", "36");
+  assert(c16.os_version == 160001u && c16.os_patchlevel == 202607u &&
+         c16.vendor_patchlevel == 20260705u && c16.boot_patchlevel == 20260705u &&
+         c16.attest_version_tee == 400);
+
+  const std::string dir = base + "/boot_persist";
+  assert(mkdir(dir.c_str(), 0700) == 0);
+
+  // Boot #1 pre-daemon: .km_boot is absent (not corrupt).
+  km_persist::PersistedBootConfig loaded;
+  bool corrupt = true;
+  assert(!km_persist::LoadBootConfigChecked(dir.c_str(), &loaded, &corrupt));
+  assert(!corrupt);
+
+  // Daemon commits non-zero VerifiedBootKey + Android 15 patchlevels on Boot #1.
+  km_persist::PersistedBootConfig daemon_cfg = c15;
+  daemon_cfg.vb_key.assign(32, 0x5a);
+  daemon_cfg.vb_hash.assign(32, 0xa5);
+  daemon_cfg.device_locked = true;
+  daemon_cfg.verified_boot_state = 0;
+  assert(km_persist::SaveBootConfigAtomic(dir.c_str(), daemon_cfg));
+
+  // Boot #2 pre-daemon: cold boot loads exact daemon BootInfo BEFORE daemon starts.
+  km_persist::PersistedBootConfig boot2_cfg;
+  corrupt = true;
+  assert(km_persist::LoadBootConfigChecked(dir.c_str(), &boot2_cfg, &corrupt));
+  assert(!corrupt);
+  assert(boot2_cfg == daemon_cfg);
+
+  // Simulate KEK derivation on Boot #2 pre-daemon: both post-daemon keys from
+  // Boot #1 (minted under daemon_cfg) and pre-daemon SP keys from Boot #1
+  // (minted under c15 zero-VBK) match in [boot2_cfg, c15], while foreign-seed
+  // blobs are rejected.
+  struct FakeBlob {
+    std::array<uint8_t, 16> seed;
+    std::vector<uint8_t> vb_key;
+    uint32_t os_version;
+    uint32_t boot_patchlevel;
+  };
+  std::array<uint8_t, 16> inst_seed{};
+  inst_seed[0] = 0x77;
+  std::array<uint8_t, 16> other_seed{};
+  other_seed[0] = 0x88;
+
+  auto canDecrypt = [](const std::array<uint8_t, 16>& ta_seed,
+                       const km_persist::PersistedBootConfig& ta_cfg,
+                       const FakeBlob& blob) -> int32_t {
+    if (ta_seed != blob.seed || ta_cfg.vb_key != blob.vb_key) return -33;
+    if (blob.os_version != ta_cfg.os_version || blob.boot_patchlevel != ta_cfg.boot_patchlevel) {
+      return (blob.boot_patchlevel < ta_cfg.boot_patchlevel) ? -62 : -33;
+    }
+    return 0;
+  };
+  auto tryBoot2PreDaemon = [&](const FakeBlob& b) -> int32_t {
+    int32_t rc = canDecrypt(inst_seed, boot2_cfg, b);
+    if (rc == -33) rc = canDecrypt(inst_seed, c15, b);
+    return rc;
+  };
+
+  FakeBlob sp_boot1{inst_seed, c15.vb_key, c15.os_version, c15.boot_patchlevel};
+  FakeBlob app_boot1{inst_seed, daemon_cfg.vb_key, daemon_cfg.os_version, daemon_cfg.boot_patchlevel};
+  FakeBlob foreign_app{other_seed, daemon_cfg.vb_key, daemon_cfg.os_version, daemon_cfg.boot_patchlevel};
+  assert(tryBoot2PreDaemon(app_boot1) == 0);
+  assert(tryBoot2PreDaemon(sp_boot1) == 0);
+  assert(tryBoot2PreDaemon(foreign_app) == -33);
+
+  // Tampered permissions or magic on .km_boot fail closed with corrupt=true.
+  assert(chmod((dir + "/.km_boot").c_str(), 0644) == 0);
+  assert(!km_persist::LoadBootConfigChecked(dir.c_str(), &boot2_cfg, &corrupt));
+  assert(corrupt);
+  assert(chmod((dir + "/.km_boot").c_str(), 0600) == 0);
+
+  WriteFile(dir + "/.km_boot", "BAD!xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 44, 0600);
+  corrupt = false;
+  assert(!km_persist::LoadBootConfigChecked(dir.c_str(), &boot2_cfg, &corrupt));
+  assert(corrupt);
+}
+
+void TestConfigSignatureSensitivity() {
+  auto makeSig = [](const char* keybox, int32_t user_id, uint8_t vbk_byte) {
+    std::vector<uint8_t> sig;
+    std::vector<uint8_t> vbk(32, vbk_byte);
+    km_persist::AppendBytesSig(&sig, vbk.data(), vbk.size());
+    km_persist::AppendStrSig(&sig, "default");
+    km_persist::AppendStrSig(&sig, keybox);
+    km_persist::PutLe32(&sig, static_cast<uint32_t>(user_id));
+    return sig;
+  };
+  assert(makeSig("KB_A", 0, 0x11) == makeSig("KB_A", 0, 0x11));
+  assert(makeSig("KB_A", 0, 0x11) != makeSig("KB_B", 0, 0x11));
+  assert(makeSig("KB_A", 0, 0x11) != makeSig("KB_A", 10, 0x11));
+  assert(makeSig("KB_A", 0, 0x11) != makeSig("KB_A", 0, 0x22));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  assert(argc == 2);
+  const std::string base(argv[1]);
+  TestSeedIsolationAndLegacyUpgrade(base);
+  TestBootConfigPersistenceAndSplitBrain(base);
+  TestConfigSignatureSensitivity();
+  return 0;
+}
+'''
+
+
+def test_security_lifecycle_contracts() -> dict[str, object]:
+    compiler = os.environ.get("CXX") or shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+    if not compiler:
+        raise RuntimeError("host_compiler_unavailable")
+
+    # Verify Rust TA K1/K3 source contracts stay wired (instance root_kek + process-wide
+    # MAX_USES_PER_BOOT ledger + router early_boot_ended latching & config dedup).
+    device_rs = (ROOT / "native/xenoid-keymint/rust/teesim-km/src/device.rs").read_text(encoding="utf-8")
+    ops_rs = (ROOT / "native/xenoid-keymint/rust/teesim-km/src/ops.rs").read_text(encoding="utf-8")
+    router_cpp = (ROOT / "native/xenoid-keymint/src/keymint_router.cpp").read_text(encoding="utf-8")
+    require("pub root_kek: [u8; 16]" in device_rs, "device.rs must carry instance-scoped root_kek")
+    require("BOOT_USE_COUNTS" in ops_rs and "KeyMaxOpsExceeded" in ops_rs,
+            "ops.rs must enforce process-wide MAX_USES_PER_BOOT across TA rebuilds")
+    require("g_early_boot_ended" in router_cpp and "g_saved_boot" in router_cpp
+            and "g_active_cfg_sig" in router_cpp,
+            "keymint_router.cpp must latch earlyBootEnded, saved boot RoT, and config signature")
+
+    with tempfile.TemporaryDirectory(prefix="keymint-lifecycle-") as tmp:
+        work = Path(tmp)
+        harness = work / "persistence_harness.cpp"
+        harness.write_text(PERSISTENCE_HARNESS, encoding="ascii")
+        binary = work / "persistence_probe"
+        state_root = work / "state"
+        state_root.mkdir()
+        subprocess.run(
+            [
+                compiler,
+                "-std=c++20",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I", str(KEYMINT_SRC),
+                str(harness),
+                "-o", str(binary),
+            ],
+            check=True,
+            timeout=30,
+        )
+        subprocess.run([str(binary), str(state_root)], check=True, timeout=15)
+
+    return {
+        "ok": True,
+        "instanceSeedIsolation": True,
+        "legacyZeroSeedMigration": True,
+        "firstBootSqliteRaceProtected": True,
+        "corruptSeedAndBootFailClosed": True,
+        "coldBootSavedRoTRecovery": True,
+        "earlyBootLifecycleAndMaxUsesWired": True,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--real-pin", action="store_true", help="also check legacy provenance using local KeyMint objects and history")
-    parser.add_argument("--case", choices=("status-check", "control-channel"),
+    parser.add_argument("--case", choices=("status-check", "control-channel", "security-lifecycle"),
                         help="run only one control proof contract")
     args = parser.parse_args()
     if args.case == "status-check":
@@ -1115,12 +1469,16 @@ def main() -> int:
     if args.case == "control-channel":
         print(json.dumps(test_control_cpp_deadlines_and_protocol(), sort_keys=True))
         return 0
+    if args.case == "security-lifecycle":
+        print(json.dumps(test_security_lifecycle_contracts(), sort_keys=True))
+        return 0
     report = {
         "ok": True,
         "hatPatchFailClosed": test_hat_patch_fail_closed(),
         "syntheticDependencyMigration": test_synthetic_dependency_migration(),
         "controlChannelProbe": test_control_cpp_deadlines_and_protocol(),
         "keyboxStatusProof": test_keybox_status_check(),
+        "securityLifecycleContracts": test_security_lifecycle_contracts(),
     }
     if args.real_pin:
         report["realPinLegacyMigration"] = test_real_pin_legacy_migration()

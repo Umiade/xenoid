@@ -88,6 +88,8 @@ typedef struct {
 
 // Build a TA with the historical default identity (used before any daemon push).
 Ta *teesim_km_init(const uint8_t *keybox_ptr, size_t keybox_len);
+Ta *teesim_km_init_with_kek(const uint8_t *keybox_ptr, size_t keybox_len,
+                            const uint8_t *root_kek_ptr, size_t root_kek_len);
 
 // Build a TA from a fully resolved profile: keybox + security level + patch/OS
 // levels + device-wide verified-boot fields + optional device IDs. Integer
@@ -105,6 +107,15 @@ Ta *teesim_km_init_ex(const uint8_t *keybox_ptr, size_t keybox_len,
                       bool device_locked, int32_t verified_boot_state,
                       int32_t attest_version_tee, int32_t attest_version_strongbox,
                       const TsDeviceIds *ids);
+Ta *teesim_km_init_ex_with_kek(const uint8_t *keybox_ptr, size_t keybox_len,
+                               int32_t security_level, uint32_t os_version,
+                               uint32_t os_patchlevel, uint32_t vendor_patchlevel,
+                               uint32_t boot_patchlevel, const uint8_t *vb_key,
+                               size_t vb_key_len, const uint8_t *vb_hash, size_t vb_hash_len,
+                               bool device_locked, int32_t verified_boot_state,
+                               int32_t attest_version_tee, int32_t attest_version_strongbox,
+                               const TsDeviceIds *ids,
+                               const uint8_t *root_kek_ptr, size_t root_kek_len);
 void teesim_km_destroy(Ta *handle);
 bool teesim_km_is_marked(const uint8_t *blob_ptr, size_t blob_len);
 

@@ -147,6 +147,8 @@ pub struct TaConfig<'a> {
     pub attest_version_strongbox: i32,
     /// Device-ID values to vouch for, or `None` to decline ID attestation.
     pub attestation_ids: Option<AttestationIdInfo>,
+    /// Instance-scoped 128-bit root KEK seed (all-zero only for legacy compatibility).
+    pub root_kek: [u8; 16],
 }
 
 impl<'a> TaConfig<'a> {
@@ -168,6 +170,7 @@ impl<'a> TaConfig<'a> {
             attest_version_tee: 400,
             attest_version_strongbox: 400,
             attestation_ids: None,
+            root_kek: [0u8; 16],
         }
     }
 }
@@ -176,6 +179,13 @@ impl Ta {
     /// Build a TA with the historical defaults, attesting with `keybox_xml`.
     pub fn new(keybox_xml: &str) -> Result<Self, String> {
         Self::new_ex(TaConfig::defaults(keybox_xml))
+    }
+
+    /// Build a TA with the historical defaults and an explicit 128-bit root KEK seed.
+    pub fn new_with_kek(keybox_xml: &str, root_kek: [u8; 16]) -> Result<Self, String> {
+        let mut cfg = TaConfig::defaults(keybox_xml);
+        cfg.root_kek = root_kek;
+        Self::new_ex(cfg)
     }
 
     /// Build a TA from a fully resolved profile configuration.
@@ -216,7 +226,7 @@ impl Ta {
             .clone()
             .map(|info| Box::new(info) as Box<dyn RetrieveCertSigningInfo>);
         let dev = Implementation {
-            keys: Box::new(device::Keys),
+            keys: Box::new(device::Keys { root_kek: cfg.root_kek }),
             sign_info: signing_provider,
             attest_ids,
             // Rollback-resistant keys are declined (no secure-deletion store).

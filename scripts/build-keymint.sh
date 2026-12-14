@@ -68,11 +68,18 @@ if phentsize < 56 or phnum == 0 or phoff + phentsize * phnum > len(data):
 if shentsize < 64 or shnum == 0 or shoff + shentsize * shnum > len(data):
     fail("artifact_sections_invalid")
 has_interp = False
+has_load = False
 for index in range(phnum):
-    p_type = struct.unpack_from("<I", data, phoff + index * phentsize)[0]
-    if p_type == 3:
+    seg_off = phoff + index * phentsize
+    p_type = struct.unpack_from("<I", data, seg_off)[0]
+    p_align = struct.unpack_from("<Q", data, seg_off + 48)[0]
+    if p_type == 1:
+        has_load = True
+        if p_align < 16384 or (p_align & (p_align - 1)) != 0:
+            fail("artifact_alignment_invalid")
+    elif p_type == 3:
         has_interp = True
-if not has_interp:
+if not has_load or not has_interp:
     fail("artifact_not_executable")
 sections = []
 for index in range(shnum):

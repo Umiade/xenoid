@@ -110,4 +110,39 @@ public class KeyboxManagerTest {
             assertEquals(1, attempts.get());
         }
     }
+
+    @Test public void controlFramePreservesAndroid15And16OsVersionsAndMultiOemDeviceIds() throws Exception {
+        Object[][] osCases = new Object[][]{
+            {130000, 202210, 20221005, "google", "raven", "Pixel 6 Pro"},
+            {150000, 202504, 20250405, "Nothing", "Spacewar", "A063"},
+            {160000, 202506, 20250605, "Sony", "pdx246", "XQ-ES54"},
+        };
+        for (Object[] tc : osCases) {
+            int osVersion = (Integer) tc[0];
+            int osPatch = (Integer) tc[1];
+            int fullPatch = (Integer) tc[2];
+            JSONObject remainder = new JSONObject()
+                    .put("mode", "generation")
+                    .put("securityLevel", 1)
+                    .put("osVersion", osVersion)
+                    .put("osPatchLevel", osPatch)
+                    .put("vendorPatchLevel", fullPatch)
+                    .put("bootPatchLevel", fullPatch)
+                    .put("deviceIds", new JSONObject()
+                            .put("brand", tc[3])
+                            .put("device", tc[4])
+                            .put("model", tc[5]));
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            KeyboxManager.writeControlFrame(output, "fixture".getBytes(StandardCharsets.UTF_8),
+                    seed(7), EPOCH, remainder, true);
+            JSONObject parsed = new JSONObject(output.toString(StandardCharsets.UTF_8.name()));
+            JSONObject profile = parsed.getJSONArray("profiles").getJSONObject(0);
+            assertEquals(osVersion, profile.getInt("osVersion"));
+            assertEquals(osPatch, profile.getInt("osPatchLevel"));
+            assertEquals(fullPatch, profile.getInt("vendorPatchLevel"));
+            assertEquals(tc[3], profile.getJSONObject("deviceIds").getString("brand"));
+            assertEquals(tc[4], profile.getJSONObject("deviceIds").getString("device"));
+            assertEquals(tc[5], profile.getJSONObject("deviceIds").getString("model"));
+        }
+    }
 }
