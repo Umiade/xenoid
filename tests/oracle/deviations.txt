@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Intentional, documented deviations between physical reference hardware
+# (tests/oracle/expected/<profile>.txt) and Xenoid runtime surfaces.
+#
+# Format:
+#   profile | key | xenoid_value | reason
+#
+# Rules:
+# - Use '*' for runtime-wide architectural deviations across all profiles.
+# - Two-way enforcement: if Xenoid's actual output matches the expected hardware
+#   value, oracle.py fails with stale_deviation so obsolete entries are removed.
+# - If Xenoid's actual output drifts to a third value, oracle.py fails with
+#   deviation_drifted.
+
+* | google.offline_seeded_fcm | unsupported | offline-seeded regeneration disables check-in so cloudMessaging reports unsupported (offline-checkin-disabled)
+* | google.signature_model | restricted-spoofing | microG GmsCore v2 uses restricted signature spoofing for com.google.android.gms instead of stock Google signing
+* | hal.camera_level | limited | virtual Camera2 AIDL HAL targets LIMITED (hardwareLevel=0) and intentionally withholds FULL and RAW capabilities
+* | hal.drm_mode | widevine-l3-identity-aidl | standalone Widevine AIDL HAL serves L3 securityLevel and deviceUniqueId without hardware L1 license decryption
+* | keymint.execution | software-ta-tee1 | standalone KeyMint v4 AIDL HAL embeds the in-process reference TA at TEE security level 1 without hardware TEE isolation
+* | storage.privileged_backing_fs | ext4 | host grow-only userdata persistence image stays ext4 for UID<10000 maintenance while unprivileged and isolated apps observe f2fs
+pixel-6-pro-a13 | keymint.strongbox | unsupported | physical Pixel 6 Pro ships Titan M2 StrongBox whereas Xenoid exposes KeyMint TEE level without StrongBox
+pixel-6-pro-a16 | keymint.strongbox | unsupported | physical Pixel 6 Pro ships Titan M2 StrongBox whereas Xenoid exposes KeyMint TEE level without StrongBox

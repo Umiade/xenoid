@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Physical hardware reference contract: Nothing Phone (1) (Spacewar / A063) on Android 15 (API 35).
+# Intentional Xenoid runtime deviations from physical hardware live in ../deviations.txt.
+@ android.api: 35
+@ android.first_api: 31
+@ android.release: 15
+@ arch.abi: arm64-v8a
+@ arch.isa_tier: armv8.2
+@ build.brand: Nothing
+@ build.device: Spacewar
+@ build.hardware: qcom
+@ build.manufacturer: Nothing
+@ build.model: A063
+@ build.platform: lahaina
+@ build.sku: ROW
+@ build.tags: release-keys
+@ build.type: user
+@ cpu.core_count: 8
+@ cpu.implementer: 0x41
+@ cpu.topology: 4xCortex-A55+4xCortex-A78
+@ display.dpi: 420
+@ display.fb_name: msm_drm
+@ display.height: 2400
+@ display.refresh_hz: 120
+@ display.width: 1080
+@ google.offline_seeded_fcm: supported
+@ google.signature_model: stock-google-signed
+@ gpu.renderer: Adreno (TM) 642L
+@ gpu.vendor: Qualcomm
+@ gpu.vendor_family: qualcomm_adreno
+@ gpu.vk_driver_id: 8
+@ gpu.vk_vendor_id: 0x5143
+@ hal.camera_count: 2
+@ hal.camera_level: full
+@ hal.drm_mode: widevine-l1-full
+@ hal.sensor_count: 16
+@ input.touchscreen: fts_ts
+@ kernel.major_minor: 5.4
+@ kernel.tty: ttyMSM0
+@ keymint.attestation_version: 300
+@ keymint.execution: hardware-tee
+@ keymint.strongbox: unsupported
+@ memory.gib: 8
+@ radio.backend: aidl-radio-v1
+@ radio.bluetooth_oui: 04:5A:3D
+@ radio.imei_tac: 35077886
+@ radio.lte_band_count: 21
+@ soc.family: qcom_sm
+@ soc.model: SM7325
+@ storage.capacity_gb: 128GB
+@ storage.mount_source: /dev/block/platform/soc/1d84000.ufshc/by-name/userdata
+@ storage.privileged_backing_fs: f2fs
+@ storage.technology: UFS 3.1
+@ storage.unprivileged_fs: f2fs
+@ __end__: ok

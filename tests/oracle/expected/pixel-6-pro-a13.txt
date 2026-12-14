@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Physical hardware reference contract: Google Pixel 6 Pro (raven) on Android 13 (API 33).
+# Intentional Xenoid runtime deviations from physical hardware live in ../deviations.txt.
+@ android.api: 33
+@ android.first_api: 31
+@ android.release: 13
+@ arch.abi: arm64-v8a
+@ arch.isa_tier: armv8.2
+@ build.brand: google
+@ build.device: raven
+@ build.hardware: raven
+@ build.manufacturer: Google
+@ build.model: Pixel 6 Pro
+@ build.platform: gs101
+@ build.sku: G8V0U
+@ build.tags: release-keys
+@ build.type: user
+@ cpu.core_count: 8
+@ cpu.implementer: 0x41
+@ cpu.topology: 4xCortex-A55+2xCortex-A76+2xCortex-X1
+@ display.dpi: 560
+@ display.fb_name: exynos-drm
+@ display.height: 3120
+@ display.refresh_hz: 120
+@ display.width: 1440
+@ google.offline_seeded_fcm: supported
+@ google.signature_model: stock-google-signed
+@ gpu.renderer: Mali-G78
+@ gpu.vendor: ARM
+@ gpu.vendor_family: arm_mali
+@ gpu.vk_driver_id: 9
+@ gpu.vk_vendor_id: 0x13b5
+@ hal.camera_count: 2
+@ hal.camera_level: full
+@ hal.drm_mode: widevine-l1-full
+@ hal.sensor_count: 18
+@ input.touchscreen: sec_touchscreen
+@ kernel.major_minor: 5.10
+@ kernel.tty: ttySAC0
+@ keymint.attestation_version: 200
+@ keymint.execution: hardware-tee
+@ keymint.strongbox: supported
+@ memory.gib: 12
+@ radio.backend: legacy-vendor-ril
+@ radio.bluetooth_oui: F4:F5:E8
+@ radio.imei_tac: 35180461
+@ radio.lte_band_count: 29
+@ soc.family: google_gs
+@ soc.model: Tensor
+@ storage.capacity_gb: 128GB
+@ storage.mount_source: /dev/block/platform/14700000.ufs/by-name/userdata
+@ storage.privileged_backing_fs: f2fs
+@ storage.technology: UFS 3.1
+@ storage.unprivileged_fs: f2fs
+@ __end__: ok
