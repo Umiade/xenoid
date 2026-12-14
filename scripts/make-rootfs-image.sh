@@ -247,7 +247,7 @@ mkdir -m 0700 -- '$work_dir'"
   host_extract "$cid" "$work_dir"
   "${DOCKER[@]}" rm -f "$cid" >/dev/null 2>&1 || true
   cid=""
-  host_sh "$(cat <<EOF
+  IFS= read -r -d '' ROOTFS_BUILD_SCRIPT <<EOF || true
 set -e
 export E2FSPROGS_FAKE_TIME=0 SOURCE_DATE_EPOCH=0
 cd '$work_dir'
@@ -326,13 +326,13 @@ chmod 0644 '$VOL_PATH/.xenoid-rootfs.img.source.sha256.$$'
 mv '$VOL_PATH/.xenoid-rootfs.img.source.sha256.$$' '$VOL_PATH/xenoid-rootfs.img.source.sha256'
 sync -f '$VOL_PATH'
 EOF
-)"
+  host_sh "$ROOTFS_BUILD_SCRIPT"
   cleanup_rootfs_build
   trap - EXIT
   echo "rootfs image rebuilt"
 fi
 
-ROOTFS_INFO="$(host_sh "$(cat <<EOF
+IFS= read -r -d '' ROOTFS_INFO_SCRIPT <<EOF || true
 set -eu
 rootfs='$VOL_PATH/xenoid-rootfs.img'
 [ -f "\$rootfs" ] && [ ! -L "\$rootfs" ] && [ -s "\$rootfs" ] &&
@@ -360,7 +360,7 @@ if [ '$STORAGE_TRANSACTION' != - ] && [ -e "\$backup" ]; then
   printf 'XENOID_ROOTFS_BACKUP_SIZE=%s\n' "\$(stat -c %s -- "\$backup")"
 fi
 EOF
-)")"
+ROOTFS_INFO="$(host_sh "$ROOTFS_INFO_SCRIPT")"
 
 DATA_PATH="$VOL_PATH/xenoid-data.img"
 SOURCE_VOL_PATH=""
@@ -370,7 +370,7 @@ if [[ "$DATA_ACTION" == "migrate" ]]; then
   [[ -n "$SOURCE_VOL_PATH" ]] || { echo "cannot resolve legacy Docker volume" >&2; exit 1; }
 fi
 
-data_info="$(host_sh "$(cat <<EOF
+IFS= read -r -d '' DATA_SCRIPT <<EOF || true
 set -eu
 target='$DATA_PATH'
 tmp='$VOL_PATH/.xenoid-data.img.$STORAGE_TRANSACTION.new'
@@ -694,7 +694,7 @@ case "\$action" in
     ;;
 esac
 EOF
-)" )"
+data_info="$(host_sh "$DATA_SCRIPT")"
 printf '%s\n' "$ROOTFS_INFO"
 printf '%s\n' "$data_info"
 echo "OK rootfs=$VOL_PATH/xenoid-rootfs.img data=$DATA_PATH action=$DATA_ACTION"
