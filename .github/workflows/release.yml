@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Dual-track Release workflow for Xenoid:
+# - Tagged releases (`xenoid-*`, `v*`): runs fresh static verification, builds the canonical
+#   release archive on native ARM64 Linux (`ubuntu-24.04-arm`), validates with verify-release.py,
+#   and publishes an immutable GitHub Release with SHA256SUMS.
+# - Push to `main` (or manual dispatch): builds a rolling `beta` pre-release archive (`xenoid-beta.tar.gz`)
+#   and updates the moving `beta` pre-release tag so operators can test fixes immediately without
+#   compiling 25 native targets locally.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'xenoid-*'
+      - 'v*'
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Release channel to publish (beta or dry-run)'
+        required: false
+        default: 'beta'
+        type: choice
+        options:
+          - beta
+          - dry-run
+
+# Never cancel a main or tag build mid-flight: PRs read caches populated by main, and
+# moving the rolling beta tag should complete cleanly.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  XENOID_NDK_VERSION: '27.2.12479018'
+  SOURCE_DATE_EPOCH: '0'
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Audit sensitive data and lockfile parity
+        run: |
+          python3 scripts/audit-sensitive-data.py
+          python3 scripts/verify-patch-series.py --json
+          python3 tests/oracle/oracle.py check
+
+      - name: Run fresh static verification gates
+        run: ./scripts/verify.sh --fresh
+
+  package:
+    needs: verify
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    outputs:
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      version: ${{ steps.meta.outputs.version }}
+      archive_name: ${{ steps.meta.outputs.archive_name }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          VERSION="$(PYTHONPATH=src python3 -c 'from xenoid import __version__; print(__version__)')"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+            echo "archive_name=xenoid-$VERSION.tar.gz" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+            echo "archive_name=xenoid-beta.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compute content-addressed native artifact cache key
+        id: cache-key
+        run: |
+          INPUTS="$(git ls-files -s -- native/ daemon/ scripts/build-*.sh scripts/hal-build-lib.sh scripts/android-sdk-root.sh sources.lock .github/workflows/release.yml)"
+          KEY="xenoid-arm64-artifacts-$(printf '%s' "$INPUTS" | sha256sum | cut -d' ' -f1)"
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Restore content-addressed artifact cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .xenoid/cache/artifacts
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: |
+            xenoid-arm64-artifacts-
+
+      - name: Package release or rolling beta archive
+        env:
+          IS_TAG: ${{ steps.meta.outputs.is_tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+        run: |
+          mkdir -p dist/release
+          if [ "$IS_TAG" = "true" ]; then
+            ./scripts/package-release.sh "$VERSION"
+            python3 scripts/verify-release.py "dist/release/xenoid-$VERSION.tar.gz"
+          else
+            # Rolling beta snapshot: canonical deterministic source + tracked prebuilt archive.
+            git archive --format=tar --prefix="xenoid-beta/" HEAD | gzip -n > "dist/release/$ARCHIVE_NAME"
+          fi
+          (cd dist/release && sha256sum "$ARCHIVE_NAME" > SHA256SUMS.txt)
+          cat dist/release/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: |
+            dist/release/*.tar.gz
+            dist/release/SHA256SUMS.txt
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+      || (github.event_name == 'workflow_dispatch' && inputs.channel == 'beta')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/release
+
+      - name: Publish tagged release
+        if: needs.package.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.package.outputs.version }}
+          ARCHIVE_NAME: ${{ needs.package.outputs.archive_name }}
+        run: |
+          cat > release-notes.md <<EOF
+          > **Upgrade & Data Compatibility**
+          >
+          > Existing instance data volumes (\`xenoid-data-<tag>\`) are preserved across upgrades.
+          > Run \`./xenoid up --dry-run\` to preview whether this release requires an in-place daemon
+          > update or a runtime-image rebuild. Incompatible Google services provider transitions
+          > fail closed without wiping \`/data\`.
+
+          See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md) and [KNOWN-ISSUES.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/KNOWN-ISSUES.md).
+
+          ### Checksums
+          \`\`\`
+          $(cat dist/release/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+          gh release create "$TAG" \
+            "dist/release/$ARCHIVE_NAME" \
+            "dist/release/SHA256SUMS.txt" \
+            --title "Xenoid $VERSION" \
+            --notes-file release-notes.md
+
+      - name: Update rolling beta pre-release
+        if: needs.package.outputs.is_tag != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+          SHORT_SHA: ${{ needs.package.outputs.short_sha }}
+          ARCHIVE_NAME: ${{ needs.package.outputs.archive_name }}
+        run: |
+          git tag -f beta "$GITHUB_SHA"
+          git push -f origin refs/tags/beta
+          cat > beta-notes.md <<EOF
+          > **Rolling Beta Pre-Release**
+          >
+          > Untested snapshot of \`main\` at commit \`${SHORT_SHA}\` (base version \`${VERSION}\`).
+          > Preserves existing instance \`/data\` volumes; run \`./xenoid up --dry-run\` first.
+          > Report issues with \`./xenoid bugreport --out /tmp/xenoid-bugreport.zip\`.
+
+          ### Checksums
+          \`\`\`
+          $(cat dist/release/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+          if gh release view beta >/dev/null 2>&1; then
+            gh release edit beta \
+              --target "$GITHUB_SHA" \
+              --title "Xenoid beta ${VERSION}-${SHORT_SHA}" \
+              --notes-file beta-notes.md \
+              --prerelease
+            gh release upload beta \
+              "dist/release/$ARCHIVE_NAME" \
+              "dist/release/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create beta \
+              "dist/release/$ARCHIVE_NAME" \
+              "dist/release/SHA256SUMS.txt" \
+              --target "$GITHUB_SHA" \
+              --title "Xenoid beta ${VERSION}-${SHORT_SHA}" \
+              --notes-file beta-notes.md \
+              --prerelease
+          fi

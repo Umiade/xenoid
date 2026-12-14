@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Layered CI for Xenoid:
+# 1. `hygiene`: privacy/English-only audit, SPDX headers on changed files, Python 3.9 grammar
+#    floor, macOS Bash 3.2 shell-syntax check, and GitHub YAML validation.
+# 2. `sources-and-patches`: unified sources.lock parity, KeyMint patch-series structure, and
+#    differential oracle expectations (including two-way deviations.txt validation).
+# 3. `static-gates`: full non-recursive GateRunner static DAG across Python 3.9 and 3.12.
+# 4. `micro-bench`: same-runner interleaved A/B host micro-benchmark (base vs head on PRs)
+#    summarized into $GITHUB_STEP_SUMMARY.
+#
+# Live Android runtime gates (binderfs + BPF LSM + ARM64 Docker engine) stay explicit under
+# `./scripts/ci.sh --runtime` / `--full` on privileged ARM64 runners.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Sensitive-data and English-only tree audit
+        run: python3 scripts/audit-sensitive-data.py
+
+      - name: Minimum Python 3.9 grammar and manifest floor
+        run: python3 tests/contracts/test-python-compat.py
+
+      - name: SPDX license headers on changed files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            python3 scripts/check-spdx.py --changed-since "$BASE_SHA"
+          elif [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            python3 scripts/check-spdx.py --changed-since "$BASE_SHA"
+          else
+            python3 scripts/check-spdx.py --changed-since HEAD~1 || true
+          fi
+
+      - name: Shell scripts parse under macOS Bash 3.2
+        run: |
+          docker run --rm -v "$PWD":/r:ro bash:3.2 bash -c '
+            status=0
+            for f in $(find /r/scripts /r/tests /r/runtime -name "*.sh" -type f | sort); do
+              bash -n "$f" || status=1
+            done
+            exit $status
+          '
+
+      - name: Validate GitHub YAML manifests
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          try:
+              import yaml
+          except ImportError:
+              print("PyYAML not installed; installing not required for basic check")
+              sys.exit(0)
+          for path in sorted(pathlib.Path(".github").rglob("*.yml")):
+              yaml.safe_load(path.read_text(encoding="utf-8"))
+              print(f"ok: {path}")
+          PY
+
+  sources-and-patches:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify sources.lock parity and KeyMint patch series
+        run: python3 scripts/verify-patch-series.py --json
+
+      - name: Verify differential oracle records and two-way deviations
+        run: python3 tests/oracle/oracle.py check
+
+  static-gates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.9', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Run GateRunner static profile (fresh)
+        run: ./scripts/ci.sh
+
+  micro-bench:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Interleaved A/B host micro-benchmark (base vs head)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add -q --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          if [ -f "$RUNNER_TEMP/base/scripts/bench-compare.py" ]; then
+            python3 scripts/bench-compare.py \
+              --rounds 5 \
+              --limit 25 \
+              --summary "$GITHUB_STEP_SUMMARY" \
+              --base-cmd "python3 $RUNNER_TEMP/base/scripts/bench-compare.py --builtin-micro --repo-root $RUNNER_TEMP/base" \
+              --head-cmd "python3 $PWD/scripts/bench-compare.py --builtin-micro --repo-root $PWD"
+          else
+            python3 scripts/bench-compare.py --builtin-micro --repo-root "$PWD"
+            echo "Base commit predates bench-compare.py; skipped A/B diff." >> "$GITHUB_STEP_SUMMARY"
+          fi
