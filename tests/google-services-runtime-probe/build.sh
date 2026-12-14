@@ -36,7 +36,7 @@ WORK="$OUT/work"
 APK="$OUT/google-services-runtime-probe.apk"
 rm -rf "$WORK"
 mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/res/values"
-python3 - "$ROOT/scripts/patch-services-runtime.py" "$WORK/res/values/signature.xml" <<'PY'
+python3 - "$ROOT/runtime/patchers/patch-services-runtime.py" "$WORK/res/values/signature.xml" <<'PY'
 import ast
 import hashlib
 import sys

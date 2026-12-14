@@ -359,7 +359,7 @@ RADIO_CONFIG_VINTF="$ARTIFACT_ROOT/native/xenoid-radio-config/android.hardware.r
   echo "missing runtime/redroid/xenoid-hardware-features.xml" >&2
   exit 1
 }
-python3 "$ROOT/scripts/smoke-hardware-features.py" --contract "$HARDWARE_FEATURES" >/dev/null
+python3 "$ROOT/tests/smoke/smoke-hardware-features.py" --contract "$HARDWARE_FEATURES" >/dev/null
 for artifact in \
   "$DAEMON" "$STREAMER" "$INPUT" "$HIDE" "$OVERLAY" "$PROFILE" "$NETCTL" \
   "$PROP_AREA" "$PIVOT" "$ZYGOTE" "$SENSORSHAL" "$GRALLOC" \
@@ -522,7 +522,7 @@ if services != 1 or capabilities != 1:
 path.write_text("".join(lines), encoding="utf-8")
 PY_NETD
     fi
-    _props_args=("$ROOT/scripts/patch-runtime-props.py" "$_stock" "$OUT/payload/props" --profile "$ARCHETYPE_PROFILE")
+    _props_args=("$ROOT/runtime/patchers/patch-runtime-props.py" "$_stock" "$OUT/payload/props" --profile "$ARCHETYPE_PROFILE")
     if [[ -n "${XENOID_EXPECT_BUILD_PRODUCT:-}" ]]; then
       _props_args+=(--expect-build-product "$XENOID_EXPECT_BUILD_PRODUCT")
     fi
@@ -530,16 +530,16 @@ PY_NETD
       _props_args+=(--setupwizard-mode DISABLED)
     fi
     python3 "${_props_args[@]}"
-    python3 "$ROOT/scripts/patch-app-process-needed.py" "$OUT/payload/app_process64"
-    python3 "$ROOT/scripts/patch-servicemanager-needed.py" "$OUT/payload/toybox" --library libpiex_shim.so
-    python3 "$ROOT/scripts/patch-servicemanager-needed.py" "$OUT/payload/toolbox" --library libpiex_shim.so
+    python3 "$ROOT/runtime/patchers/patch-app-process-needed.py" "$OUT/payload/app_process64"
+    python3 "$ROOT/runtime/patchers/patch-servicemanager-needed.py" "$OUT/payload/toybox" --library libpiex_shim.so
+    python3 "$ROOT/runtime/patchers/patch-servicemanager-needed.py" "$OUT/payload/toolbox" --library libpiex_shim.so
     # servicemanager loads the isolated-inventory shim as a leading dependency
     # the same way app_process64 loads libpiex_shim.so; its string table has no
     # in-segment padding, so the sibling patcher relocates it to end of file.
-    python3 "$ROOT/scripts/patch-servicemanager-needed.py" "$OUT/payload/servicemanager" --library libxenoid_svcman.so
-    python3 "$ROOT/scripts/patch-runtime-libselinux.py" "$OUT/payload/libselinux.so"
+    python3 "$ROOT/runtime/patchers/patch-servicemanager-needed.py" "$OUT/payload/servicemanager" --library libxenoid_svcman.so
+    python3 "$ROOT/runtime/patchers/patch-runtime-libselinux.py" "$OUT/payload/libselinux.so"
     if [[ "$ARCH_API" == "33" ]]; then
-      python3 "$ROOT/scripts/patch-telephony-legacy-lte-band.py" \
+      python3 "$ROOT/runtime/patchers/patch-telephony-legacy-lte-band.py" \
         "$OUT/payload/telephony-common.base.jar" "$OUT/payload/telephony-common.jar"
       rm -f "$OUT/payload/telephony-common.base.jar"
     else
@@ -556,7 +556,7 @@ PY_NETD
       echo "unsupported Google services provider for services.jar policy: $GOOGLE_PROVIDER" >&2
       exit 1
     fi
-    python3 "$ROOT/scripts/patch-services-runtime.py" \
+    python3 "$ROOT/runtime/patchers/patch-services-runtime.py" \
       "$OUT/payload/services.jar" "$OUT/payload/services.runtime.jar" \
       --google-provider "$_services_provider"
     mv "$OUT/payload/services.runtime.jar" "$OUT/payload/services.jar"
@@ -626,9 +626,9 @@ for arg, expected in zip(sys.argv[1:], expected_hashes):
 PY3
     fi
     rm -f "$OUT/payload/gralloc.base.redroid.so"
-    python3 "$ROOT/scripts/patch-native-runtime-so.py" keymaster "$OUT/payload/libpuresoftkeymasterdevice.so" >/dev/null
-    python3 "$ROOT/scripts/patch-native-runtime-so.py" android-runtime "$OUT/payload/libandroid_runtime.so" >/dev/null
-    python3 "$ROOT/scripts/patch-native-runtime-so.py" libui "$OUT/payload/libui.so" >/dev/null
+    python3 "$ROOT/runtime/patchers/patch-native-runtime-so.py" keymaster "$OUT/payload/libpuresoftkeymasterdevice.so" >/dev/null
+    python3 "$ROOT/runtime/patchers/patch-native-runtime-so.py" android-runtime "$OUT/payload/libandroid_runtime.so" >/dev/null
+    python3 "$ROOT/runtime/patchers/patch-native-runtime-so.py" libui "$OUT/payload/libui.so" >/dev/null
     rm -rf "$_stock"
   else
     echo "failed to create extraction container from $IMAGE" >&2

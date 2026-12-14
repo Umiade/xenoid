@@ -1006,7 +1006,7 @@ class ResearchController:
         self._helper_script = (
             Path(helper_script).resolve()
             if helper_script is not None
-            else (runtime.context.project_root / "scripts" / "xenoid-research-helper.sh").resolve()
+            else (runtime.context.project_root / "runtime" / "engine" / "xenoid-research-helper.sh").resolve()
         )
         self._restart_callback = restart_callback
         self._logcat_ring = LogcatRingBuffer(
@@ -1272,7 +1272,7 @@ class ResearchController:
         except OSError as exc:
             raise ResearchError(
                 "research_helper_missing",
-                "scripts/xenoid-research-helper.sh is missing",
+                "runtime/engine/xenoid-research-helper.sh is missing",
                 schema=schema,
             ) from exc
 

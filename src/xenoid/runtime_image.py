@@ -192,15 +192,15 @@ _DOCKER_MANIFEST_ENTRY_FIELDS = _go_json_fields(
 _APKTOOL_NAME = "APKTOOL_SHA256"
 _CONTEXT_INPUT_PATHS = (
     "scripts/make-runtime-context.sh",
-    "scripts/smoke-hardware-features.py",
-    "scripts/patch-runtime-props.py",
-    "scripts/patch-app-process-needed.py",
-    "scripts/patch-servicemanager-needed.py",
+    "tests/smoke/smoke-hardware-features.py",
+    "runtime/patchers/patch-runtime-props.py",
+    "runtime/patchers/patch-app-process-needed.py",
+    "runtime/patchers/patch-servicemanager-needed.py",
     "scripts/generate-microg-policy-modern.py",
-    "scripts/patch-native-runtime-so.py",
-    "scripts/patch-runtime-libselinux.py",
-    "scripts/patch-services-runtime.py",
-    "scripts/patch-telephony-legacy-lte-band.py",
+    "runtime/patchers/patch-native-runtime-so.py",
+    "runtime/patchers/patch-runtime-libselinux.py",
+    "runtime/patchers/patch-services-runtime.py",
+    "runtime/patchers/patch-telephony-legacy-lte-band.py",
     "scripts/xenoid_archive.py",
     "examples/fingerprints/pixel-raven-android13.json",
 )

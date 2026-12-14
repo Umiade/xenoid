@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$ROOT/native/xenoid-ebpf"
 if [[ ! "${XENOID_SHARED_PROTECTION_CAPABILITY:-}" =~ ^[0-9a-f]{64}$ ]]; then
-  exec python3 "$ROOT/scripts/with-shared-protection-lock.py" "$0" "$@"
+  exec python3 "$ROOT/runtime/engine/with-shared-protection-lock.py" "$0" "$@"
 fi
 MODE=""; COLIMA_PROFILE=""; SSH_TARGET=""; SSH_PORT=""; INPUT_DIGEST=""; TRANSACTION=""; ARTIFACT_SHA=""; ACTION=stage; DRY=0
 while [[ $# -gt 0 ]]; do

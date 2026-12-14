@@ -21,8 +21,8 @@ More-specific and third-party terms take precedence for their covered material:
 - data/cellular is governed by the notices collected in
   data/cellular/LICENSES.txt.
 - The optional mihomo proxy engine identified by
-  scripts/proxy-engine-assets.json is GPL-3.0-only and is not relicensed by
-  Xenoid.
+  runtime/engine/proxy-engine-assets.json is GPL-3.0-only and is not
+  relicensed by Xenoid.
 - redroid images, Frida, MindTheGapps, Google applications, operator-supplied
   keyboxes, and other externally obtained assets remain under their respective
   upstream terms. Imported proprietary assets are not part of the Xenoid source

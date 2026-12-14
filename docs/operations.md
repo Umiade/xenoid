@@ -267,8 +267,8 @@ Known issue — Phonesky self-update: the Play Store may self-update the pinned 
 Focused smoke commands are explicit validation operations. They do not call doctor from inside the runtime transaction, and production convergence/regeneration never calls them:
 
 ```bash
-./scripts/smoke-google-services-runtime.sh --instance play
-./scripts/smoke-google-services-convergence.sh --instance play
+./tests/smoke/smoke-google-services-runtime.sh --instance play
+./tests/smoke/smoke-google-services-convergence.sh --instance play
 ```
 
 The runtime smoke uses an ordinary non-debuggable probe to validate component/signature policy, authenticator, broker, FCM registrar, fused provider, Store launcher, process stability, and the negative signature-spoof boundary. Once-per-release cloud/API and Play Store operations are separate release-gate inputs and may be reflected publicly only through sanitized `evidence/google-services-release.json`.

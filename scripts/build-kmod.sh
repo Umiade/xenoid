@@ -2,7 +2,7 @@
 # Stage, publish, install, or maintenance-unload the shared kernel module.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; SRC="$ROOT/native/xenoid-kmod"
-if [[ ! "${XENOID_SHARED_PROTECTION_CAPABILITY:-}" =~ ^[0-9a-f]{64}$ ]]; then exec python3 "$ROOT/scripts/with-shared-protection-lock.py" "$0" "$@"; fi
+if [[ ! "${XENOID_SHARED_PROTECTION_CAPABILITY:-}" =~ ^[0-9a-f]{64}$ ]]; then exec python3 "$ROOT/runtime/engine/with-shared-protection-lock.py" "$0" "$@"; fi
 MODE=""; COLIMA_PROFILE=""; SSH_TARGET=""; SSH_PORT=""; INPUT_DIGEST=""; ARTIFACT_SHA=""; ROLLBACK_INPUT=""; ROLLBACK_SHA=""; TRANSACTION=""; ACTION=stage; MAINTENANCE=0; DRY=0
 while [[ $# -gt 0 ]]; do case "$1" in
   --colima) MODE=colima; shift;; --colima-profile) COLIMA_PROFILE="${2:-}"; shift 2;; --local) MODE=local; shift;; --ssh) MODE=ssh; SSH_TARGET="${2:-}"; shift 2;; --ssh-port) SSH_PORT="${2:-}"; shift 2;;

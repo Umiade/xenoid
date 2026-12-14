@@ -305,7 +305,7 @@ class SnapshotStore:
                  "snapshot_clone_recovery_required")
 
     def _engine(self, action: str, operation_id: str, **options: Any) -> dict[str, Any]:
-        helper = self.context.project_root / "scripts" / "xenoid-snapshot-helper.sh"
+        helper = self.context.project_root / "runtime" / "engine" / "xenoid-snapshot-helper.sh"
         try:
             with helper.open("r", encoding="ascii") as stream:
                 script = stream.read(65537)

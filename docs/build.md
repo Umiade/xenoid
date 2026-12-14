@@ -46,8 +46,8 @@ short-body rejection, deferred TLS handshakes, default non-loopback TLS guards,
 and the explicit insecure-HTTP test opt-in:
 
 ```bash
-python3 scripts/test-mcp-contract.py
-python3 scripts/test-remote-service.py
+python3 tests/contracts/test-mcp-contract.py
+python3 tests/contracts/test-remote-service.py
 ```
 
 The HTTP contract opens a temporary loopback listener. Sandboxed development
@@ -57,13 +57,13 @@ runtime or an external network.
 ## Instance storage contracts
 
 ```bash
-python3 scripts/test-instance-storage.py
+python3 tests/contracts/test-instance-storage.py
 ```
 
 Profile-driven Android storage surfaces:
 
 ```bash
-python3 scripts/smoke-storage-surfaces.py
+python3 tests/smoke/smoke-storage-surfaces.py
 ```
 
 Covers fresh initialization, pending recovery, tagged adoption, committed hard-failure, legacy migration with backup, safe container removal order, and dual-instance isolation.
@@ -77,7 +77,7 @@ failure; published images and the persistent Android data volume are retained.
 Proxy source compilation and authenticated control contracts are runtime-free:
 
 ```bash
-python3 scripts/test-proxy-compiler.py
+python3 tests/contracts/test-proxy-compiler.py
 ```
 
 The transparent data plane runs on the selected Docker engine host. On first `proxy prepare`, `proxy set`, or enabled-state convergence, Xenoid installs the root engine helper, per-instance systemd agent, unprivileged compiler/fetch workers, and required distro packages. It downloads Mihomo `v1.19.29` only from the pinned release URL and verifies both the compressed archive and extracted ARM64 binary SHA-256 digests. The binary is host state under `/usr/lib/xenoid/proxy`; it is not a tracked or packaged build artifact.
@@ -112,7 +112,7 @@ daemon/app/build/outputs/apk/debug/app-debug.apk
 The mock daemon API smoke is runtime-free and uses generated dummy keybox bytes only. It verifies exact request/status schemas, safe errors and redaction, CLI parser/file boundaries, staging cleanup, and clear idempotence:
 
 ```bash
-scripts/smoke-daemon-api.sh --mock
+tests/smoke/smoke-daemon-api.sh --mock
 ```
 
 Daemon startup is listener-first. Transport binds before component reconciliation; the host then authenticates rootd and joins one bounded generation for root, Keybox, proxy, location, and camera. Aggregate `/health` remains a final acceptance check, not a prerequisite. The host never creates or caches daemon/root tokens, and artifacts/progress/results must not contain those credentials.
@@ -179,12 +179,12 @@ native/xenoid-camerahal/media_profiles_V1_0.xml
 
 The runtime image installs the provider at `/system/bin/hw/android.hardware.camera.provider-service-aidl` and its framework camcorder profiles at `/vendor/etc/media_profiles_V1_0.xml`. The enhanced allocator replaces the owning `gralloc.redroid.so` and supplies the existing `gralloc.tensor.so` hardware-name alias from the same binary; it is not a second allocator.
 
-The provider and Widevine DRM (`scripts/build-drm-hal.sh`) builds generate stable-AIDL NDK bindings, link LLNDK/platform libraries with 16 KiB segment alignment, strip the services, and reject product-specific marker strings in the runtime artifacts. Base-image shared libraries (`libpuresoftkeymasterdevice.so`, `libandroid_runtime.so`, `libui.so`, `libselinux.so`) and framework JARs (`services.jar`, `telephony-common.jar`) are patched through symbol- and structure-verified patchers (`scripts/patch-native-runtime-so.py`, `scripts/patch-runtime-libselinux.py`, `scripts/patch-services-runtime.py`, `scripts/patch-telephony-legacy-lte-band.py`) supporting redroid Android 13, 15, and 16.
+The provider and Widevine DRM (`scripts/build-drm-hal.sh`) builds generate stable-AIDL NDK bindings, link LLNDK/platform libraries with 16 KiB segment alignment, strip the services, and reject product-specific marker strings in the runtime artifacts. Base-image shared libraries (`libpuresoftkeymasterdevice.so`, `libandroid_runtime.so`, `libui.so`, `libselinux.so`) and framework JARs (`services.jar`, `telephony-common.jar`) are patched through symbol- and structure-verified patchers (`runtime/patchers/patch-native-runtime-so.py`, `runtime/patchers/patch-runtime-libselinux.py`, `runtime/patchers/patch-services-runtime.py`, `runtime/patchers/patch-telephony-legacy-lte-band.py`) supporting redroid Android 13, 15, and 16.
 
 ## Hardware feature contract
 
 ```bash
-python3 scripts/smoke-hardware-features.py
+python3 tests/smoke/smoke-hardware-features.py
 ```
 
 `runtime/redroid/xenoid-hardware-features.xml` is the PackageManager contract for the active camera and sensor HALs. Runtime-context generation validates the source, stages an identical payload, and emits a mandatory Dockerfile `COPY`; a missing, malformed, changed, or unstaged payload fails generation/build. Live runtime smoke validates both the installed XML and `pm list features`.
@@ -235,10 +235,10 @@ dist/runtime-context/Dockerfile
 
 The production provider is `microg`, release `microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0`. The image combines official microG GmsCore `v0.3.15.250932`, official GsfProxy `v0.1.0`, and the Google-signed Phonesky `30.4.17` factory seed extracted from retired source release `MindTheGapps-13.0.0-arm64-20231025_200931`. Google integration uses the host JDK (`keytool`, `jarsigner`) and Android SDK build tools (`aapt2`, `apksigner`).
 
-`scripts/test-google-services.py` covers production/retired registry semantics, both import boundaries, composite metadata, component and policy identity, safe source copying, and immutable binding transitions without proprietary fixtures:
+`tests/contracts/test-google-services.py` covers production/retired registry semantics, both import boundaries, composite metadata, component and policy identity, safe source copying, and immutable binding transitions without proprietary fixtures:
 
 ```bash
-python3 scripts/test-google-services.py
+python3 tests/contracts/test-google-services.py
 tests/google-services-runtime-probe/build.sh
 ```
 
@@ -285,12 +285,12 @@ native/xenoid-radio-config/android.hardware.radio.config-service.xenoid
 Runtime-free contracts for the location identity layer:
 
 ```bash
-python3 scripts/test-cellular-profile.py   # seven-country profiles, MSISDN templates, crash-safe state machine
-python3 scripts/test-ril-source.py         # canonical binary profile and RIL artifact metadata
-python3 scripts/test-proxy-control.py      # generation/check-bound proxy data-plane proof (no region evidence)
+python3 tests/contracts/test-cellular-profile.py   # seven-country profiles, MSISDN templates, crash-safe state machine
+python3 tests/contracts/test-ril-source.py         # canonical binary profile and RIL artifact metadata
+python3 tests/contracts/test-proxy-control.py      # generation/check-bound proxy data-plane proof (no region evidence)
 ```
 
-`test-cellular-profile.py` pins the libphonenumber-derived per-country MSISDN templates, the 3GPP EARFCN/band round-trip used by the image's telephony band bridge (`scripts/patch-telephony-legacy-lte-band.py`), profile digest stability, and the stage/arm/recreate/verify/promote transaction including crash resume. `scripts/smoke-cellular-runtime.sh` is the live counterpart: an ordinary + isolated-process probe APK checks SIM/subscription/LTE cell/MSISDN, the single `rmnet_data0` cellular network, and the raw-syscall interface views.
+`test-cellular-profile.py` pins the libphonenumber-derived per-country MSISDN templates, the 3GPP EARFCN/band round-trip used by the image's telephony band bridge (`runtime/patchers/patch-telephony-legacy-lte-band.py`), profile digest stability, and the stage/arm/recreate/verify/promote transaction including crash resume. `tests/smoke/smoke-cellular-runtime.sh` is the live counterpart: an ordinary + isolated-process probe APK checks SIM/subscription/LTE cell/MSISDN, the single `rmnet_data0` cellular network, and the raw-syscall interface views.
 
 The carrier dataset remains LTE-only. Every active carrier band list must be a subset of the official Pixel 6 Pro `G8V0U` LTE matrix and every generated EARFCN must round-trip to that LTE band; NR and mmWave hardware bands are not advertised as working data paths.
 

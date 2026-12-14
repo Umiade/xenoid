@@ -77,7 +77,7 @@ capture_inventory "$STAGE/source-before.json"
 # cutover requires the ordinary release profile; anything mixed fails here.
 CUTOVER_JSON="$STAGE/cutover.json"
 PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" \
-  python3 "$ROOT/scripts/test-google-provider-cutover.py" > "$CUTOVER_JSON" || {
+  python3 "$ROOT/tests/contracts/test-google-provider-cutover.py" > "$CUTOVER_JSON" || {
   echo "google_provider_cutover_invalid" >&2
   exit 1
 }
@@ -222,12 +222,17 @@ allowed_files = {
     "AGENTS.md",
     "CHANGELOG.md",
     "CHANGELOG_CN.md",
+    "CONTRIBUTING.md",
+    "KNOWN-ISSUES.md",
     "LICENSE",
     "NOTICE",
     "README.md",
     "README_CN.md",
+    "SECURITY.md",
+    "TRADEMARKS.md",
     "pyproject.toml",
     "setup.py",
+    "sources.lock",
     "xenoid",
     "xenoid-mcp",
     "xenoid-service",
@@ -409,7 +414,7 @@ aliases = {
     "artifacts/libxenoid-ril.so": "native/xenoid-ril/libxenoid-ril.so",
     "artifacts/android.hardware.radio.config-service.xenoid": "native/xenoid-radio-config/android.hardware.radio.config-service.xenoid",
     "artifacts/xenoid-keymint": "native/xenoid-keymint/xenoid-keymint",
-    "scripts/xenoid-proxy-sandbox": "native/xenoid-proxy-sandbox/xenoid-proxy-sandbox",
+    "runtime/engine/xenoid-proxy-sandbox": "native/xenoid-proxy-sandbox/xenoid-proxy-sandbox",
 }
 for destination_name, source_name in aliases.items():
     source = artifact_root / source_name
