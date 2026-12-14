@@ -33,8 +33,14 @@ source "$ROOT/scripts/hal-build-lib.sh"
 radio_aidl_package() {
   case "$1" in
     */android/hardware/radio/config/*) echo "--hash dd9c3f8e21930f9b4c46a4125bd5f5cec90318ec" ;;
+    */android/hardware/radio/data/*) echo "--hash 6d7a86008ea4fe79ced2a86b526a92618eb4c84a" ;;
+    */android/hardware/radio/messaging/*) echo "--hash 5237ec5f500627b6b844b155e356e603157f9ba6" ;;
+    */android/hardware/radio/modem/*) echo "--hash 9dee2319b599d654955c05268c1eed6ca4373b58" ;;
+    */android/hardware/radio/network/*) echo "--hash 57e8e923513d80a26102e450d335e89b4346be66" ;;
+    */android/hardware/radio/sim/*) echo "--hash 01cea196fdf8f5e41fda8dc41125f1cc2b96f757" ;;
+    */android/hardware/radio/voice/*) echo "--hash e9ffc70247a89e6c1e526c6334c37da46f33ebea" ;;
     */android/hardware/radio/*) echo "--hash 31b668688e937e8e1eff48fea7b4bb37681114a0" ;;
-    *) echo "unknown RadioConfig AIDL package: $1" >&2; return 1 ;;
+    *) echo "unknown Radio AIDL package: $1" >&2; return 1 ;;
   esac
 }
 find "$HAL/aidl" -name '*.aidl' -print0 | LC_ALL=C sort -z \
@@ -44,7 +50,8 @@ find "$HAL/aidl" -name '*.aidl' -print0 | LC_ALL=C sort -z \
 python3 "$ROOT/scripts/sanitize-aidl-output.py" "$GEN"
 LIBBINDER="$("$ROOT/scripts/platform-libs.sh" libbinder_ndk.so)"
 [[ -f "$LIBBINDER" ]] || { echo "failed to resolve libbinder_ndk.so" >&2; exit 1; }
-SRCS=("$HAL/radio_config.cpp")
+SRCS=()
+while IFS= read -r source; do SRCS+=("$source"); done < <(find "$HAL" -maxdepth 1 -name '*.cpp' | LC_ALL=C sort)
 while IFS= read -r source; do SRCS+=("$source"); done < <(find "$GEN" -name '*.cpp' | LC_ALL=C sort)
 OUT="$HAL/$SERVICE"
 CXXFLAGS=(
@@ -58,7 +65,7 @@ CXXFLAGS=(
 )
 LDFLAGS=(
   -L"$SYSROOT/usr/lib/$TRIPLE/30" "$LIBBINDER" -llog -static-libstdc++
-  -Wl,-z,defs,--gc-sections,--exclude-libs,ALL,-s,-z,relro,-z,now
+  -Wl,-z,max-page-size=16384,-z,defs,--gc-sections,--exclude-libs,ALL,-s,-z,relro,-z,now
 )
 xenoid_compile_link "$CXX" "$OUT" "${XENOID_BUILD_JOBS:-1}"
 printf '%s\n' "$OUT"
