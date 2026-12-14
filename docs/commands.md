@@ -46,6 +46,7 @@ Single entrypoint: `./xenoid [GLOBAL_FLAGS] <command> ...`
 | `root` | `status` · `exec COMMAND...` | Token-gated root helper status and shell execution |
 | `adb` | `[-i \| --interactive] ARGS...` | Instance-scoped ADB (interactive TTY passthrough for `adb shell` / `adb logcat`) |
 | `logs` | `[--out-dir DIR]` | Collect Docker/ADB runtime logs |
+| `bugreport` | `[--out FILE] [--no-doctor] [--logcat-lines N] [--docker-log-lines N]` | Create an atomic mode-`0600` redacted diagnostic ZIP bundle for issue triage |
 | `gc` | `[--dry-run] [--keep-images N] [--include-fstrim] [--prune-backups]` | Reclaim build objects, old derived images, stale temp dirs, and retained backups |
 | `mcp` | `serve` · `config [--portable]` | Local stdio MCP server and client configuration |
 | `service` | `serve ...` · `token create\|list\|revoke ...` | Remote Streamable HTTP MCP / Workbench service and bearer token management |

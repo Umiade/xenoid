@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+blank_issues_enabled: false
+contact_links:
+  - name: Known issues
+    url: https://github.com/Umiade/xenoid/blob/main/KNOWN-ISSUES.md
+    about: Check supported hosts, known failures, and diagnostic requirements before filing a bug.
+  - name: Security policy
+    url: https://github.com/Umiade/xenoid/blob/main/SECURITY.md
+    about: Report suspected vulnerabilities privately, not in a public issue.
+  - name: Discussions
+    url: https://github.com/Umiade/xenoid/discussions
+    about: Ask setup, usage, and diagnostic collection questions.

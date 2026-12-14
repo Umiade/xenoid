@@ -1,33 +1,28 @@
 # Xenoid
 
-[English](README.md)
+**一条命令，启动持久化、全栈一致的 ARM64 Android 运行时，面向测试、自动化与 AI Agent。**
+Apple Silicon macOS / Linux ARM64 原生 `arm64-v8a` · 无 x86 指令翻译 · 内置零依赖 Web Workbench 与标准 MCP。
 
-[更新日志](CHANGELOG_CN.md)
+[English](README.md) · [快速开始](#快速开始) · [已知问题](KNOWN-ISSUES.md) · [工程技术笔记](docs/notes/README.md) · [更新日志](CHANGELOG_CN.md) · [参与贡献](CONTRIBUTING.md)
 
-Xenoid 在 Apple Silicon macOS 和 Linux ARM64 上运行可保留数据的 Android 测试实例。默认系统为 Android 13，目录中另有 Android 15 和 16 的机型配置。启动或恢复实例使用同一个命令：
+---
 
 ```bash
-./xenoid up
+./xenoid setup && ./xenoid init --country US && ./xenoid up && ./xenoid console
 ```
 
-`up` 成功意味着运行时、daemon、设备画像、保护层、存储和已配置服务全部就绪。部分就绪等同失败。Xenoid 拒绝不受支持的主机、模糊的资源归属和过期产物，不做侥幸兼容。
+`./xenoid up` 是唯一的生产收敛入口。返回成功即代表容器运行时、控制 daemon、设备与位置画像、内核保护层、持久化存储和已配置服务全部就绪并通过实时验收。部分就绪一律判失败；不受支持的宿主、归属不明的资源和过期产物均 fail-closed 拒绝。
 
-## 能力
+## 核心能力一览
 
-- 基于 redroid `64only` 的持久化 `arm64-v8a` 实例。Android 16 要求宿主内核支持其框架使用的共享内存操作，构建出镜像并不等于系统可以启动。
-- 内容寻址、幂等且可恢复的 artifact、镜像和运行时收敛。
-- 14 个机型与系统版本组合，覆盖 Pixel 6–9、Nothing Phone (1)、Fairphone 5 和 Xperia 10 VI。`./xenoid device archetypes` 可查看每个组合的 Android 版本和宿主指令集要求。
-- 可配置 guest/DRM 图形后端、CPU/内存/PID 限制，以及应用级 Mali / Adreno GLES 与 Vulkan 查询身份。
-- 按 SoC 族隔离的动态遥测（`google_gs` 与 `qcom_sm`）、触控联动 IMU、audio/GNSS/fingerprint/Widevine DRM/KeyMint v4 AIDL HAL，以及 Camera2 自动对焦与 LIMITED 能力。
-- 设备端 H.264/Opus 流媒体、认证的零依赖 **Xenoid Workbench**、低延迟输入与无常驻无障碍服务的 selector 自动化。
-- 崩溃安全的数据与身份快照、单命令实例克隆，以及有界多实例 fleet 编排。
-- App/logcat/JDWP 调试、宿主网络整形、零占用 PCAP、可逆系统 CA，以及带验证清理的 opt-in Frida 会话。
-- 独立的国家、locale、时区、SIM、运营商、APN 与 LTE 小区画像。
-- 支持 SOCKS5、HTTP(S)、Clash、URI 列表和订阅的 fail-closed 全局代理。
-- 通过 token-gated rootd 提供受控 root 操作，不暴露应用可见的 `su`，且无任何端内设置界面。
-- 标准 MCP（stdio + Streamable HTTP `2025-06-18` / `2025-03-26`），面向 AI Agent 收敛为 24+1 个高内聚领域工具。
-- 多实例安全共享的 engine 级 kmod/eBPF 保护。
-- 新实例默认启用镜像内置 microG 组合运行时。
+| 维度 | Xenoid 提供的能力 |
+| --- | --- |
+| **运行时与机型** | 持久化 Android 13（默认）、15、16（`64only`），内置 **14 套硬件原型**（Pixel 6–9、Nothing Phone 1、Fairphone 5、Xperia 10 VI） |
+| **收敛与群控** | 内容寻址 artifact 与镜像、崩溃安全快照、单命令数据克隆、有界并发多实例 fleet 编排 |
+| **流媒体与工作台** | 端侧 H.264/Opus 实时推流（静态画面重连 ~3 ms）、WebSocket 低延迟触控/键盘、无常驻 `AccessibilityService` 的 selector 自动化 |
+| **身份与 HAL 一致性** | 独立国家/SIM/运营商/APN/LTE 小区画像、原位 `device regenerate`（不重建容器）、按 SoC 隔离的遥测（`google_gs` / `qcom_sm`）、触控联动 IMU，以及 Camera2/Audio/GNSS/Fingerprint/Widevine DRM/KeyMint v4 AIDL HAL |
+| **网络与安全检查** | fail-closed 全局透明代理（SOCKS5/HTTP(S)/Clash/订阅）、宿主机零残留 PCAP 与 `tc netem` 弱网整形、可逆系统 CA、带完整清理验证的 opt-in Frida |
+| **AI Agent 与控制面** | 标准 MCP（`stdio` + Streamable HTTP `2025-06-18` / `2025-03-26`，24+1 领域工具）、token-gated loopback `rootd`（无应用可见 `su`、零端内 UI）以及默认镜像内置 microG |
 
 Frida 只用于显式检查，不进入正常生产启动。凭据、代理源、keybox、Google 二进制、设备采集和运行时状态只保留在本机，不进入版本库。
 
@@ -83,6 +78,7 @@ Xenoid 只支持一条生产架构：ARM64 主机运行 64 位 Android 13、15 �
 ./xenoid status
 ./xenoid doctor --require-runtime
 ./xenoid logs
+./xenoid bugreport --out /tmp/xenoid-bugreport.zip
 ./xenoid view
 ./xenoid stop
 ./xenoid adb shell getprop ro.product.model
@@ -193,20 +189,24 @@ chmod 600 /path/to/proxy-source
 ./xenoid maint verify-release dist/release/xenoid-0.9.6.tar.gz
 ```
 
-详细契约：
+## 文档与治理
 
-- [命令参考](docs/commands.md)
-- [架构](docs/architecture.md)
-- [运维](docs/operations.md)
-- [构建与发布](docs/build.md)
-- [MCP 工具](docs/mcp-tools.md)
-- [远程服务](docs/remote-service.md)
+| 文档 | 内容 |
+| --- | --- |
+| [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | 硬件/ISA/内核支持矩阵、Android 16 与 KeyMint 限制、Phonesky 回滚及故障上报流程 |
+| [docs/commands.md](docs/commands.md) | 完整 CLI 命令与 `maint` 维护子命令参考 |
+| [docs/architecture.md](docs/architecture.md) | 系统分层、收敛日志、daemon API、HAL、全局代理与环境隐藏契约 |
+| [docs/operations.md](docs/operations.md) | macOS Colima / Linux ARM 部署、存储扩容与压缩、GMS 与远端 Docker 引擎 |
+| [docs/build.md](docs/build.md) | 25 个构建目标、内容寻址镜像、验证 DAG 与确定性发布链 |
+| [docs/notes/README.md](docs/notes/README.md) | BuildKit 缓存失真、Android 16 `memfd`、属性对齐与镜像身份等硬核根因分析笔记 |
+| [docs/mcp-tools.md](docs/mcp-tools.md) / [docs/remote-service.md](docs/remote-service.md) | 标准 MCP 工具 schema、Streamable HTTP 鉴权、作用域与 Workbench 部署 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) / [SECURITY.md](SECURITY.md) / [TRADEMARKS.md](TRADEMARKS.md) | DCO 签署、SPDX 许可边界、安全漏洞披露与品牌/包名规范 |
 
-参数以各命令的 `--help` 输出为准。
+参数以各命令的 `--help` 输出为准。提交问题前请先查阅 [KNOWN-ISSUES.md](KNOWN-ISSUES.md)，并通过 `./xenoid bugreport` 附上脱敏诊断包。
 
 ## 许可证
 
-Xenoid 原创源码采用 `GPL-3.0-or-later`。路径级例外与第三方条款见 [NOTICE](NOTICE)，其覆盖范围继续以对应许可证为准。
+Xenoid 原创源码采用 `GPL-3.0-or-later`。路径级例外与第三方条款见 [NOTICE](NOTICE)，其覆盖范围继续以对应许可证为准。依据 GPL-3.0 第 7(e) 条的商标与包名条款见 [TRADEMARKS.md](TRADEMARKS.md)。
 
 ## 致谢
 

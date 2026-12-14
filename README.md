@@ -1,35 +1,30 @@
 # Xenoid
 
-[Chinese Version](README_CN.md)
+**One command. Persistent, coherent ARM64 Android instances for testing, automation, and AI agents.**
+Native `arm64-v8a` on Apple Silicon macOS and Linux ARM64 · No x86 translation · Zero-dependency Web Workbench & MCP.
 
-[Changelog](CHANGELOG.md)
+[Chinese Version](README_CN.md) · [Quick Start](#quick-start) · [Known Issues](KNOWN-ISSUES.md) · [Engineering Notes](docs/notes/README.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
-Xenoid runs persistent ARM64 Android test instances on Apple Silicon macOS and Linux ARM64. Android 13 is the default; the catalog also includes Android 15 and 16 profiles. Start or resume an instance with:
+---
 
 ```bash
-./xenoid up
+./xenoid setup && ./xenoid init --country US && ./xenoid up && ./xenoid console
 ```
 
-A successful `up` means the runtime, daemon, device profile, protection, storage, and configured services are ready. Partial readiness is failure. Unsupported hosts, ambiguous ownership, and stale artifacts are rejected rather than guessed through.
+`./xenoid up` is the single production convergence command. A successful return means the container runtime, control daemon, device/location profile, kernel protection, storage, and configured services are all live and verified. Partial readiness is treated as failure; unsupported hosts, ambiguous ownership, and stale artifacts fail closed instead of guessing.
 
-## Capabilities
+## At a glance
 
-- Persistent `arm64-v8a` instances backed by redroid `64only`. Android 16 requires a kernel that supports the shared memory operations used by its framework; a successful image build does not prove the OS can boot.
-- Idempotent, resumable convergence with content-addressed artifacts and runtime images.
-- 14 device profiles covering Pixel 6–9, Nothing Phone (1), Fairphone 5, and Xperia 10 VI. `./xenoid device archetypes` lists each model's Android version and host ISA requirement.
-- Configurable guest/DRM graphics, CPU/memory/PID limits, and app-scoped Mali / Adreno GLES and Vulkan query identity.
-- Dynamic SoC-scoped telemetry (`google_gs` and `qcom_sm`), touch-coupled IMU, audio/GNSS/fingerprint/Widevine DRM/KeyMint v4 AIDL HALs, and Camera2 autofocus/LIMITED support.
-- On-device H.264/Opus streaming with the authenticated zero-dependency **Xenoid Workbench**, low-latency input, and selector automation without a persistent `AccessibilityService`.
-- Crash-safe data & identity snapshots, single-command instance cloning, and bounded multi-instance fleet orchestration.
-- App/logcat/JDWP debugging, host network conditioning, zero-footprint PCAP, reversible system CA overlay, and opt-in Frida sessions with verified cleanup.
-- Independent country, locale, timezone, SIM, carrier, APN, and LTE-cell profiles.
-- Fail-closed global proxying for SOCKS5, HTTP(S), Clash, URI lists, and subscriptions.
-- Token-gated root operations without an application-visible `su` path and zero in-guest settings UI.
-- Standard MCP (stdio + Streamable HTTP `2025-06-18` / `2025-03-26`) with a compact 24+1 domain tool catalog for AI agents and automation.
-- Engine-scoped kmod/eBPF protection shared safely across multiple instances.
-- Image-bound composite microG runtime enabled by default for new instances.
+| Surface | What Xenoid provides |
+| --- | --- |
+| **Runtime & Devices** | Persistent Android 13 (default), 15, and 16 (`64only`) across **14 hardware archetypes** (Pixel 6–9, Nothing Phone 1, Fairphone 5, Xperia 10 VI) |
+| **Convergence & Fleet** | Content-addressed artifacts & images, crash-safe snapshots, single-command clones, and bounded multi-instance fleet orchestration |
+| **Streaming & Workbench** | On-device H.264/Opus streaming (~3 ms cached keyframe reconnect), real-time WebSocket touch/keyboard, and selector UI automation without a persistent `AccessibilityService` |
+| **Identity & HAL Coherency** | Independent country/SIM/carrier/APN/LTE-cell profiles, in-place `device regenerate` (no container recreate), dynamic SoC telemetry (`google_gs` / `qcom_sm`), touch-coupled IMU, Camera2, Audio, GNSS, Fingerprint, Widevine DRM, and KeyMint v4 AIDL HALs |
+| **Networking & Inspection** | Fail-closed global transparent proxy (SOCKS5/HTTP(S)/Clash/subscriptions), zero-footprint host PCAP & `tc netem` shaping, reversible system CA, and opt-in Frida with verified cleanup |
+| **AI Agent & Control Plane** | Standard MCP (`stdio` + Streamable HTTP `2025-06-18` / `2025-03-26`, 24+1 domain tools), token-gated loopback `rootd` (no app-visible `su`, zero in-guest UI), and default image-bound microG |
 
-Frida is an explicit inspection capability. It is never part of normal production startup. Credentials, proxy sources, keyboxes, imported Google binaries, captures, and runtime state remain local and untracked.
+Frida is an explicit inspection capability and never enters normal startup. Credentials, proxy sources, keyboxes, imported Google binaries, captures, and runtime state stay local and untracked.
 
 ## Security limits
 
@@ -83,6 +78,7 @@ This section covers the everyday subset. The [command reference](docs/commands.m
 ./xenoid status
 ./xenoid doctor --require-runtime
 ./xenoid logs
+./xenoid bugreport --out /tmp/xenoid-bugreport.zip
 ./xenoid view
 ./xenoid stop
 ./xenoid adb shell getprop ro.product.model
@@ -196,20 +192,24 @@ New instances default to `microg` release `microg-0.3.15.250932-phonesky-30.4.17
 ./xenoid maint verify-release dist/release/xenoid-0.9.6.tar.gz
 ```
 
-Detailed contracts:
+## Documentation & Governance
 
-- [Command reference](docs/commands.md)
-- [Architecture](docs/architecture.md)
-- [Operations](docs/operations.md)
-- [Build and release](docs/build.md)
-- [MCP tools](docs/mcp-tools.md)
-- [Remote service](docs/remote-service.md)
+| Document | Contents |
+| --- | --- |
+| [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | Hardware/ISA/kernel matrix, Android 16 & KeyMint limits, Phonesky rollback, and bug-report steps |
+| [docs/commands.md](docs/commands.md) | Complete CLI command and `maint` reference |
+| [docs/architecture.md](docs/architecture.md) | System layers, convergence journals, daemon API, HALs, proxy, and hiding contracts |
+| [docs/operations.md](docs/operations.md) | macOS Colima / Linux ARM setup, storage growth, compaction, GMS, and remote Docker engines |
+| [docs/build.md](docs/build.md) | 25 build targets, content-addressed images, validation DAG, and deterministic release chain |
+| [docs/notes/README.md](docs/notes/README.md) | Root-cause analysis notes on BuildKit caching, Android 16 `memfd`, property alignment, and image identity |
+| [docs/mcp-tools.md](docs/mcp-tools.md) & [docs/remote-service.md](docs/remote-service.md) | Standard MCP tool schemas, Streamable HTTP auth, scopes, and Workbench deployment |
+| [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [TRADEMARKS.md](TRADEMARKS.md) | DCO sign-off, SPDX licensing, vulnerability disclosure, and brand/package-name policy |
 
-Use each command's `--help` output as the authoritative parameter reference.
+Use each command's `--help` output as the authoritative parameter reference. Before filing a bug, check [KNOWN-ISSUES.md](KNOWN-ISSUES.md) and attach a redacted diagnostic archive from `./xenoid bugreport`.
 
 ## License
 
-Xenoid original source is licensed under `GPL-3.0-or-later`. More-specific and third-party terms are listed in [NOTICE](NOTICE) and remain controlling for their covered material.
+Xenoid original source is licensed under `GPL-3.0-or-later`. More-specific and third-party terms are listed in [NOTICE](NOTICE) and remain controlling for their covered material. Trademark and package-name terms under GPL-3.0 §7(e) are defined in [TRADEMARKS.md](TRADEMARKS.md).
 
 ## Acknowledgments
 

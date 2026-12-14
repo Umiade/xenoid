@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Bug report
+description: Report a reproducible Xenoid failure on a supported configuration.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. For a suspected vulnerability, follow the [security policy](https://github.com/Umiade/xenoid/blob/main/SECURITY.md) instead.
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before reporting
+      options:
+        - label: I read [KNOWN-ISSUES.md](https://github.com/Umiade/xenoid/blob/main/KNOWN-ISSUES.md) and confirmed my host, ISA, and kernel are supported.
+          required: true
+        - label: I ran `./xenoid doctor --require-runtime` on the affected instance, even if the check failed.
+          required: true
+        - label: I ran `./xenoid bugreport` and reviewed the redacted archive for public sharing.
+          required: true
+  - type: input
+    id: xenoid-version
+    attributes:
+      label: Xenoid version
+      description: Paste the output of `./xenoid --version`.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host OS, architecture, and engine kernel
+      description: Give the host OS and version, CPU architecture, and Docker engine's Linux kernel release. For Colima or a remote engine, report the kernel from the engine host.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Archetype and Android version
+      description: Give the selected or intended archetype ID and Android version. If no archetype was selected, say so.
+    validations:
+      required: true
+  - type: dropdown
+    id: failure-stage
+    attributes:
+      label: Failure stage
+      options:
+        - setup / install-runtime
+        - init / build
+        - up / convergence
+        - runtime / app behavior
+        - proxy / location / camera / google-services
+        - console / mcp / remote-service
+        - other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What failed?
+      description: Give minimal reproduction steps, the expected and actual results, and any stable error code or failing exit status. Redact private values and omit raw logs.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostic-archive
+    attributes:
+      label: Redacted diagnostic archive
+      description: |
+        Run `./xenoid bugreport --out /tmp/xenoid-bugreport.zip` and attach the resulting archive here. For a non-default instance, put `--instance NAME` before `bugreport`.
+        Review the archive before uploading. Do not attach raw logs, keyboxes, proxy credentials, tokens, or private paths.
+    validations:
+      required: true
