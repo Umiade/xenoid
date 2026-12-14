@@ -145,8 +145,8 @@ def gate_cache_inputs_cover_version_and_assembly() -> None:
     require(service in version_inputs,
             "version gate does not hash the daemon version source")
     for name, spec in specs.items():
-        if spec.cacheable and "native/*/*.c" in spec.inputs:
-            require("native/*/*.S" in spec.inputs,
+        if spec.cacheable and any(Path("native/example/file.c").match(p) for p in spec.inputs):
+            require(any(Path("native/example/file.S").match(p) for p in spec.inputs),
                     f"{name} hashes native C inputs but not assembly inputs")
 
 

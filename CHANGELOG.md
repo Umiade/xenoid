@@ -11,6 +11,16 @@ All notable changes to Xenoid are documented here. The format follows
 
 ### Added
 
+- Android 13, 15, and 16 (`64only`) image integration and 14 built-in
+  multi-OEM hardware archetypes: Google Pixel 6/6 Pro/7/7 Pro across Android
+  13/15/16, Qualcomm Snapdragon light-AOSP profiles (`nothing-phone-1`,
+  `fairphone-5`, `xperia-10-vi`), and SVE2-gated ARMv9 flagships
+  (`pixel-8-pro-a15`, `pixel-9-pro-a16`, with explicit `--allow-isa-mismatch`
+  override). Includes standalone Widevine DRM AIDL HAL (`drmHal`), KeyMint v4
+  AIDL compatibility across API 33–36, 16 KiB ELF segment alignment, symbol- and
+  structure-verified A13/A15/A16 binary/framework patchers, dynamic `DisplayControl`
+  / `ScreenCapture` streaming bridges, and per-namespace `google_gs` / `qcom_sm`
+  kernel telemetry, UFS mount-source, and sysfs/property isolation.
 - First-class `gpu_mode`, DRM render-node, 60/120 Hz, CPU, memory, shared-memory,
   and PID-limit configuration. Linux DRM uses the redroid host renderer and
   fails closed when the requested device is absent; macOS retains the guest
@@ -59,6 +69,33 @@ All notable changes to Xenoid are documented here. The format follows
 
 ### Fixed
 
+- Multi-instance ownership checks read Docker inventory in bounded groups. Large
+  inspect responses no longer turn healthy siblings into an ambiguous inventory;
+  missing containers or duplicate owners still fail the check.
+- Human-readable `doctor` distinguishes incomplete evidence and skipped checks
+  from a complete pass. JSON results and exit status are unchanged.
+- Shared graphics and framework buffers run cleanly without `/dev/ashmem`:
+  gralloc uses size-sealed, writable `memfd` storage, Android 16 enables
+  `sys.use_memfd=true` on `post-fs-data`, and `xenoid_kmod` answers
+  `ASHMEM_GET_SIZE` (`do_vfs_ioctl`) for kernel-mounted `memfd` descriptors so
+  `ApplicationSharedMemory` initialization succeeds on Linux 6.8+ hosts.
+- Android 15/16 radio services (`xenoid-radio-config` AIDL Radio v1) keep modem
+  power, UICC applications, registration, and data-call state consistent, publish
+  profile and link-restoration notifications, return explicit errors for
+  unsupported SIM-lock and capability requests, and preserve stock
+  `telephony-common.jar` / on-disk `boot.oat` integrity on API 34+.
+- KeyMint HAL (`xenoid-keymint`) isolates wrapped key blobs per instance with a
+  persisted `0600` 128-bit random root KEK seed (`.km_seed`, with automatic
+  in-place compatibility for pre-existing `persistent.sqlite` stores), persists
+  verified-boot and patchlevel state (`.km_boot`) so cold restarts decrypt both
+  post-daemon and first-boot early-boot keys before daemon startup, latches
+  `earlyBootEnded` and `MODULE_HASH` across profile pushes, and enforces
+  `MAX_USES_PER_BOOT` process-wide across TA reloads and key upgrades.
+- UI hierarchy capture initializes the main Looper required by newer Android
+  accessibility APIs instead of crashing its one-shot helper.
+- Android 16 netd retains the stock service configuration with only the additional
+  `BPF` capability required by its startup map check. Host-wide unprivileged BPF
+  remains disabled.
 - Multiple local Colima engines no longer cross-route runtime, snapshot,
   protection, proxy, storage, or preflight host operations through the currently
   selected profile. The configured Docker context now pins the matching Colima

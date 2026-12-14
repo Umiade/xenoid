@@ -1,6 +1,6 @@
 ---
 name: xenoid
-description: Operate Xenoid local Android 13 ARM64 runtimes on Apple Silicon macOS and Linux ARM64. Covers setup, init, convergence (`up`), health (`doctor`), instances, snapshots, fleet, location, proxy, camera, Google services, Xenoid Workbench, standard MCP, and opt-in security inspection.
+description: Operate Xenoid local Android 13, 15, and 16 ARM64 runtimes across 14 Pixel and Qualcomm archetypes on Apple Silicon macOS and Linux ARM64. Covers setup, init, convergence (`up`), health (`doctor`), instances, snapshots, fleet, location, proxy, camera, Google services, Xenoid Workbench, standard MCP, and opt-in security inspection.
 ---
 
 # Xenoid Operator Workflow
@@ -28,7 +28,7 @@ description: Operate Xenoid local Android 13 ARM64 runtimes on Apple Silicon mac
 ```bash
 ./xenoid instance list
 ./xenoid device archetypes
-./xenoid instance create agent-1 --archetype pixel-7 --country US --no-google-services
+./xenoid instance create agent-1 --archetype pixel-7-pro-a15 --country US --no-google-services
 ./xenoid instance clone default agent-2 --snapshot clean-baseline
 ./xenoid instance delete agent-1 --dry-run
 ./xenoid instance delete agent-1

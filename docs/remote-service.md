@@ -39,7 +39,7 @@ Xenoid runs one authenticated HTTP/WebSocket server (`./xenoid console` or `./xe
 | `GET /healthz` | Public | Liveness check |
 | `GET /`, `/app.js`, `/styles.css` | Public (when `--enable-web-ui`) | Static Xenoid Workbench assets with strict CSP |
 | `GET /v1/instances` | `read` | Authorized instance inventory + rate/stream limits |
-| `POST /v1/instances` | `admin` | Create or clone instance (`country`, `noGoogleServices`, `overrides`) |
+| `POST /v1/instances` | `admin` | Create or clone instance (`archetype`, `allowIsaMismatch`, `country`, `noGoogleServices`, `overrides`) |
 | `DELETE /v1/instances/<name>` | `admin` | Delete instance and owned runtime resources |
 | `GET /v1/fleet/status` | `read` | Batched telemetry across authorized instances |
 | `GET /v1/instances/<name>/stream` (WS) | `read` (`control` for input) | Authenticated RFC 6455 WebSocket (`xenoid.v1` + `xenoid.token.<secret>`) carrying XNDS H.264/Opus frames & low-latency input |

@@ -2,7 +2,7 @@
 
 ## Artifact records and reuse
 
-All production build consumers use `ArtifactBuilder`; no image, OTA, package, deploy, or `up` path silently compiles a second artifact set. The 24 public targets are published as `dev.xenoid.artifact/v1` records over immutable SHA-256 objects. Each record binds declared sources, command/flags, normalized build environment, resolved toolchain identities, and every output path, mode, size, architecture, and digest. The aggregate manifest digest excludes timestamps and logs.
+All production build consumers use `ArtifactBuilder`; no image, OTA, package, deploy, or `up` path silently compiles a second artifact set. The 25 public targets (including `drmHal`) are published as `dev.xenoid.artifact/v1` records over immutable SHA-256 objects, with Android ARM64 native ELF outputs linked at `-Wl,-z,max-page-size=16384` for 16 KiB page-size compatibility across Android 13, 15, and 16. Each record binds declared sources, command/flags, normalized build environment, resolved toolchain identities, and every output path, mode, size, architecture, and digest. The aggregate manifest digest excludes timestamps and logs.
 
 Normal `./xenoid build all` hashes inputs and reuses valid records. Missing mutable public outputs are rematerialized from the immutable objects without compilation. Stale targets build under normalized output-directory locks with at most four workers and a shared CPU-slot budget; disjoint targets may run concurrently, while helpers that share an output directory serialize. Failed targets publish no record, and dependents are reported blocked.
 
@@ -117,7 +117,7 @@ scripts/smoke-daemon-api.sh --mock
 
 Daemon startup is listener-first. Transport binds before component reconciliation; the host then authenticates rootd and joins one bounded generation for root, Keybox, proxy, location, and camera. Aggregate `/health` remains a final acceptance check, not a prerequisite. The host never creates or caches daemon/root tokens, and artifacts/progress/results must not contain those credentials.
 
-## Android 13 KeyMint HAL service
+## KeyMint HAL service (Android 13 / 15 / 16)
 
 Release users consume the validated Android ARM64 prebuilt:
 
@@ -179,7 +179,7 @@ native/xenoid-camerahal/media_profiles_V1_0.xml
 
 The runtime image installs the provider at `/system/bin/hw/android.hardware.camera.provider-service-aidl` and its framework camcorder profiles at `/vendor/etc/media_profiles_V1_0.xml`. The enhanced allocator replaces the owning `gralloc.redroid.so` and supplies the existing `gralloc.tensor.so` hardware-name alias from the same binary; it is not a second allocator.
 
-The provider build generates the Android 13 stable-AIDL NDK bindings, links the matching platform camera metadata/Binder libraries, strips the service, and rejects product-specific marker strings in the runtime artifact.
+The provider and Widevine DRM (`scripts/build-drm-hal.sh`) builds generate stable-AIDL NDK bindings, link LLNDK/platform libraries with 16 KiB segment alignment, strip the services, and reject product-specific marker strings in the runtime artifacts. Base-image shared libraries (`libpuresoftkeymasterdevice.so`, `libandroid_runtime.so`, `libui.so`, `libselinux.so`) and framework JARs (`services.jar`, `telephony-common.jar`) are patched through symbol- and structure-verified patchers (`scripts/patch-native-runtime-so.py`, `scripts/patch-runtime-libselinux.py`, `scripts/patch-services-runtime.py`, `scripts/patch-telephony-legacy-lte-band.py`) supporting redroid Android 13, 15, and 16.
 
 ## Hardware feature contract
 
@@ -266,7 +266,9 @@ Kmod/eBPF are one engine-host shared deployment. Their digest includes selected 
 
 ## Location cellular runtime (RIL / RadioConfig)
 
-The cellular identity stack is a version-15 legacy vendor RIL plus an AIDL RadioConfig service; both are built from the pinned Android NDK:
+Android 13 uses the version-15 legacy vendor RIL and an AIDL RadioConfig service.
+Android 15/16 register six AIDL Radio v1 services in the same RadioConfig process
+for modem, SIM, network, data, voice, and messaging. All use the pinned Android NDK:
 
 ```bash
 scripts/build-ril.sh arm64

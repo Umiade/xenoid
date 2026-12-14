@@ -143,7 +143,9 @@ Release bundles can require prebuilt evidence:
 
 This validates every required artifact record and immutable object, including current source/tool inputs and output mode/size/architecture/digest. Missing or stale data fails; it never compiles or trusts an arbitrary public output.
 
-Linux ARM hosts must expose binderfs to the Android container and use the redroid Android 13 `64only` image.
+Linux ARM hosts must expose binderfs to the Android container and use the archetype-matched redroid `64only` image (`13.0.0_64only-latest`, `15.0.0_64only-latest`, or `16.0.0_64only-latest`).
+
+On Android 16, `sys.use_memfd=1` alone is insufficient. If the framework's ashmem-on-memfd compatibility check fails and `/dev/ashmem` is absent, `ApplicationSharedMemory.create()` fails and `system_server` cannot finish booting. Use an engine kernel with the required shared-memory ABI. Do not enable host-wide unprivileged BPF or interpret a running container as a booted Android system.
 
 ## Lifecycle
 
@@ -177,6 +179,7 @@ Before any hashing, stderr receives a `dev.xenoid.progress/v1` `inspecting` or `
 - `doctor` composes those two sources without starting/repairing daemon/rootd, calling `up`, building an artifact/image, packaging, or invoking another suite.
 - `--full` selects the broader doctor-safe record set and fresh live observation; it does not execute mutating CI/release gates.
 - Runtime absence may be `ok=true, complete=false`; `--require-runtime` fails it. A cache hit can never make `complete=true`.
+- Human output shows `INCOMPLETE` when no required check failed but evidence is missing. A `[SKIP] gates` row means that static gate records are incomplete, not that the running instance failed. JSON and exit status keep the distinction between `ok` and `complete`.
 
 For fresh static evidence, use `./scripts/verify.sh --fresh`. CI and release select the same acyclic GateRunner catalog; no audit-bypass variable or recursive verify/CI/doctor invocation exists.
 
@@ -215,7 +218,7 @@ Local configuration and runtime state belong under `.xenoid/` and must not be co
 
 ## Google Play services (default)
 
-New instances default to provider/release `microg`/`microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0` for Android 13/API 33, `arm64-v8a`, and product `raven`. Use `init --no-google-services` only when an instance must be created without GMS. The retired `mindthegapps` pair remains loadable for observation and private source verification, but is never selectable as a runtime.
+New instances default to provider/release `microg`/`microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0` across Android 13 (API 33), Android 15 (API 35), and Android 16 (API 36) `arm64-v8a` archetypes. Use `init --no-google-services` only when an instance must be created without GMS. The retired `mindthegapps` pair remains loadable for observation and private source verification, but is never selectable as a runtime.
 
 Xenoid does not redistribute proprietary Google binaries in source or release archives. On the first ordinary `up`, it automatically downloads these exact upstream assets over HTTPS into ignored local state and validates every registered size, SHA-256, certificate, package, signer, SDK, ABI, fake-signature, and Maps-flavor contract before publishing them:
 
@@ -403,7 +406,7 @@ Android application network checks treat raw route-netlink `RTM_GETLINK` `EACCES
 
 Privileged operations pass through the daemon and loopback-only `xenoid-rootd`. The only durable credential is a strictly validated app-private daemon file. The host reads it only through a metadata-validated bounded engine pipe into a container-ID-bound memory buffer, passes it to rootd on stdin, then zeroizes it; no host token file/cache, argv/environment value, generic result, or progress field exists. Missing/malformed credentials, failed root UID/authentication proof, and unowned listener conflicts fail closed.
 
-## Android 13 KeyMint keybox
+## KeyMint keybox (Android 13 / 15 / 16)
 
 Operate keyboxes only from the trusted local CLI:
 
@@ -420,7 +423,7 @@ The CLI sends only staging metadata through the authenticated daemon and token-g
 
 Listener startup and Keybox recovery are separate. The daemon binds transport before constructing/reconciling components; the bounded bootstrap worker later reconciles Keybox after authenticated root is available. An unconfigured inactive keybox is healthy. Configured failure is reported independently and can fail final `up`, but it cannot prevent proxy/root/location/camera diagnosis or mutate proxy encryption state.
 
-This path supports only Android 13 ARM64 and scopes generated attestations to `com.google.android.gms` and `com.android.vending` (with installed UID fallback). The simulator executes key operations in software while reporting the configured KeyMint TEE metadata; it is not hardware-backed key custody and does not prove Play Integrity or Google device certification. Other packages continue through stock KeyMint behavior.
+This path supports Android 13, 15, and 16 ARM64 (API 33–36) through the standalone KeyMint v4 AIDL service and derives `osVersion` (`130000`–`160000`) and patch levels from the active archetype's build identity. The simulator executes key operations in software while reporting the configured KeyMint TEE metadata; it is not hardware-backed key custody and does not prove Play Integrity or Google device certification.
 
 ## Camera media control
 
@@ -481,7 +484,7 @@ the complete runtime restarts, even when no inspection process or file remains.
 ./xenoid profile status
 ```
 
-The production template is Android 13 Pixel 6 Pro `raven`, model `G8V0U`, build `TP1A.221005.002`/`9012097`, shipping API 31. Profile application converges SettingsProvider, partition/property-area identity, display/input, native sensor and camera HAL inputs, battery, memory/storage, and reboot-persistent data. Recollect the complete profile after a change.
+The default archetype is Android 13 Pixel 6 Pro (`pixel-6-pro` / `raven`, model `G8V0U`, build `TP1A.221005.002`/`9012097`, shipping API 31). Run `./xenoid device archetypes` to inspect all 14 built-in archetypes across Android 13, 15, and 16 — including Google Pixel 6/7/8/9 series and Qualcomm Snapdragon light-AOSP devices (`nothing-phone-1`, `fairphone-5`, `xperia-10-vi`). ARMv9 archetypes (`pixel-8-pro-a15`, `pixel-9-pro-a16`) require host SVE2 support and fail closed on ARMv8.2 hosts unless `--allow-isa-mismatch` is passed at creation. Profile application converges SettingsProvider, partition/property-area identity, display/input, native sensor and camera HAL inputs, battery, CPU clusters (8-core and 9-core topologies), UFS 2.2/3.1/4.0 storage mount paths, and reboot-persistent data. Recollect the complete profile after a change.
 
 `device regenerate` creates a private `dev.xenoid.device-regenerate/v3` transaction and fixes every stable, SIM, boot, storage, DRM, and Google-binding target before mutation. It never quarantines, stops, removes, or recreates the owned container: those targets are committed against the live runtime, per-app SSAID is reset by deleting `settings_ssaid.xml`, and one host-driven soft reboot (`rild` + `zygote`, followed by `keystore2` after the replacement `system_server` is ready) activates boot-scoped factors. Once the replacement daemon is healthy, the exact positive decimal GSF Android ID is deterministically derived from the transaction and committed Google binding and published offline while GmsCore is force-stopped; microG check-in is disabled atomically, the target is written to `checkin.xml`, `gservices.db`, and the staged profile, and `CheckinService` is never started. GAID is not fixed or stored as a journal target. `IAdvertisingIdService.resetAdvertisingId` resets microG's opaque in-memory value and acceptance requires only that the app-facing GAID is nonzero and differs from its pre-transaction observation. Its SHA-256 digest is evidence only; because the pinned `MemoryAdvertisingIdConfiguration` has no setter, later microG service/process recreation may rekey GAID again. Provider `none` skips Google rotation and a configured non-microG provider fails unsupported. Fail-closed read-back requires the exact GSF target and the GAID postconditions before journal deletion. User data, installed apps, keystore state, proxy/Keybox semantics, and location country/carrier are preserved.
 

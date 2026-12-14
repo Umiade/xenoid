@@ -4,7 +4,7 @@
 
 [更新日志](CHANGELOG_CN.md)
 
-Xenoid 是面向移动安全工作的受控 Android 13 ARM64 运行时，支持 Apple Silicon macOS 与 Linux ARM64。它将 redroid 收敛为持久化的 Raven 设备，生产入口只有一个：
+Xenoid 在 Apple Silicon macOS 和 Linux ARM64 上运行可保留数据的 Android 测试实例。默认系统为 Android 13，目录中另有 Android 15 和 16 的机型配置。启动或恢复实例使用同一个命令：
 
 ```bash
 ./xenoid up
@@ -14,11 +14,11 @@ Xenoid 是面向移动安全工作的受控 Android 13 ARM64 运行时，支持 
 
 ## 能力
 
-- 基于 redroid `64only` 的持久化 Android 13 `arm64-v8a` 实例。
+- 基于 redroid `64only` 的持久化 `arm64-v8a` 实例。Android 16 要求宿主内核支持其框架使用的共享内存操作，构建出镜像并不等于系统可以启动。
 - 内容寻址、幂等且可恢复的 artifact、镜像和运行时收敛。
-- 多机型原生 AOSP Android 13 硬件原型（`pixel-6-pro`/`raven`、`pixel-6`/`oriole`、`pixel-7`/`panther`、`pixel-7-pro`/`cheetah`）：framework、property、HAL、procfs、sysfs、CPU `midr_el1`/ISA、GL/Vulkan、文件系统、蜂窝和 raw syscall 表面全面自洽。
-- 可配置 guest/DRM 图形后端、CPU/内存/PID 限制，以及应用级 Mali-G78 GLES/Vulkan 查询身份。
-- 动态 Tensor telemetry、触控联动 IMU、audio/GNSS/fingerprint HAL，以及 Camera2 自动对焦与 LIMITED 能力。
+- 14 个机型与系统版本组合，覆盖 Pixel 6–9、Nothing Phone (1)、Fairphone 5 和 Xperia 10 VI。`./xenoid device archetypes` 可查看每个组合的 Android 版本和宿主指令集要求。
+- 可配置 guest/DRM 图形后端、CPU/内存/PID 限制，以及应用级 Mali / Adreno GLES 与 Vulkan 查询身份。
+- 按 SoC 族隔离的动态遥测（`google_gs` 与 `qcom_sm`）、触控联动 IMU、audio/GNSS/fingerprint/Widevine DRM/KeyMint v4 AIDL HAL，以及 Camera2 自动对焦与 LIMITED 能力。
 - 设备端 H.264/Opus 流媒体、认证的零依赖 **Xenoid Workbench**、低延迟输入与无常驻无障碍服务的 selector 自动化。
 - 崩溃安全的数据与身份快照、单命令实例克隆，以及有界多实例 fleet 编排。
 - App/logcat/JDWP 调试、宿主网络整形、零占用 PCAP、可逆系统 CA，以及带验证清理的 opt-in Frida 会话。
@@ -30,6 +30,12 @@ Xenoid 是面向移动安全工作的受控 Android 13 ARM64 运行时，支持 
 - 新实例默认启用镜像内置 microG 组合运行时。
 
 Frida 只用于显式检查，不进入正常生产启动。凭据、代理源、keybox、Google 二进制、设备采集和运行时状态只保留在本机，不进入版本库。
+
+## 安全限制
+
+KeyMint 在软件中执行，不提供硬件密钥保管、Play Integrity 或 Google 设备认证。当前的包装根材料不是实例独有的秘密，不应依赖它保护敏感应用密钥。冷启动密钥恢复，以及配置变更后的启动期授权约束，仍需进一步验证。`up` 和 `doctor` 成功只证明运行时就绪，不证明这些安全保证成立。
+
+硬件原型目录描述的是配置画像，不代表每款机型已在所有宿主上完成验收。ISA 不兼容或运行时前置条件缺失时，必须保留失败，不能为通过测试而绕过限制。
 
 ## 要求
 
@@ -47,7 +53,7 @@ Frida 只用于显式检查，不进入正常生产启动。凭据、代理源�
 - root 或 sudo 权限
 - 支持 `binder_linux`/binderfs 的内核
 
-Xenoid 只支持一条生产架构：ARM64 主机运行 Android 13 `64only`。x86 与 32 位 Android 不在兼容范围内。
+Xenoid 只支持一条生产架构：ARM64 主机运行 64 位 Android 13、15 或 16（`64only`）。ARMv8.2 原型在 Apple Silicon 与 Linux ARM64 上原生同构运行；ARMv9 原型默认要求支持 SVE2 的 Linux ARM64 宿主（除非显式传入 `--allow-isa-mismatch`）。x86 与 32 位 Android 不在兼容范围内。
 
 ## 快速开始
 
@@ -88,7 +94,8 @@ Xenoid 只支持一条生产架构：ARM64 主机运行 Android 13 `64only`。x8
 
 ```bash
 ./xenoid instance list
-./xenoid instance create phone-a --country US --no-google-services
+./xenoid instance create phone-a --archetype pixel-7-pro-a15 --country US
+./xenoid instance create phone-qcom --archetype nothing-phone-1 --country GB --no-google-services
 ./xenoid instance clone phone-a phone-b --snapshot clean-baseline
 ./xenoid --instance phone-a up
 ./xenoid instance delete phone-a --dry-run

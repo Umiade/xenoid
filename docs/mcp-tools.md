@@ -21,7 +21,7 @@ Local stdio resolves instances lazily on `tools/call`, so `initialize`, `tools/l
 
 | # | Tool | Operations / Key Parameters | Min Remote Scope | Notes |
 | --- | --- | --- | --- | --- |
-| 1 | `xenoid_instances` | `op`: `list` (`read`), `create\|clone\|delete` (`admin`); `name`, `source`, `snapshot`, `country`, `noGoogleServices`, `cpus`, `memoryMb`, `gpuMode`, `dryRun` | `read` / `admin` | Project-scoped |
+| 1 | `xenoid_instances` | `op`: `list` (`read`), `create\|clone\|delete` (`admin`); `name`, `archetype`, `allowIsaMismatch`, `source`, `snapshot`, `country`, `noGoogleServices`, `cpus`, `memoryMb`, `gpuMode`, `dryRun` | `read` / `admin` | Project-scoped |
 | 2 | `xenoid_up` | `skipBuild`, `dryRun` | `control` (`read` for `dryRun`) | Sole production convergence |
 | 3 | `xenoid_stop` | — | `control` | Stop and retain container |
 | 4 | `xenoid_status` | — | `read` | Observational status & drift |
@@ -34,7 +34,7 @@ Local stdio resolves instances lazily on `tools/call`, so `initialize`, `tools/l
 | 11 | `xenoid_automation_job` | `op`: `list\|status` (`read`), `start\|cancel` (`control`); `jobId`, `name`, `script`, `timeoutMs` | `read` / `control` | Restricted async JS jobs |
 | 12 | `xenoid_app_query` | `op`: `list\|info`; `scope` (`third-party\|system\|all`), `package` | `read` | Excludes control daemon |
 | 13 | `xenoid_app_control` | `op`: `install` (local stdio only), `uninstall\|launch\|stop\|clear\|grant\|revoke` | `control` | Remote APK upload uses `POST /v1/instances/<name>/apk` |
-| 14 | `xenoid_device` | `op`: `collect` (`read`), `set\|regenerate` (`control`), `apply` (local stdio only) | `read` / `control` | Keybox stays local CLI-only |
+| 14 | `xenoid_device` | `op`: `archetypes\|collect` (`read`), `set\|regenerate` (`control`), `apply` (local stdio only) | `read` / `control` | Keybox stays local CLI-only |
 | 15 | `xenoid_location` | `op`: `list\|status` (`read`), `set_country\|set_coords` (`control`); `country`, `stage`, `check`, `latitude`, `longitude` | `read` / `control` | `set_country` converges via `ConvergenceExecutor` |
 | 16 | `xenoid_proxy` | `op`: `status\|list` (`read`), `on\|off\|select\|clear` (`control`); `check`, `node`, `discardUnreadableState` | `read` / `control` | Proxy secrets never enter MCP (`POST /v1/instances/<name>/proxy-source`) |
 | 17 | `xenoid_camera` | `op`: `status` (`read`), `mode\|clear\|self_test` (`control`) | `read` / `control` | Media upload uses `POST /v1/instances/<name>/camera/<photo\|video>` |

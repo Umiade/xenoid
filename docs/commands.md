@@ -14,7 +14,7 @@ Single entrypoint: `./xenoid [GLOBAL_FLAGS] <command> ...`
 | Group | Subcommands / Key Flags | Purpose |
 | --- | --- | --- |
 | `setup` (`install-runtime`) | `[--runtime-only \| --with-build-tools] [--dry-run]` | Install host dependencies (macOS Colima/Docker/ADB/scrcpy or Linux binderfs) with live TTY progress |
-| `init` | `[--archetype ID] [--country ISO] [--no-google-services] [--cpus N] [--memory-mb N] [--gpu-mode auto\|drm\|guest] [--config FILE]` | Initialize selected instance (auto-detects host OS backend; archetypes: `pixel-6-pro`, `pixel-6`, `pixel-7`, `pixel-7-pro`) |
+| `init` | `[--archetype ID] [--allow-isa-mismatch] [--country ISO] [--no-google-services] [--cpus N] [--memory-mb N] [--gpu-mode auto\|drm\|guest] [--config FILE]` | Initialize selected instance (auto-detects host OS backend and archetype Android 13/15/16 base image; run `device archetypes` to list all 14 Pixel & Qualcomm profiles) |
 | `up` | `[--skip-build] [--dry-run]` | Sole production convergence entrypoint |
 | `stop` | — | Stop and retain owned container |
 | `delete` | `[--dry-run]` | Delete selected instance and release its owned resources |
@@ -22,7 +22,7 @@ Single entrypoint: `./xenoid [GLOBAL_FLAGS] <command> ...`
 | `doctor` | `[--full] [--require-runtime] [--out FILE]` | Strictly observational host and live runtime health checks |
 | `view` | — | Open native desktop `scrcpy` viewer |
 | `console` | `[--instance NAME] [--bind HOST] [--port PORT] [--no-open-browser] [--scopes LIST] [--allow-root] [--no-copy-token]` | Launch authenticated **Xenoid Workbench** on loopback (default scopes: `read,control,inspect,admin`; copies ephemeral token via stdin) |
-| `instance` | `list` · `create NAME [--archetype ID] [--country ISO] [--no-google-services] ...` · `clone SRC DST [--snapshot S] [--country ISO] [--keep-device-identity]` · `delete NAME [--dry-run]` | Multi-instance lifecycle management |
+| `instance` | `list` · `create NAME [--archetype ID] [--allow-isa-mismatch] [--country ISO] [--no-google-services] ...` · `clone SRC DST [--snapshot S] [--country ISO] [--keep-device-identity]` · `delete NAME [--dry-run]` | Multi-instance lifecycle management |
 | `config` | `show` · `set [--cpus] [--memory-mb] [--gpu-mode] [--display-refresh-hz] [--network-dns-server] ...` | Inspect or modify instance operational config |
 | `snapshot` | `list` · `create NAME [--description TEXT]` · `restore NAME` · `delete NAME` | Crash-safe Android `/data` + device/location/Google checkpoints |
 | `fleet` | `status \| up \| stop \| install \| location \| run \| snapshot` (`--instances A,B` or `--all`, `--concurrency N`) | Bounded concurrent operations across multiple instances |
@@ -54,7 +54,7 @@ Single entrypoint: `./xenoid [GLOBAL_FLAGS] <command> ...`
 
 Low-level build, release, and internal plumbing commands live under `./xenoid maint`:
 
-- `maint build list | all [--force] | <target>` — dynamically exposes all 24 build targets from `artifacts.ALL_TARGETS` (camelCase and kebab-case aliases)
+- `maint build list | all [--force] | <target>` — dynamically exposes all 25 build targets from `artifacts.ALL_TARGETS` (camelCase and kebab-case aliases, including `drmHal` / `drm-hal`)
 - `maint start`, `maint daemon health|ensure|install`
 - `maint runtime-build-image`, `maint runtime-context`, `maint make-rootfs`, `maint linux-binderfs`
 - `maint profile status|env|dump|deploy-helper`, `maint hide status|apply|deploy|overlay-status|cleanup-overlay`

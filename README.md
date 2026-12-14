@@ -4,7 +4,7 @@
 
 [Changelog](CHANGELOG.md)
 
-Xenoid is a controlled Android 13 ARM64 runtime for mobile security work on Apple Silicon macOS and Linux ARM64. It turns redroid into a persistent Raven-class device with one production entrypoint:
+Xenoid runs persistent ARM64 Android test instances on Apple Silicon macOS and Linux ARM64. Android 13 is the default; the catalog also includes Android 15 and 16 profiles. Start or resume an instance with:
 
 ```bash
 ./xenoid up
@@ -14,11 +14,11 @@ A successful `up` means the runtime, daemon, device profile, protection, storage
 
 ## Capabilities
 
-- Persistent Android 13 `arm64-v8a` instances backed by redroid `64only`.
+- Persistent `arm64-v8a` instances backed by redroid `64only`. Android 16 requires a kernel that supports the shared memory operations used by its framework; a successful image build does not prove the OS can boot.
 - Idempotent, resumable convergence with content-addressed artifacts and runtime images.
-- Multi-device AOSP Android 13 hardware archetypes (`pixel-6-pro`/`raven`, `pixel-6`/`oriole`, `pixel-7`/`panther`, `pixel-7-pro`/`cheetah`) with coherent identity across framework, property, HAL, procfs, sysfs, CPU `midr_el1`/ISA, GL/Vulkan, filesystem, cellular, and raw-syscall surfaces.
-- Configurable guest/DRM graphics, CPU/memory/PID limits, and app-scoped Mali-G78 GLES/Vulkan query identity.
-- Dynamic Tensor telemetry, touch-coupled IMU, audio/GNSS/fingerprint HALs, and Camera2 autofocus/LIMITED support.
+- 14 device profiles covering Pixel 6–9, Nothing Phone (1), Fairphone 5, and Xperia 10 VI. `./xenoid device archetypes` lists each model's Android version and host ISA requirement.
+- Configurable guest/DRM graphics, CPU/memory/PID limits, and app-scoped Mali / Adreno GLES and Vulkan query identity.
+- Dynamic SoC-scoped telemetry (`google_gs` and `qcom_sm`), touch-coupled IMU, audio/GNSS/fingerprint/Widevine DRM/KeyMint v4 AIDL HALs, and Camera2 autofocus/LIMITED support.
 - On-device H.264/Opus streaming with the authenticated zero-dependency **Xenoid Workbench**, low-latency input, and selector automation without a persistent `AccessibilityService`.
 - Crash-safe data & identity snapshots, single-command instance cloning, and bounded multi-instance fleet orchestration.
 - App/logcat/JDWP debugging, host network conditioning, zero-footprint PCAP, reversible system CA overlay, and opt-in Frida sessions with verified cleanup.
@@ -30,6 +30,12 @@ A successful `up` means the runtime, daemon, device profile, protection, storage
 - Image-bound composite microG runtime enabled by default for new instances.
 
 Frida is an explicit inspection capability. It is never part of normal production startup. Credentials, proxy sources, keyboxes, imported Google binaries, captures, and runtime state remain local and untracked.
+
+## Security limits
+
+KeyMint runs in software; it does not provide hardware-backed key custody, Play Integrity, or Google device certification. Its current wrapping root is not an instance-specific secret. Do not rely on it to protect sensitive application keys. Cold-start key recovery and boot-lifetime authorization across configuration changes require further validation. Successful `up` and `doctor` results establish runtime readiness, not these security guarantees.
+
+The archetype catalog describes configured profiles, not acceptance evidence for every host. Unsupported ISA and runtime prerequisites must remain failures rather than being bypassed for a successful test result.
 
 ## Requirements
 
@@ -47,7 +53,7 @@ Frida is an explicit inspection capability. It is never part of normal productio
 - Root or sudo access
 - A kernel with `binder_linux`/binderfs support
 
-Xenoid supports one production architecture: an ARM64 host running Android 13 `64only`. x86 and 32-bit Android are not compatibility targets.
+Xenoid supports one production architecture: an ARM64 host running 64-bit Android 13, 15, or 16 (`64only`). ARMv8.2 archetypes run natively on Apple Silicon and Linux ARM64; ARMv9 archetypes require an SVE2-capable Linux ARM64 host unless `--allow-isa-mismatch` is explicitly opted into. x86 and 32-bit Android are not compatibility targets.
 
 ## Quick Start
 
@@ -89,7 +95,8 @@ This section covers the everyday subset. The [command reference](docs/commands.m
 ```bash
 ./xenoid instance list
 ./xenoid device archetypes
-./xenoid instance create phone-a --archetype pixel-7 --country US --no-google-services
+./xenoid instance create phone-a --archetype pixel-7-pro-a15 --country US
+./xenoid instance create phone-qcom --archetype nothing-phone-1 --country GB --no-google-services
 ./xenoid instance clone phone-a phone-b --snapshot clean-baseline
 ./xenoid --instance phone-a up
 ./xenoid instance delete phone-a --dry-run

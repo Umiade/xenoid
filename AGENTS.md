@@ -11,7 +11,7 @@ These instructions apply to the entire repository.
 
 ## Product invariants
 
-- Xenoid provides one production path for Apple Silicon macOS and Linux ARM64 hosts running a 64-bit Android 13 runtime.
+- Xenoid provides one production path for Apple Silicon macOS and Linux ARM64 hosts running a 64-bit Android 13, 15, or 16 runtime.
 - `./xenoid up` owns convergence. A successful return means the configured runtime, daemon, profile, protection layers, and live checks are ready.
 - Privileged Android operations stay behind the daemon and token-gated root helper. Do not add an application-visible `su` path.
 - Frida is an explicit inspection capability and is never part of normal production startup.
