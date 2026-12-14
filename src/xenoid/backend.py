@@ -2014,6 +2014,7 @@ class RuntimeManager:
             self.cfg,
             purpose,
             require_assets=require_assets,
+            runtime_api=_runtime_archetype(self).api_level,
         )
 
     def _archetype(self) -> DeviceArchetype:
@@ -2442,8 +2443,13 @@ class RuntimeManager:
         return []
 
     def _binder_setup_shell(self) -> str:
+        # Guard against redroid-doc#932 where privileged Android init clears host
+        # /proc/sys/kernel/modprobe to empty string, breaking host module autoloading.
         return (
             "set -e; "
+            "if [ -e /proc/sys/kernel/modprobe ] && [ -z \"$(cat /proc/sys/kernel/modprobe 2>/dev/null)\" ]; then "
+            "echo /sbin/modprobe | sudo tee /proc/sys/kernel/modprobe >/dev/null 2>&1 || true; "
+            "fi; "
             "if ! sudo modprobe binder_linux 2>/dev/null; then "
             "sudo apt-get update -qq && sudo apt-get install -y -qq linux-modules-extra-$(uname -r) && sudo modprobe binder_linux; "
             "fi; "
@@ -6377,10 +6383,10 @@ cat >/dev/null
         release = self.adb(["shell", "getprop", "ro.build.version.release"])
         abilist = self.adb(["shell", "getprop", "ro.product.cpu.abilist"])
         product = self.adb(["shell", "getprop", "ro.build.product"])
-        expected_product = _runtime_archetype(self).device
+        expected_arch = _runtime_archetype(self)
         platform_ok = (
-            str(release.get("stdout") or "").strip() == "13"
-            and str(product.get("stdout") or "").strip() == expected_product
+            str(release.get("stdout") or "").strip() == expected_arch.android_release
+            and str(product.get("stdout") or "").strip() == expected_arch.device
             and str(abilist.get("stdout") or "").strip() == "arm64-v8a"
         )
         ok = bool(package_ok and platform_ok)
@@ -10678,6 +10684,7 @@ cat >/dev/null
                     self.cfg,
                     "status",
                     require_assets=False,
+                    runtime_api=_runtime_archetype(self).api_level,
                 )
                 binding_identity: Mapping[str, Any] = expected_binding_identity(spec)
             else:
@@ -12976,6 +12983,7 @@ cat >/dev/null
             restart_commands.extend(
                 (
                     "setprop ctl.restart vendor.ril-daemon",
+                    "setprop ctl.restart vendor.radio-config-aidl",
                     "setprop ctl.restart zygote",
                 )
             )

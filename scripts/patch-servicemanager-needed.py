@@ -42,6 +42,23 @@ def _cstring(data: bytes | bytearray, offset: int) -> str:
     return bytes(data[offset:end]).decode("ascii")
 
 
+def _page_mask(align: int) -> int:
+    if align > 0x1000 and (align & (align - 1)) == 0:
+        return align - 1
+    return 0xFFF
+
+
+def _validate_load_alignment(load_segments: list[list[int]]) -> None:
+    for program in load_segments:
+        p_offset, p_vaddr, p_align = program[2], program[3], program[7]
+        if p_align > 1 and (p_align & (p_align - 1)) == 0:
+            if (p_offset % p_align) != (p_vaddr % p_align):
+                raise ValueError(
+                    f"PT_LOAD alignment violation: p_offset={p_offset:#x}, "
+                    f"p_vaddr={p_vaddr:#x}, p_align={p_align:#x}"
+                )
+
+
 def patch(source: Path, destination: Path, library: str) -> None:
     if not library or "/" in library or "\0" in library:
         raise ValueError("library must be a bare ELF dependency name")
@@ -89,6 +106,7 @@ def patch(source: Path, destination: Path, library: str) -> None:
     load_segments = [program for program in programs if program[0] == PT_LOAD]
     if not load_segments:
         raise ValueError("PT_LOAD is missing")
+    _validate_load_alignment(load_segments)
 
     def file_offset_for(address: int) -> int | None:
         for program in load_segments:
@@ -153,7 +171,8 @@ def patch(source: Path, destination: Path, library: str) -> None:
             # replaced, and only when it is loaded after our segment.
             if programs.index(program) < load_index:
                 raise ValueError("expanded segment would shadow a later bss range")
-            bss_page_end = (program[3] + program[6] + 0xFFF) & ~0xFFF
+            page_mask = max(_page_mask(program[7]), _page_mask(last_load[7]))
+            bss_page_end = (program[3] + program[6] + page_mask) & ~page_mask
             if bss_page_end - delta > copy_offset:
                 copy_offset = bss_page_end - delta
                 return place(copy_offset)
@@ -226,6 +245,7 @@ def patch(source: Path, destination: Path, library: str) -> None:
 
     last_load[5] = copy_end - last_load[2]
     last_load[6] = max(last_load[6], last_load[5])
+    _validate_load_alignment([last_load])
     PROGRAM_HEADER.pack_into(data, phoff + load_index * phentsize, *last_load)
 
     if has_trailing_bss:

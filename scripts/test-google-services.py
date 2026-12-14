@@ -1709,8 +1709,205 @@ def test_regeneration_snapshot_uses_passive_inspect_only() -> None:
     assert snapshot["protectionExpectedDigest"] == "5" * 64
 
 
+def test_multi_api_and_non_raven_microg_support() -> None:
+    source = json.loads(
+        (ROOT / "data/google-services/microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0.json").read_bytes()
+    )
+    for product, api, release in (
+        ("oriole", 33, "13.0.0"),
+        ("panther", 35, "15.0.0"),
+        ("cheetah", 35, "15.0.0"),
+        ("caiman", 36, "16.0.0"),
+        ("qssi", 36, "16.0.0"),
+    ):
+        candidate = copy.deepcopy(source)
+        candidate["android"]["targetProduct"] = product
+        candidate["android"]["api"] = api
+        candidate["android"]["release"] = release
+        assert gs._validate_release_metadata(candidate, gs.MICROG_PLAY_RELEASE) == candidate
+
+    bad_product = copy.deepcopy(source)
+    bad_product["android"]["targetProduct"] = ""
+    expect_error("google_services_spec_mismatch", gs._validate_release_metadata, bad_product, gs.MICROG_PLAY_RELEASE)
+
+    bad_api = copy.deepcopy(source)
+    bad_api["android"]["api"] = 34
+    bad_api["android"]["release"] = "14.0.0"
+    expect_error("google_services_spec_mismatch", gs._validate_release_metadata, bad_api, gs.MICROG_PLAY_RELEASE)
+
+    cfg = new_instance_config(
+        "multi-api",
+        INSTANCE_ID,
+        {
+            "google_services_provider": gs.PROVIDER_MICROG,
+            "google_services_release": gs.MICROG_PLAY_RELEASE,
+            "auto_build_runtime_image": True,
+        },
+    )
+    for runtime_api in (33, 35, 36):
+        resolved = gs.resolve_google_runtime_spec(
+            SimpleNamespace(project_root=ROOT),
+            cfg,
+            "contract",
+            require_assets=False,
+            runtime_api=runtime_api,
+        )
+        assert resolved is not None and resolved.release == gs.MICROG_PLAY_RELEASE
+    for invalid_api in (31, 34, 99, True):
+        expect_error(
+            "google_services_spec_mismatch",
+            gs.resolve_google_runtime_spec,
+            SimpleNamespace(project_root=ROOT),
+            cfg,
+            "contract",
+            require_assets=False,
+            runtime_api=invalid_api,
+        )
+
+    spec, component_payloads, _ = synthetic_v2_spec()
+    dynamic_policies = {
+        "system/product/etc/permissions/privapp-permissions-xenoid-microg.xml": (
+            b'<?xml version="1.0" encoding="utf-8"?>\n'
+            b"<permissions>\n"
+            b'  <privapp-permissions package="com.google.android.gms">\n'
+            b'    <permission name="android.permission.PROVIDE_REMOTE_CREDENTIALS" />\n'
+            b"  </privapp-permissions>\n"
+            b"</permissions>\n"
+        ),
+        "system/product/etc/default-permissions/default-permissions-xenoid-microg.xml": (
+            b'<?xml version="1.0" encoding="utf-8"?>\n'
+            b"<exceptions>\n"
+            b'  <exception package="com.google.android.gms">\n'
+            b'    <permission fixed="false" name="android.permission.POST_NOTIFICATIONS" />\n'
+            b"  </exception>\n"
+            b"</exceptions>\n"
+        ),
+        "system/product/etc/sysconfig/xenoid-microg.xml": (
+            b'<?xml version="1.0" encoding="utf-8"?>\n'
+            b"<config>\n"
+            b'  <allow-in-power-save package="com.google.android.gms" />\n'
+            b"</config>\n"
+        ),
+        "system/product/etc/microg.xml": (
+            b'<?xml version="1.0" encoding="utf-8"?>\n'
+            b"<map>\n"
+            b'  <boolean name="checkin_enable_service" value="true" />\n'
+            b'  <boolean name="gcm_enable_mcs_service" value="true" />\n'
+            b"</map>\n"
+        ),
+    }
+    files: dict[str, bytes] = {
+        str(spec.component(component_id)["runtimePath"]).lstrip("/"): component_payloads[component_id]
+        for component_id in ("gmsCore", "gsfProxy", "playStoreSeed")
+    }
+    files.update(dynamic_policies)
+    directories: set[str] = set()
+    for relative in files:
+        parts = relative.split("/")[:-1]
+        directories.update("/".join(parts[:length]) for length in range(1, len(parts) + 1))
+
+    with tempfile.TemporaryDirectory(prefix="xenoid-google-multiapi-context-") as raw:
+        context = Path(raw)
+        payload_root = context / "payload" / "google-services"
+        for relative, payload in files.items():
+            target = payload_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+        props = context / "payload" / "props" / "system_build.prop"
+        props.parent.mkdir(parents=True)
+        props.write_text("ro.product.xenoid.google_provider=microg\n", encoding="utf-8")
+        dockerfile = context / "Dockerfile"
+        label_lines = [f'LABEL {key}="{value}"' for key, value in sorted(spec.labels.items())]
+        dockerfile.write_text(
+            "\n".join(label_lines)
+            + "\nCOPY --chown=0:0 payload/google-services/ /\n"
+            + "COPY payload/xenoid-daemon.apk /data/local/tmp/xenoid-daemon.apk\n",
+            encoding="utf-8",
+        )
+        set_tree_metadata(context)
+        write_context_manifest(context)
+
+        # Stage manifest carries API-33 policy hashes (deliberately different from dynamic XML bytes).
+        stage_files = {
+            str(spec.component(cid)["runtimePath"]).lstrip("/"): {
+                "sha256": hashlib.sha256(component_payloads[cid]).hexdigest(),
+                "size": len(component_payloads[cid]),
+                "mode": 0o644,
+                "mtimeUtc": 0,
+            }
+            for cid in ("gmsCore", "gsfProxy", "playStoreSeed")
+        }
+        for record in spec.product_policy["outputs"]:
+            stage_files[str(record["path"]).lstrip("/")] = {
+                "sha256": str(record["sha256"]),
+                "size": None,
+                "mode": 0o644,
+                "policy": True,
+            }
+        stage = gs.StageHandle(
+            root=context,
+            tree=payload_root,
+            token="0" * 32,
+            file_manifest=stage_files,
+            directory_manifest={relative: {"mode": 0o755, "mtimeUtc": 0} for relative in directories},
+            metadata_digest="1" * 64,
+        )
+
+        # API 33 rejects non-pinned policy hashes; API 35 and 36 validate dynamic XML + pinned APKs.
+        expect_error("google_services_asset_invalid", gs.verify_context_copy, context, spec, stage, api_level=33)
+        for api_level in (35, 36):
+            result = gs.verify_context_copy(context, spec, stage, api_level=api_level)
+            assert result["ok"] is True and result["files"] == 7
+
+        # FAKE_PACKAGE_SIGNATURE in privapp XML must fail closed on API >= 34.
+        privapp_path = payload_root / "system/product/etc/permissions/privapp-permissions-xenoid-microg.xml"
+        orig_privapp = privapp_path.read_bytes()
+        privapp_path.write_bytes(
+            orig_privapp.replace(
+                b"PROVIDE_REMOTE_CREDENTIALS",
+                b"FAKE_PACKAGE_SIGNATURE",
+            )
+        )
+        set_tree_metadata(context)
+        write_context_manifest(context)
+        expect_error("google_services_asset_invalid", gs.verify_context_copy, context, spec, stage, api_level=35)
+
+        # Missing com.google.android.gms in privapp XML must fail closed.
+        privapp_path.write_bytes(b'<?xml version="1.0" encoding="utf-8"?>\n<permissions />\n')
+        set_tree_metadata(context)
+        write_context_manifest(context)
+        expect_error("google_services_asset_invalid", gs.verify_context_copy, context, spec, stage, api_level=35)
+        privapp_path.write_bytes(orig_privapp)
+
+        # Tampered APK payload must still fail exact SHA-256 verification on API >= 34.
+        gms_path = payload_root / "system/product/priv-app/GmsCore/GmsCore.apk"
+        gms_path.write_bytes(component_payloads["gmsCore"][:-1] + b"X")
+        set_tree_metadata(context)
+        write_context_manifest(context)
+        expect_error("google_services_asset_invalid", gs.verify_context_copy, context, spec, stage, api_level=35)
+
+    # Verify resolve_google_runtime_spec runtime_api gate (33, 35, 36 allowed; 32, 34, 37, bool rejected)
+    cfg_microg = new_instance_config("test", INSTANCE_ID)
+    for ok_api in (33, 35, 36):
+        resolved = gs.resolve_google_runtime_spec(
+            SimpleNamespace(project_root=ROOT), cfg_microg, "contract", require_assets=False, runtime_api=ok_api
+        )
+        assert resolved is not None and resolved.release == gs.MICROG_PLAY_RELEASE
+    for bad_api in (32, 34, 37, True, False):
+        expect_error(
+            "google_services_spec_mismatch",
+            gs.resolve_google_runtime_spec,
+            SimpleNamespace(project_root=ROOT),
+            cfg_microg,
+            "contract",
+            require_assets=False,
+            runtime_api=bad_api,  # type: ignore[arg-type]
+        )
+
+
 def main() -> int:
     test_registry_and_metadata()
+    test_multi_api_and_non_raven_microg_support()
     test_config_pairs_and_retired_resolution()
     test_initialize_defaults_and_explicit_disable()
     test_archive_path_rules()

@@ -10,6 +10,9 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PROFILE = ROOT / "examples/fingerprints/pixel-raven-android13.json"
+SUPPORTED_RELEASES = frozenset({"13", "14", "15", "16"})
+SUPPORTED_SDKS = frozenset({"33", "34", "35", "36"})
+REQUIRED_STOCK_PARTITIONS = frozenset({"system_build.prop", "vendor_build.prop"})
 PARTITIONS = {
     "system_build.prop": ("system/build.prop", "system"),
     "vendor_build.prop": ("vendor/build.prop", "vendor"),
@@ -48,6 +51,16 @@ def load_build(path: Path) -> dict[str, Any]:
     for key in ("abilist32", "dalvik_isa_arm"):
         if not isinstance(build.get(key), str):
             raise ValueError(f"profile.build.{key} is required")
+    if build["release"] not in SUPPORTED_RELEASES:
+        raise ValueError(
+            f"unsupported profile.build.release {build['release']!r} "
+            f"(supported: {sorted(SUPPORTED_RELEASES)})"
+        )
+    if build["sdk"] not in SUPPORTED_SDKS:
+        raise ValueError(
+            f"unsupported profile.build.sdk {build['sdk']!r} "
+            f"(supported: {sorted(SUPPORTED_SDKS)})"
+        )
     kernel = profile.get("kernel")
     if isinstance(kernel, dict) and isinstance(kernel.get("release"), str) and kernel["release"]:
         build["_kernel_release"] = kernel["release"]
@@ -61,7 +74,9 @@ def _partition_identity(build: dict[str, Any], scope: str) -> list[str]:
     product_prefix = f"ro.product.{scope}"
     build_prefix = f"ro.{scope}.build"
     cpu_prefix = f"ro.{scope}.product.cpu"
-    return [
+    sdk_int = int(build["sdk"])
+    sdk_minor = str(build.get("sdk_minor", "0"))
+    lines = [
         f"{product_prefix}.brand={build['brand']}",
         f"{product_prefix}.device={build['device']}",
         f"{product_prefix}.manufacturer={build['manufacturer']}",
@@ -79,14 +94,22 @@ def _partition_identity(build: dict[str, Any], scope: str) -> list[str]:
         f"{build_prefix}.version.release_or_codename={build['release']}",
         f"{build_prefix}.version.sdk={build['sdk']}",
     ]
+    if sdk_int >= 35:
+        lines.append(f"{build_prefix}.version.sdk_minor={sdk_minor}")
+    if sdk_int >= 36:
+        sdk_full = str(build.get("sdk_full") or f"{sdk_int}.{sdk_minor}")
+        lines.append(f"{build_prefix}.version.sdk_full={sdk_full}")
+    return lines
 
 
 def generated_partition_lines(build: dict[str, Any]) -> dict[str, list[str]]:
+    sdk_int = int(build["sdk"])
+    sdk_minor = str(build.get("sdk_minor", "0"))
     generated = {
         name: _partition_identity(build, scope)
         for name, (_, scope) in PARTITIONS.items()
     }
-    generated["system_build.prop"] += [
+    system_lines = [
         f"ro.product.brand={build['brand']}",
         f"ro.product.device={build['device']}",
         f"ro.product.manufacturer={build['manufacturer']}",
@@ -103,6 +126,14 @@ def generated_partition_lines(build: dict[str, Any]) -> dict[str, list[str]]:
         f"ro.build.version.release={build['release']}",
         f"ro.build.version.release_or_codename={build['release']}",
         f"ro.build.version.sdk={build['sdk']}",
+    ]
+    if sdk_int >= 35:
+        system_lines.append(f"ro.build.version.release_or_preview_display={build['release']}")
+        system_lines.append(f"ro.build.version.sdk_minor={sdk_minor}")
+    if sdk_int >= 36:
+        sdk_full = str(build.get("sdk_full") or f"{sdk_int}.{sdk_minor}")
+        system_lines.append(f"ro.build.version.sdk_full={sdk_full}")
+    system_lines += [
         f"ro.build.version.security_patch={build['security_patch']}",
         f"ro.build.tags={build['tags']}",
         f"ro.build.type={build['type']}",
@@ -122,6 +153,11 @@ def generated_partition_lines(build: dict[str, Any]) -> dict[str, list[str]]:
         "ro.build.selinux=1",
         f"persist.sys.display.refresh={build.get('_display_refresh_hz', '120')}",
     ]
+    if sdk_int >= 35:
+        # Android 15+ container runtimes rely on memfd instead of ashmem.
+        system_lines.append("sys.use_memfd=true")
+    generated["system_build.prop"] += system_lines
+
     kernel_release = build.get(
         "_kernel_release",
         "5.10.107-android13-4-00001-g6f2c7c7f0f0e-ab9012097",
@@ -147,7 +183,9 @@ def generated_partition_lines(build: dict[str, Any]) -> dict[str, list[str]]:
 
 
 def patch_file(stock: str, append: list[str]) -> str:
-    drop_keys = {line.split("=", 1)[0] for line in append}
+    # Always strip stock ro.product.first_api_level so Redroid's default (e.g. 34
+    # on Android 15/16) never survives in any partition alongside the profile value.
+    drop_keys = {line.split("=", 1)[0] for line in append} | {"ro.product.first_api_level"}
     forbidden_markers = ("redroid", "userdebug", "test-keys", "x86_64")
     kept = []
     for line in stock.splitlines():
@@ -185,7 +223,13 @@ def main() -> int:
             append = list(generated[name])
             if name == "system_build.prop" and args.setupwizard_mode:
                 append.append(f"ro.setupwizard.mode={args.setupwizard_mode}")
-            stock = (stock_dir / relative).read_text(encoding="utf-8")
+            stock_path = stock_dir / relative
+            if stock_path.is_file():
+                stock = stock_path.read_text(encoding="utf-8")
+            elif name in REQUIRED_STOCK_PARTITIONS:
+                raise FileNotFoundError(f"missing required stock prop file: {stock_path}")
+            else:
+                stock = ""
             (out_dir / name).write_text(patch_file(stock, append), encoding="utf-8")
             print(f"patched {name}: appended={len(append)}")
     except (OSError, ValueError, json.JSONDecodeError) as failure:

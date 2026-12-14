@@ -43,11 +43,12 @@ final class DeviceProfileManager {
             + " " + BatteryManager.BATTERY_PROPERTY_CURRENT_NOW + "; do echo ---; "
             + "/system/bin/service call batteryproperties 1 i32 \"$property\"; done; "
             + "echo ---; /system/bin/dumpsys -t 1 battery; echo ---; " + BATTERY_KERNEL_SAMPLE;
-    // The successful API 33 getProperty reply contains five 32-bit words:
-    // no exception, return code 0, parcelable present, low and high valueLong.
+    // The successful getProperty reply contains five 32-bit words on API 33
+    // (no exception, return code 0, parcelable present, low and high valueLong)
+    // and an optional trailing nullable string word (ffffffff) on API 34+.
     private static final Pattern BATTERY_PROPERTY_REPLY = Pattern.compile(
             "Result: Parcel\\(\\s*0x00000000: 00000000 00000000 00000001 ([0-9a-f]{8}) +'.{16}'"
-            + "\\s*0x00000010: ([0-9a-f]{8}) +'.{16}'\\s*\\)");
+            + "\\s*0x00000010: ([0-9a-f]{8})(?: [0-9a-f]{8})* +'.{16}'\\s*\\)");
     private static final Pattern BATTERY_SECTION = Pattern.compile("^---$", Pattern.MULTILINE);
     private static final List<String> BATTERY_STATUS_TEXT = Arrays.asList(
             "Unknown", "Charging", "Discharging", "Not charging", "Full");
@@ -183,11 +184,24 @@ final class DeviceProfileManager {
             stagedFiles.put("device_hardware", requiredString(build, "hardware"));
             stagedFiles.put("device_platform", requiredString(build, "platform"));
             stagedFiles.put("device_sku", requiredString(build, "sku"));
-            if (build.has("kernel_version_date") && !build.isNull("kernel_version_date")) {
-                stagedFiles.put("kernel_version_date", requiredString(build, "kernel_version_date"));
+            JSONObject kernel = profile.optJSONObject("kernel");
+            String kernelTty = (kernel != null && kernel.has("tty") && !kernel.isNull("tty"))
+                    ? requiredString(kernel, "tty")
+                    : ((build.has("kernel_tty") && !build.isNull("kernel_tty"))
+                        ? requiredString(build, "kernel_tty") : null);
+            if (kernelTty != null) {
+                stagedFiles.put("kernel_tty", kernelTty);
             }
-            if (build.has("kernel_tty") && !build.isNull("kernel_tty")) {
-                stagedFiles.put("kernel_tty", requiredString(build, "kernel_tty"));
+            String kernelVerDate = null;
+            if (kernel != null && kernel.has("version") && !kernel.isNull("version")) {
+                String kver = requiredString(kernel, "version");
+                String prefix = "#1 SMP PREEMPT ";
+                kernelVerDate = kver.startsWith(prefix) ? kver.substring(prefix.length()) : kver;
+            } else if (build.has("kernel_version_date") && !build.isNull("kernel_version_date")) {
+                kernelVerDate = requiredString(build, "kernel_version_date");
+            }
+            if (kernelVerDate != null && !kernelVerDate.isEmpty()) {
+                stagedFiles.put("kernel_version_date", kernelVerDate);
             }
 
             if (!profile.has("input") || profile.isNull("input")) {
@@ -746,21 +760,22 @@ final class DeviceProfileManager {
             throw new IllegalArgumentException("cpu_implementer_invalid");
         }
         JSONArray cores = cpu.optJSONArray("cores");
-        if (cores == null || cores.length() != 8) {
+        if (cores == null || (cores.length() != 8 && cores.length() != 9)) {
             throw new IllegalArgumentException("cpu_core_count_invalid");
         }
 
+        int coreCount = cores.length();
         Map<String,String> fields = new LinkedHashMap<>();
-        fields.put("cpu_count", String.valueOf(cores.length()));
+        fields.put("cpu_count", String.valueOf(coreCount));
         fields.put("cpu_implementer", implementer);
-        long[] minimums = new long[8];
-        long[] maximums = new long[8];
-        String[] parts = new String[8];
-        String[] models = new String[8];
-        for (int index = 0; index < cores.length(); index++) {
+        long[] minimums = new long[coreCount];
+        long[] maximums = new long[coreCount];
+        String[] parts = new String[coreCount];
+        String[] models = new String[coreCount];
+        for (int index = 0; index < coreCount; index++) {
             JSONObject core = cores.optJSONObject(index);
             if (core == null) throw new IllegalArgumentException("cpu_core_invalid:" + index);
-            long processor = requiredLong(core, "processor", 0, 7);
+            long processor = requiredLong(core, "processor", 0, coreCount - 1);
             if (processor != index) {
                 throw new IllegalArgumentException("cpu_processor_order_invalid:" + index);
             }
@@ -860,13 +875,16 @@ final class DeviceProfileManager {
                 fields.put("camera_profiles.tsv", ctsv.toString());
             }
         }
-        for (int index = 0; index < cores.length(); index++) {
-            int leader = index < 4 ? 0 : (index < 6 ? 4 : 6);
-            if (minimums[index] != minimums[leader]
-                    || maximums[index] != maximums[leader]
-                    || !parts[index].equals(parts[leader])
-                    || !models[index].equals(models[leader])) {
-                throw new IllegalArgumentException("cpu_cluster_inconsistent:" + index);
+        int clusterCount = 1;
+        for (int index = 1; index < coreCount; index++) {
+            boolean sameAsPrev = minimums[index] == minimums[index - 1]
+                    && maximums[index] == maximums[index - 1]
+                    && parts[index].equals(parts[index - 1])
+                    && models[index].equals(models[index - 1]);
+            if (!sameAsPrev) {
+                if (maximums[index] < maximums[index - 1] || ++clusterCount > 4) {
+                    throw new IllegalArgumentException("cpu_cluster_inconsistent:" + index);
+                }
             }
         }
 
@@ -907,7 +925,7 @@ final class DeviceProfileManager {
                 || sectorSizeBytes != 512
                 || !"sda".equals(blockDevice)
                 || !mountSourceValid
-                || !"UFS 3.1".equals(technology)
+                || (!"UFS 2.2".equals(technology) && !"UFS 3.1".equals(technology) && !"UFS 4.0".equals(technology))
                 || !"f2fs".equals(filesystem)
                 || !requiredBoolean(storage, "sparse")
                 || requiredBoolean(storage, "removable")) {

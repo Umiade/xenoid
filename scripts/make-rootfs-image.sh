@@ -65,6 +65,14 @@ for k, name in (
 ):
     if isinstance(b.get(k), str) and b[k]:
         leaves[name] = b[k] + "\n"
+kern = doc.get("kernel") or {}
+if isinstance(kern.get("tty"), str) and kern["tty"]:
+    leaves["kernel_tty"] = kern["tty"] + "\n"
+if isinstance(kern.get("version"), str) and kern["version"]:
+    kv = kern["version"]
+    if kv.startswith("#1 SMP PREEMPT "):
+        kv = kv[len("#1 SMP PREEMPT "):]
+    leaves["kernel_version_date"] = kv + "\n"
 d = doc.get("display") or {}
 for k, name in (
     ("width", "display_width"),
@@ -82,7 +90,10 @@ if isinstance(c.get("implementer"), str) and c["implementer"]:
     leaves["cpu_implementer"] = c["implementer"] + "\n"
 if isinstance(c.get("allowedFeatures"), str) and c["allowedFeatures"]:
     leaves["cpu_allowed_features"] = c["allowedFeatures"] + "\n"
-for i, core in enumerate(c.get("cores") or []):
+cores_list = c.get("cores") or []
+if cores_list:
+    leaves["cpu_count"] = str(len(cores_list)) + "\n"
+for i, core in enumerate(cores_list):
     if not isinstance(core, dict):
         continue
     for k in ("part", "model", "variant", "revision", "capacity"):
@@ -96,6 +107,10 @@ for k in (
 ):
     if g.get(k) is not None:
         leaves[f"gpu_{k}"] = str(g[k]) + "\n"
+st = doc.get("storage") or {}
+if isinstance(st.get("mountSource"), str) and st["mountSource"]:
+    leaves["storage_mount_source"] = st["mountSource"] + "\n"
+    leaves["storage_mountSource"] = st["mountSource"] + "\n"
 s_rows = []
 for s in (doc.get("sensors") or [])[:32]:
     if isinstance(s, dict) and s.get("handle") and s.get("type"):
@@ -240,17 +255,27 @@ rm -rf proc sys dev data mnt tmp run oldroot .dockerenv
 mkdir -p proc sys dev data mnt mnt/vendor/persist_staging tmp oldroot
 # remove the setuid su binary and empty 0750 xbin dir: root lives exclusively in the token-gated rootd
 rm -rf system/xbin
-# Provide app-visible Mali EGL/Vulkan aliases on the read-only rootfs.
+# Provide app-visible SoC-appropriate EGL/Vulkan aliases on the read-only rootfs.
 # Symlinks preserve the target inode so Bionic deduplicates ANGLE's libGLESv2.
+board_platform=""
+if [ -f "vendor/build.prop" ]; then
+  board_platform="\$(awk -F= '/^ro\.board\.platform=/ {v=\$2} END {print v}' vendor/build.prop | tr 'A-Z' 'a-z' | tr -d '\r\n ')"
+fi
+gpu_alias="mali"
+case "\$board_platform" in
+  sm*|qcm*|sdm*|lahaina*|taro*|kalama*|parrot*|holi*|blair*)
+    gpu_alias="adreno"
+    ;;
+esac
 for n in EGL GLESv1_CM GLESv2; do
   if [ -f "vendor/lib64/egl/lib\${n}_angle.so" ]; then
-    ln -sfn "lib\${n}_angle.so" "vendor/lib64/egl/lib\${n}_mali.so"
+    ln -sfn "lib\${n}_angle.so" "vendor/lib64/egl/lib\${n}_\${gpu_alias}.so"
   elif [ -f "vendor/lib64/egl/lib\${n}_swiftshader.so" ]; then
-    ln -sfn "lib\${n}_swiftshader.so" "vendor/lib64/egl/lib\${n}_mali.so"
+    ln -sfn "lib\${n}_swiftshader.so" "vendor/lib64/egl/lib\${n}_\${gpu_alias}.so"
   fi
 done
 if [ -f "vendor/lib64/hw/vulkan.pastel.so" ]; then
-  ln -sfn "vulkan.pastel.so" "vendor/lib64/hw/vulkan.mali.so"
+  ln -sfn "vulkan.pastel.so" "vendor/lib64/hw/vulkan.\${gpu_alias}.so"
 fi
 if [ '$GOOGLE_PROVIDER' = mindthegapps ]; then
   rm -rf system/system_ext/priv-app/Provision

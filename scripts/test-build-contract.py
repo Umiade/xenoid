@@ -211,13 +211,13 @@ def exact_catalog_and_virtual_dag() -> None:
     expected = (
         "daemon", "screenStreamer", "keymint", "input", "hide", "profile", "rootd", "netctl",
         "overlay", "zygote", "svcman", "audioHal", "sensorsHal", "gnssHal",
-        "gralloc", "hwcomposer", "biometricsHal",
+        "gralloc", "hwcomposer", "biometricsHal", "drmHal",
         "cameraProvider", "ril", "radioConfig", "shimArm64", "pivot",
         "propArea", "proxySandbox",
     )
-    require(artifacts.ALL_TARGETS == expected, "the exact 24 target names/order changed")
+    require(artifacts.ALL_TARGETS == expected, "the exact 25 target names/order changed")
     require(tuple(artifacts.TARGETS) == expected, "TARGETS does not match ALL_TARGETS")
-    require(len(set(artifacts.ALL_TARGETS)) == 24, "duplicate target name")
+    require(len(set(artifacts.ALL_TARGETS)) == 25, "duplicate target name")
     require(dataclasses.is_dataclass(artifacts.BuildTarget), "BuildTarget is not a record")
     require(artifacts.BuildTarget.__dataclass_params__.frozen, "BuildTarget is mutable")
     require(artifacts.OutputSpec.__dataclass_params__.frozen, "OutputSpec is mutable")
@@ -227,7 +227,7 @@ def exact_catalog_and_virtual_dag() -> None:
             "virtual consumer set changed")
     require(consumers["runtimeContext"] == (
         "daemon", "screenStreamer", "keymint", "input", "hide", "profile", "netctl", "overlay",
-        "propArea", "pivot", "zygote", "svcman", "sensorsHal", "audioHal", "gnssHal", "biometricsHal",
+        "propArea", "pivot", "zygote", "svcman", "sensorsHal", "audioHal", "gnssHal", "biometricsHal", "drmHal",
         "gralloc", "hwcomposer",
         "cameraProvider", "ril", "radioConfig",
     ), "runtimeContext dependency closure changed")
@@ -271,6 +271,11 @@ def exact_catalog_and_virtual_dag() -> None:
             "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint.IFingerprint.xml",
             "native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven.rc",
         ),
+        "drmHal": (
+            "native/xenoid-drmhal/android.hardware.drm-service.widevine",
+            "native/xenoid-drmhal/android.hardware.drm.IDrmFactory.xml",
+            "native/xenoid-drmhal/android.hardware.drm-service.widevine.rc",
+        ),
         "gralloc": ("native/xenoid-gralloc/gralloc.redroid.so",),
         "hwcomposer": ("native/xenoid-hwcomposer/hwcomposer.raven.so",),
         "cameraProvider": (
@@ -286,6 +291,7 @@ def exact_catalog_and_virtual_dag() -> None:
         "radioConfig": (
             "native/xenoid-radio-config/android.hardware.radio.config-service.xenoid",
             "native/xenoid-radio-config/android.hardware.radio.config.IRadioConfig.xml",
+            "native/xenoid-radio-config/android.hardware.radio.aidl.xml",
         ),
         "shimArm64": ("native/xenoid-shim/libxenoid_shim-arm64.so",),
         "pivot": ("native/xenoid-pivot/xenoid-pivot",),

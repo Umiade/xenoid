@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import unicodedata
+import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -46,6 +47,13 @@ MINDTHEGAPPS_RELEASE = "MindTheGapps-13.0.0-arm64-20231025_200931"
 MICROG_PLAY_RELEASE = "microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0"
 INTEGRATION_REVISION = 1
 INTEGRATION_REVISION_V2 = 2
+
+SUPPORTED_RUNTIME_APIS: frozenset[int] = frozenset({33, 35, 36})
+_SUPPORTED_API_RELEASES: Mapping[int, str] = {
+    33: "13.0.0",
+    35: "15.0.0",
+    36: "16.0.0",
+}
 
 AVAILABILITY_PRODUCTION = "production"
 AVAILABILITY_RETIRED_SOURCE = "retired-source"
@@ -475,12 +483,15 @@ def _validate_release_metadata_v2(value: Mapping[str, Any], release: str) -> Map
         value["android"],
         {"release", "api", "archiveArch", "runtimeAbis", "targetProduct", "partitionAliases", "setupWizardMode"},
     )
+    api_value = android["api"]
     if (
-        android["release"] != "13.0.0"
-        or android["api"] != 33
+        isinstance(api_value, bool)
+        or api_value not in SUPPORTED_RUNTIME_APIS
+        or android["release"] != _SUPPORTED_API_RELEASES[api_value]
         or android["archiveArch"] != "arm64"
         or android["runtimeAbis"] != ["arm64-v8a"]
-        or android["targetProduct"] != "raven"
+        or not isinstance(android["targetProduct"], str)
+        or not android["targetProduct"]
         or android["partitionAliases"] != {"/product": "/system/product", "/system_ext": "/system/system_ext"}
         or android["setupWizardMode"] != "UNCHANGED"
     ):
@@ -673,7 +684,8 @@ def _validate_release_metadata_v1(value: Mapping[str, Any], release: str) -> Map
         or android.get("api") != 33
         or android.get("archiveArch") != "arm64"
         or android.get("runtimeAbis") != ["arm64-v8a"]
-        or android.get("targetProduct") != "raven"
+        or not isinstance(android.get("targetProduct"), str)
+        or not android.get("targetProduct")
         or android.get("setupWizardMode") != "DISABLED"
         or android.get("partitionAliases") != {
             "/product": "/system/product",
@@ -1902,6 +1914,48 @@ def _cleanup_abandoned_acquisitions(parent: Path) -> None:
 
 
 
+def _reconcile_manifest_metadata_if_assets_match(project_root: Path, spec: ReleaseSpec) -> bool:
+    """Refresh v2 import-manifest metadataSha256 in place after a policy-script
+    upgrade when every imported APK and source dependency already matches the
+    exact pinned hashes."""
+    if spec.schema != GOOGLE_RELEASE_SCHEMA_V2:
+        return False
+    paths = asset_paths(project_root, spec)
+    try:
+        _quick_validate_directory(paths["manifest"].parent, {path.name for path in paths.values()})
+        for path in paths.values():
+            _require_safe_asset_file(path)
+        for component_id in ("gmsCore", "gsfProxy"):
+            component = spec.component(component_id)
+            _, digest = _stream_sha256(paths[component_id], int(component["size"]))
+            if digest != component["sha256"]:
+                return False
+        raw = json.loads(paths["manifest"].read_bytes())
+        expected = _expected_import_manifest_v2(project_root, spec)
+    except (GoogleServicesError, OSError, ValueError, UnicodeError):
+        return False
+    if not isinstance(raw, Mapping) or set(raw) != _IMPORT_KEYS_V2:
+        return False
+    if any(raw.get(k) != expected.get(k) for k in _IMPORT_KEYS_V2 if k != "metadataSha256"):
+        return False
+    if raw.get("metadataSha256") == expected.get("metadataSha256"):
+        return False
+    tmp_path = paths["manifest"].with_name(".manifest-reconcile.tmp")
+    fd = os.open(
+        tmp_path,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, _canonical_json(expected) + b"\n")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, paths["manifest"])
+    return True
+
+
 def ensure_google_services_assets(
     project_root: Path,
     spec: ReleaseSpec,
@@ -1914,7 +1968,11 @@ def ensure_google_services_assets(
             "google_services_spec_mismatch",
             "automatic acquisition supports only the production Google services release",
         )
-    if _asset_set_ready(project_root, spec):
+    try:
+        ready = _asset_set_ready(project_root, spec)
+    except GoogleServicesError:
+        ready = False
+    if ready:
         return {
             "ok": True,
             **spec.public_dict(),
@@ -1937,6 +1995,7 @@ def ensure_google_services_assets(
         os.fchmod(lock_descriptor, 0o600)
         fcntl.flock(lock_descriptor, fcntl.LOCK_EX)
         _cleanup_abandoned_acquisitions(parent)
+        _reconcile_manifest_metadata_if_assets_match(project_root, spec)
         if _asset_set_ready(project_root, spec):
             return {
                 "ok": True,
@@ -2024,12 +2083,22 @@ def ensure_google_services_assets(
             os.close(lock_descriptor)
 
 
+def _validate_runtime_api(runtime_api: int) -> int:
+    if isinstance(runtime_api, bool) or not isinstance(runtime_api, int) or runtime_api not in SUPPORTED_RUNTIME_APIS:
+        raise GoogleServicesError(
+            "google_services_spec_mismatch",
+            f"unsupported Google services runtime API level: {runtime_api}",
+        )
+    return runtime_api
+
+
 def resolve_google_runtime_spec(
     context: InstanceContext,
     cfg: XenoidConfig,
     purpose: str,
     *,
     require_assets: bool = True,
+    runtime_api: int = 33,
 ) -> Optional[ReleaseSpec]:
     provider, release = validate_provider_release(
         getattr(cfg, "google_services_provider", PROVIDER_NONE),
@@ -2037,6 +2106,7 @@ def resolve_google_runtime_spec(
     )
     if provider == PROVIDER_NONE:
         return None
+    _validate_runtime_api(runtime_api)
     if _RELEASE_REGISTRY[release]["availability"] != AVAILABILITY_PRODUCTION:
         raise GoogleServicesError(
             "google_services_release_retired",
@@ -2455,7 +2525,76 @@ def _policy_stage_entries(spec: ReleaseSpec) -> dict[str, dict[str, Any]]:
     return entries
 
 
-def verify_context_copy(context_root: Path, spec: ReleaseSpec, stage: StageHandle) -> dict[str, Any]:
+_DYNAMIC_POLICY_XML_ROOTS: Mapping[str, str] = {
+    "system/product/etc/permissions/privapp-permissions-xenoid-microg.xml": "permissions",
+    "system/product/etc/default-permissions/default-permissions-xenoid-microg.xml": "exceptions",
+    "system/product/etc/sysconfig/xenoid-microg.xml": "config",
+    "system/product/etc/microg.xml": "map",
+}
+
+
+def _validate_dynamic_policy_xml(relative: str, payload: bytes) -> None:
+    if not payload:
+        raise GoogleServicesError("google_services_asset_invalid", "Google services runtime context policy XML is empty")
+    upper = payload.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        raise GoogleServicesError("google_services_asset_invalid", "Google services runtime context policy XML uses forbidden DTD/entity")
+    try:
+        text = payload.decode("utf-8")
+        root = ET.fromstring(text)
+    except (UnicodeError, ET.ParseError) as exc:
+        raise GoogleServicesError("google_services_asset_invalid", "Google services runtime context policy XML is invalid") from exc
+    expected_root = _DYNAMIC_POLICY_XML_ROOTS.get(relative)
+    if expected_root is not None and root.tag != expected_root:
+        raise GoogleServicesError("google_services_asset_invalid", "Google services runtime context policy XML root mismatch")
+    if relative == "system/product/etc/permissions/privapp-permissions-xenoid-microg.xml":
+        has_gms = any(
+            child.tag == "privapp-permissions" and child.attrib.get("package") == "com.google.android.gms"
+            for child in root
+        )
+        if not has_gms:
+            raise GoogleServicesError("google_services_asset_invalid", "Google services privapp policy missing com.google.android.gms")
+        if any(
+            elem.tag == "permission" and elem.attrib.get("name") == "android.permission.FAKE_PACKAGE_SIGNATURE"
+            for elem in root.iter()
+        ):
+            raise GoogleServicesError("google_services_asset_invalid", "Google services privapp policy must not grant FAKE_PACKAGE_SIGNATURE")
+    elif relative == "system/product/etc/default-permissions/default-permissions-xenoid-microg.xml":
+        has_gms = any(
+            child.tag == "exception" and child.attrib.get("package") == "com.google.android.gms"
+            for child in root
+        )
+        if not has_gms:
+            raise GoogleServicesError("google_services_asset_invalid", "Google services default-permissions policy missing com.google.android.gms")
+    elif relative == "system/product/etc/sysconfig/xenoid-microg.xml":
+        has_gms = any(
+            child.attrib.get("package") == "com.google.android.gms"
+            for child in root
+        )
+        if not has_gms:
+            raise GoogleServicesError("google_services_asset_invalid", "Google services sysconfig policy missing com.google.android.gms")
+    elif relative == "system/product/etc/microg.xml":
+        toggles = {
+            child.attrib.get("name"): child.attrib.get("value")
+            for child in root
+            if child.tag == "boolean"
+        }
+        if toggles.get("checkin_enable_service") != "true" or toggles.get("gcm_enable_mcs_service") != "true":
+            raise GoogleServicesError("google_services_asset_invalid", "Google services microg.xml service toggles invalid")
+
+
+def verify_context_copy(
+    context_root: Path,
+    spec: ReleaseSpec,
+    stage: StageHandle,
+    *,
+    api_level: int = 33,
+) -> dict[str, Any]:
+    if isinstance(api_level, bool) or not isinstance(api_level, int) or api_level < 33:
+        raise GoogleServicesError(
+            "google_services_spec_mismatch",
+            f"unsupported Google services runtime API level: {api_level}",
+        )
     payload_root = context_root / "payload" / "google-services"
     actual_files, actual_directories = _walk_tree(payload_root)
     policy_entries = _policy_stage_entries(spec)
@@ -2480,25 +2619,31 @@ def verify_context_copy(context_root: Path, spec: ReleaseSpec, stage: StageHandl
     for relative, expected in expected_files.items():
         path = payload_root / relative
         info = actual_files[relative]
-        digest = _stream_sha256(path)[1] if policy_entries.get(relative) else _stream_sha256(path, int(expected["size"]))[1]
-        if digest != expected["sha256"]:
-            raise GoogleServicesError("google_services_asset_invalid", "Google services runtime context file mismatch")
+        is_policy = relative in policy_entries
+        digest = _stream_sha256(path)[1] if is_policy else _stream_sha256(path, int(expected["size"]))[1]
+        if is_policy and api_level >= 34:
+            _validate_dynamic_policy_xml(relative, path.read_bytes())
+            expected_digest = digest
+        else:
+            if digest != expected["sha256"]:
+                raise GoogleServicesError("google_services_asset_invalid", "Google services runtime context file mismatch")
+            expected_digest = expected["sha256"]
         manifest_entry = google_entries[f"{manifest_prefix}{relative}"]
         expected_entry = {
             "path": f"{manifest_prefix}{relative}",
             "type": "file",
             "mode": f"0{int(expected['mode']):03o}",
             "size": info.st_size,
-            "sha256": expected["sha256"],
+            "sha256": expected_digest,
         }
-        if relative not in policy_entries and (
+        if not is_policy and (
             info.st_size != expected["size"]
             or stat.S_IMODE(info.st_mode) != expected["mode"]
             or info.st_mtime_ns != 0
             or manifest_entry != expected_entry
         ):
             raise GoogleServicesError("google_services_asset_invalid", "Google services runtime context file mismatch")
-        if relative in policy_entries and (
+        if is_policy and (
             stat.S_IMODE(info.st_mode) != expected["mode"]
             or info.st_mtime_ns != 0
             or manifest_entry != expected_entry

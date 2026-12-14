@@ -33,6 +33,25 @@ def _cstring(data: bytes | bytearray, offset: int) -> str:
     return bytes(data[offset:end]).decode("ascii")
 
 
+def _page_mask(align: int) -> int:
+    if align > 0x1000 and (align & (align - 1)) == 0:
+        return align - 1
+    return 0xFFF
+
+
+def _validate_load_alignment(programs: list[list[int]]) -> None:
+    for program in programs:
+        if program[0] != PT_LOAD:
+            continue
+        p_offset, p_vaddr, p_align = program[2], program[3], program[7]
+        if p_align > 1 and (p_align & (p_align - 1)) == 0:
+            if (p_offset % p_align) != (p_vaddr % p_align):
+                raise ValueError(
+                    f"PT_LOAD alignment violation: p_offset={p_offset:#x}, "
+                    f"p_vaddr={p_vaddr:#x}, p_align={p_align:#x}"
+                )
+
+
 def patch(source: Path, destination: Path, library: str) -> None:
     if not library or "/" in library or "\0" in library:
         raise ValueError("library must be a bare ELF dependency name")
@@ -77,6 +96,7 @@ def patch(source: Path, destination: Path, library: str) -> None:
         raise ValueError("dynamic string table is missing")
     strtab_address, strtab_size = values[DT_STRTAB], values[DT_STRSZ]
 
+    _validate_load_alignment(programs)
     string_load = next(
         (
             program
@@ -130,6 +150,18 @@ def patch(source: Path, destination: Path, library: str) -> None:
     )
     if copy_end > next_load_offset or copy_end > len(data):
         raise ValueError("no mapped padding is available for the expanded string table")
+    orig_vaddr_end = string_load[3] + string_load[6]
+    new_vaddr_end = max(orig_vaddr_end, string_load[3] + copy_end - string_load[2])
+    for program in programs:
+        if program[0] != PT_LOAD or program is string_load or program[3] <= string_load[3]:
+            continue
+        if new_vaddr_end > program[3]:
+            raise ValueError("expanded string table would overlap next PT_LOAD virtual address")
+        page_mask = max(_page_mask(string_load[7]), _page_mask(program[7]))
+        orig_page_end = (orig_vaddr_end + page_mask) & ~page_mask
+        next_page_start = program[3] & ~page_mask
+        if orig_page_end <= next_page_start and new_vaddr_end > next_page_start:
+            raise ValueError("expanded string table would cross into next PT_LOAD page")
     if any(data[copy_offset:copy_end]):
         raise ValueError("expanded string table would overwrite non-padding bytes")
 
@@ -152,6 +184,7 @@ def patch(source: Path, destination: Path, library: str) -> None:
     load_index = programs.index(string_load)
     string_load[5] = copy_end - string_load[2]
     string_load[6] = max(string_load[6], string_load[5])
+    _validate_load_alignment([string_load])
     PROGRAM_HEADER.pack_into(data, phoff + load_index * phentsize, *string_load)
 
     if shoff and shnum:

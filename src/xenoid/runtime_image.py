@@ -196,6 +196,8 @@ _CONTEXT_INPUT_PATHS = (
     "scripts/patch-runtime-props.py",
     "scripts/patch-app-process-needed.py",
     "scripts/patch-servicemanager-needed.py",
+    "scripts/generate-microg-policy-modern.py",
+    "scripts/patch-native-runtime-so.py",
     "scripts/patch-runtime-libselinux.py",
     "scripts/patch-services-runtime.py",
     "scripts/patch-telephony-legacy-lte-band.py",
@@ -1750,12 +1752,14 @@ class RuntimeImageBuilder:
                     )
                 except Exception as exc:
                     raise RuntimeImageError("runtime_image_google_input_invalid") from exc
+            arch_api_level = 33
             if getattr(self, "archetype", "pixel-6-pro") != "pixel-6-pro":
-                from .archetypes import resolve_archetype_path
+                from .archetypes import load_archetype
 
-                environment["XENOID_ARCHETYPE_PROFILE"] = str(
-                    resolve_archetype_path(self.archetype, self.project_root)
-                )
+                loaded_arch = load_archetype(self.archetype, self.project_root)
+                arch_api_level = loaded_arch.api_level
+                environment["XENOID_ARCHETYPE_PROFILE"] = str(loaded_arch.path)
+            environment["XENOID_ANDROID_API"] = str(arch_api_level)
             command = (str(self.project_root / "scripts" / "make-runtime-context.sh"), base_tag, str(destination))
             result = self._run(command, env=environment, cwd=self.project_root)
             if result.returncode != 0:
@@ -1765,7 +1769,7 @@ class RuntimeImageBuilder:
                 if google_handle is None or google_verifier is None:
                     raise RuntimeImageError("runtime_image_google_input_invalid")
                 try:
-                    google_verifier(destination, google_spec, google_handle)
+                    google_verifier(destination, google_spec, google_handle, api_level=arch_api_level)
                 except Exception as exc:
                     raise RuntimeImageError("runtime_image_google_context_invalid") from exc
             return manifest_sha256

@@ -203,17 +203,17 @@ class GateSpec:
 
 
 _COMMON_PYTHON = ("src/xenoid/**/*.py",)
+# Input globs are required to match. Group optional assembly with C sources so
+# removing the last .S file invalidates the digest without disabling the gate.
+_NATIVE_SOURCE_INPUTS = ("native/*/*.[chS]", "native/*/*.[ch]pp", "native/*/Makefile",
+                         "native/*/aidl/**/*.aidl")
 _COMMON_CONTRACT = (
     "src/xenoid/**/*.py",
     "scripts/*.py",
     "scripts/*.sh",
     "daemon/app/src/**/*.java",
     "daemon/app/src/**/*.xml",
-    "native/*/*.c",
-    "native/*/*.cpp",
-    "native/*/*.h",
-    "native/*/*.S",
-    "native/*/Makefile",
+    *_NATIVE_SOURCE_INPUTS,
     "runtime/redroid/**/*",
     "data/**/*.json",
     "examples/**/*.json",
@@ -270,11 +270,7 @@ def _smoke(name: str, script: str, *, mutating: bool = False) -> GateSpec:
             "examples/**/*.json",
             "data/**/*.json",
             "daemon/app/src/**/*.java",
-            "native/*/*.c",
-            "native/*/*.cpp",
-            "native/*/*.h",
-            "native/*/*.S",
-            "native/*/Makefile",
+            *_NATIVE_SOURCE_INPUTS,
             "xenoid",
         ),
         cacheable=not mutating,
@@ -583,9 +579,11 @@ GATE_CATALOG: tuple[GateSpec, ...] = (
         command=("scripts/smoke-drm-identity.sh",),
         inputs=_RUNTIME_INPUTS + (
             "native/xenoid-zygote/xenoid_zygote.c",
-            "native/xenoid-zygote/xenoid_drm.c",
-            "native/xenoid-zygote/xenoid_drm_sret.S",
+            "native/xenoid-drmhal/drm_service.cpp",
+            "native/xenoid-drmhal/android.hardware.drm.IDrmFactory.xml",
+            "native/xenoid-drmhal/android.hardware.drm-service.widevine.rc",
             "native/xenoid-shim/xenoid_shim.c",
+            "scripts/build-drm-hal.sh",
             "scripts/build-native-zygote.sh",
         ),
         dependencies=("camera-runtime",),

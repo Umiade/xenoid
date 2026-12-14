@@ -419,4 +419,95 @@ public class DeviceProfileManagerTest {
         assertTrue(wmFail.stagedEffectiveProfile != null);
         assertEquals("1A2B3C4D5E6F", wmFail.stagedEffectiveProfile.getJSONObject("ids").getString("serial"));
     }
+
+    private static JSONObject loadArchetypeProfile(String id) throws Exception {
+        Path path = Paths.get("../../data/archetypes/" + id + ".json").toAbsolutePath().normalize();
+        if (!Files.exists(path)) {
+            path = Paths.get("../data/archetypes/" + id + ".json").toAbsolutePath().normalize();
+        }
+        return new JSONObject(new String(Files.readAllBytes(path), StandardCharsets.UTF_8));
+    }
+
+    private static String healthReadbackForBattery(JSONObject battery) throws Exception {
+        long fullUah = battery.getLong("chargeFullUah");
+        long designUah = battery.getLong("chargeFullDesignUah");
+        long counter = fullUah * 68L / 100L;
+        String kernel = "POWER_SUPPLY_NAME=battery\n"
+                + "POWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_HEALTH=Good\n"
+                + "POWER_SUPPLY_PRESENT=1\nPOWER_SUPPLY_TECHNOLOGY=" + battery.getString("technology") + "\n"
+                + "POWER_SUPPLY_CAPACITY=68\n"
+                + "POWER_SUPPLY_VOLTAGE_NOW=4092000\nPOWER_SUPPLY_TEMP=315\nPOWER_SUPPLY_CURRENT_NOW=-420000\n"
+                + "POWER_SUPPLY_CHARGE_FULL_DESIGN=" + designUah + "\n"
+                + "POWER_SUPPLY_CHARGE_FULL=" + fullUah + "\n"
+                + "POWER_SUPPLY_CHARGE_COUNTER=" + counter + "\nac=0\nusb=0\nwireless=0\n";
+        String consumer = "Current Battery Service state:\n"
+                + "  AC powered: false\n  USB powered: false\n  Wireless powered: false\n"
+                + "  Charge counter: " + counter + "\n  status: 3\n  health: 2\n  present: true\n"
+                + "  level: 68\n  scale: 100\n  voltage: 4092\n  temperature: 315\n  technology: "
+                + battery.getString("technology") + "\n";
+        return kernel + "---\n" + propertyReply(68) + "---\n" + propertyReply(3) + "---\n"
+                + propertyReply(counter) + "---\n" + propertyReply(-420000) + "---\n"
+                + consumer + "---\n" + kernel;
+    }
+
+    @Test public void applyAcceptsMultiClusterQualcommAndArmv9ArchetypesAndStagesKernelAndCpuFields()
+            throws Exception {
+        String[][] cases = new String[][]{
+            {"pixel-8-pro-a15", "9", "ttySAC0", "Tue Jan 21 13:39:43 UTC 2025", "UFS 3.1", "/dev/block/platform/13200000.ufs/by-name/userdata"},
+            {"pixel-9-pro-a16", "8", "ttySAC0", "Wed Mar 12 13:40:07 UTC 2025", "UFS 3.1", "/dev/block/platform/13200000.ufs/by-name/userdata"},
+            {"nothing-phone-1", "8", "ttyMSM0", "Wed Apr 9 18:22:10 CST 2025", "UFS 3.1", "/dev/block/platform/soc/1d84000.ufshc/by-name/userdata"},
+            {"fairphone-5", "8", "ttyMSM0", "Mon Aug 31 12:00:00 UTC 2026", "UFS 2.2", "/dev/block/platform/soc/1d84000.ufshc/by-name/userdata"},
+            {"xperia-10-vi", "8", "ttyMSM0", "Fri Jul 10 14:30:00 UTC 2026", "UFS 2.2", "/dev/block/platform/soc/1d84000.ufshc/by-name/userdata"},
+        };
+        for (String[] tc : cases) {
+            String id = tc[0];
+            JSONObject profile = loadArchetypeProfile(id);
+            RecordingOps ops = new RecordingOps();
+            ops.healthReadbacks.add(healthReadbackForBattery(profile.getJSONObject("battery")));
+            Map<String, Object> res = DeviceProfileManager.apply(null, profile.toString(), true, false, ops);
+            assertEquals("archetype " + id + " failed: " + res.get("detail"), Boolean.TRUE, res.get("ok"));
+            String allCalls = String.join("\n", ops.calls);
+            assertTrue(id + " missing cpu_count=" + tc[1],
+                    allCalls.contains("'" + tc[1] + "\n' > \"$d/.cpu_count.tmp\""));
+            assertTrue(id + " missing kernel_tty=" + tc[2],
+                    allCalls.contains("'" + tc[2] + "\n' > \"$d/.kernel_tty.tmp\""));
+            assertTrue(id + " missing kernel_version_date=" + tc[3],
+                    allCalls.contains("'" + tc[3] + "\n' > \"$d/.kernel_version_date.tmp\""));
+            assertTrue(id + " missing storage_technology=" + tc[4],
+                    allCalls.contains("'" + tc[4] + "\n' > \"$d/.storage_technology.tmp\""));
+            assertTrue(id + " missing storage_mountSource=" + tc[5],
+                    allCalls.contains("'" + tc[5] + "\n' > \"$d/.storage_mountSource.tmp\""));
+        }
+
+        // Explicit UFS 4.0 storage technology must also pass validation
+        JSONObject ufs40 = loadArchetypeProfile("pixel-9-pro-a16");
+        ufs40.getJSONObject("storage").put("technology", "UFS 4.0");
+        RecordingOps ufs40Ops = new RecordingOps();
+        Map<String, Object> ufs40Res = DeviceProfileManager.apply(null, ufs40.toString(), false, true, ufs40Ops);
+        assertEquals(Boolean.TRUE, ufs40Res.get("ok"));
+
+        // Non-monotonic cluster max frequency (e.g. prime core slower than middle cluster) must fail closed
+        JSONObject nonMonotonic = loadArchetypeProfile("nothing-phone-1");
+        nonMonotonic.getJSONObject("cpu").getJSONArray("cores").getJSONObject(7)
+                .put("maximumFrequencyKhz", 2100000);
+        RecordingOps badClusterOps = new RecordingOps();
+        Map<String, Object> badRes = DeviceProfileManager.apply(null, nonMonotonic.toString(), false, true, badClusterOps);
+        assertEquals(Boolean.FALSE, badRes.get("ok"));
+        assertTrue(String.valueOf(badRes.get("detail")).contains("cpu_cluster_inconsistent:7"));
+        assertTrue(badClusterOps.calls.isEmpty());
+
+        // > 4 distinct clusters must fail closed
+        JSONObject fiveClusters = loadArchetypeProfile("nothing-phone-1");
+        org.json.JSONArray cores = fiveClusters.getJSONObject("cpu").getJSONArray("cores");
+        for (int i = 0; i < 5; i++) {
+            cores.getJSONObject(i).put("minimumFrequencyKhz", 300000);
+            cores.getJSONObject(i).put("maximumFrequencyKhz", 1800000 + i * 100000);
+            cores.getJSONObject(i).put("model", "CoreCluster" + i);
+        }
+        RecordingOps fiveOps = new RecordingOps();
+        Map<String, Object> fiveRes = DeviceProfileManager.apply(null, fiveClusters.toString(), false, true, fiveOps);
+        assertEquals(Boolean.FALSE, fiveRes.get("ok"));
+        assertTrue(String.valueOf(fiveRes.get("detail")).contains("cpu_cluster_inconsistent:"));
+        assertTrue(fiveOps.calls.isEmpty());
+    }
 }

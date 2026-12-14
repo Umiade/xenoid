@@ -197,15 +197,18 @@ def _render_doctor(data: Mapping[str, Any]) -> str:
     for check in checks:
         if not isinstance(check, Mapping):
             continue
-        status = str(check.get("status") or ("pass" if check.get("ok") else "fail")).upper()
         name = str(check.get("name") or "-")
-        detail = str(check.get("detail") or check.get("message") or "")
-        fix = str(check.get("fix") or "")
-        if len(detail) > 64:
-            detail = detail[:61] + "..."
-        rows.append([f"[{status}]", name, detail, fix])
-    header = f"Xenoid Doctor: {'PASS' if data.get('ok') else 'FAIL'} ({len(checks)} checks)"
-    return header + "\n" + _table(["STATUS", "CHECK", "DETAIL", "FIX"], rows)
+        absent = name == "runtime" and data.get("runtimeAvailable") is False
+        if not check.get("ok"):
+            status = "FAIL"
+        elif check.get("skipped") or absent:
+            status = "SKIP"
+        else:
+            status = "PASS"
+        detail = str(check.get("reason") or ("runtime-absent" if absent else ""))
+        rows.append([f"[{status}]", name, detail])
+    verdict = "FAIL" if not data.get("ok") else "PASS" if data.get("complete") else "INCOMPLETE"
+    return f"Xenoid Doctor: {verdict}\n" + _table(["STATUS", "CHECK", "DETAIL"], rows)
 
 
 def _render_app_list(data: Mapping[str, Any]) -> str:
@@ -311,16 +314,17 @@ def _render_archetypes(data: Mapping[str, Any]) -> str:
     for item in items:
         if not isinstance(item, Mapping):
             continue
+        compat = "" if item.get("hostCompatible", True) else " [ARMv9/gated]"
         rows.append([
-            str(item.get("id") or "-"),
+            str(item.get("id") or "-") + compat,
+            f"A{item.get('androidRelease', '13')}",
             str(item.get("codename") or "-"),
             str(item.get("model") or "-"),
             f"{item.get('soc', '-')}/{item.get('gpu', '-')}",
             str(item.get("display") or "-"),
             f"{item.get('memoryGiB', '-')}GB",
-            str(item.get("imeiTac") or "-"),
         ])
-    return _table(["ARCHETYPE", "DEVICE", "MODEL", "SOC/GPU", "DISPLAY", "RAM", "TAC"], rows)
+    return _table(["ARCHETYPE", "OS", "DEVICE", "MODEL", "SOC/GPU", "DISPLAY", "RAM"], rows)
 
 
 def _render_fleet_status(data: Mapping[str, Any]) -> str:

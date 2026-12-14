@@ -29,6 +29,11 @@ import zipfile
 from xenoid_archive import canonicalize_zip, publish_file_atomic, run_apktool
 
 EXPECTED_INPUT_SHA256 = "c90ba95645f1b4685d1c0740b03a8d2dd06d98604ab8962b061c7b35cc366498"
+KNOWN_INPUT_SHA256S = {
+    "api33": EXPECTED_INPUT_SHA256,
+    "api35": "81b78bd70b0a70d107a5aaf53b54b2efb43d1944d9f471a69423ad9e614c8d55",
+    "api36": "f14ad58c27c5b493ce4c52ca71230f0051e14ad8c9d9d180dbadfcab0b2d3cce",
+}
 
 # Pinned certificate identities from the v2 Google services release metadata.
 # ``MICROG_REAL_HEX`` is the official microG release certificate (the on-disk
@@ -406,7 +411,7 @@ MICROG_HELPER_METHODS = """
 
     aput-object v1, v3, v2
 
-    invoke-static {v0, v3}, Landroid/content/pm/Signature;->areExactMatch([Landroid/content/pm/Signature;[Landroid/content/pm/Signature;)Z
+    invoke-static {v0, v3}, Ljava/util/Arrays;->equals([Ljava/lang/Object;[Ljava/lang/Object;)Z
 
     move-result v0
 
@@ -496,12 +501,561 @@ MICROG_HELPER_METHODS = """
 """
 
 
+# Android 15 (API 35) & Android 16 (API 36) Smali anchors and replacements.
+ORIGINAL_API35 = """    .line 1995
+    invoke-virtual {p0}, Lcom/android/server/pm/ComputerEngine;->getBaseSdkSandboxUid()I
+
+    move-result p1
+
+    .line 1997
+    :cond_1
+    invoke-static {p1}, Landroid/os/UserHandle;->getAppId(I)I
+"""
+
+REPLACEMENT_API35 = """    .line 1995
+    invoke-virtual {p0}, Lcom/android/server/pm/ComputerEngine;->getBaseSdkSandboxUid()I
+
+    move-result p1
+
+    .line 1997
+    :cond_1
+    invoke-static {p1}, Landroid/os/Process;->isIsolated(I)Z
+
+    move-result v2
+
+    if-eqz v2, :cond_xenoid_isolated
+
+    invoke-virtual {p0, p1}, Lcom/android/server/pm/ComputerEngine;->getIsolatedOwner(I)I
+
+    move-result p1
+
+    :cond_xenoid_isolated
+    invoke-static {p1}, Landroid/os/UserHandle;->getAppId(I)I
+"""
+
+ORIGINAL_API36 = """    .line 1998
+    invoke-virtual {p0, p1}, Lcom/android/server/pm/ComputerEngine;->getIsolatedOwner(I)I
+
+    move-result p1
+
+    .line 2000
+    :cond_2
+    invoke-static {p1}, Landroid/os/UserHandle;->getAppId(I)I
+"""
+
+REPLACEMENT_API36 = """    .line 1998
+    invoke-virtual {p0, p1}, Lcom/android/server/pm/ComputerEngine;->getIsolatedOwner(I)I
+
+    move-result p1
+
+    .line 2000
+    :cond_2
+    invoke-static {p1}, Landroid/os/Process;->isIsolated(I)Z
+
+    move-result v2
+
+    if-eqz v2, :cond_xenoid_isolated
+
+    invoke-virtual {p0, p1}, Lcom/android/server/pm/ComputerEngine;->getIsolatedOwner(I)I
+
+    move-result p1
+
+    :cond_xenoid_isolated
+    invoke-static {p1}, Landroid/os/UserHandle;->getAppId(I)I
+"""
+
+APP_DATA_ORIGINAL_API35 = """    .line 400
+    iget v7, v5, Landroid/os/CreateAppDataResult;->exceptionCode:I
+
+    if-nez v7, :cond_1
+
+    .line 401
+    invoke-virtual {v6, v5}, Ljava/util/concurrent/CompletableFuture;->complete(Ljava/lang/Object;)Z
+
+    goto :goto_3
+
+    .line 403
+    :cond_1
+    new-instance v7, Lcom/android/server/pm/Installer$InstallerException;
+
+    iget-object v5, v5, Landroid/os/CreateAppDataResult;->exceptionMessage:Ljava/lang/String;
+
+    invoke-direct {v7, v5}, Lcom/android/server/pm/Installer$InstallerException;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v6, v7}, Ljava/util/concurrent/CompletableFuture;->completeExceptionally(Ljava/lang/Throwable;)Z
+"""
+
+APP_DATA_REPLACEMENT_API35 = """    .line 400
+    iget v7, v5, Landroid/os/CreateAppDataResult;->exceptionCode:I
+
+    if-nez v7, :cond_restorecon_error
+
+    .line 401
+    invoke-virtual {v6, v5}, Ljava/util/concurrent/CompletableFuture;->complete(Ljava/lang/Object;)Z
+
+    goto :goto_3
+
+    :cond_restorecon_error
+    invoke-static {v5}, Lcom/android/server/pm/Installer$Batch;->xenoidIsRestoreconError(Landroid/os/CreateAppDataResult;)Z
+
+    move-result v7
+
+    if-eqz v7, :cond_1
+
+    invoke-static {}, Lcom/android/server/pm/Installer;->buildPlaceholderCreateAppDataResult()Landroid/os/CreateAppDataResult;
+
+    move-result-object v5
+
+    invoke-virtual {v6, v5}, Ljava/util/concurrent/CompletableFuture;->complete(Ljava/lang/Object;)Z
+
+    goto :goto_3
+
+    .line 403
+    :cond_1
+    new-instance v7, Lcom/android/server/pm/Installer$InstallerException;
+
+    iget-object v5, v5, Landroid/os/CreateAppDataResult;->exceptionMessage:Ljava/lang/String;
+
+    invoke-direct {v7, v5}, Lcom/android/server/pm/Installer$InstallerException;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v6, v7}, Ljava/util/concurrent/CompletableFuture;->completeExceptionally(Ljava/lang/Throwable;)Z
+"""
+
+INSTALLER_BATCH_HELPER_API35 = """
+.method private static xenoidIsRestoreconError(Landroid/os/CreateAppDataResult;)Z
+    .locals 2
+
+    const/4 v0, 0x0
+
+    if-nez p0, :cond_xenoid_nonnull
+
+    return v0
+
+    :cond_xenoid_nonnull
+    iget-object p0, p0, Landroid/os/CreateAppDataResult;->exceptionMessage:Ljava/lang/String;
+
+    if-nez p0, :cond_xenoid_has_msg
+
+    return v0
+
+    :cond_xenoid_has_msg
+    const-string v1, "Failed to restorecon /data/"
+
+    invoke-virtual {p0, v1}, Ljava/lang/String;->startsWith(Ljava/lang/String;)Z
+
+    move-result v0
+
+    return v0
+.end method
+"""
+
+APPS_FILTER_BASE_ANCHOR_API35 = """    const/16 v2, 0x2710
+
+    if-lt v7, v2, :cond_1a
+
+    if-ge v8, v2, :cond_2
+"""
+
+APPS_FILTER_BASE_PATCHED_API35 = """    const/16 v2, 0x2710
+
+    if-lt v7, v2, :cond_1a
+
+    invoke-static {p4, p2}, Lcom/android/server/pm/ComputerEngine;->xenoidShouldFilterControlPackage(Lcom/android/server/pm/pkg/PackageState;I)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_xenoid_ctrl_visible
+
+    invoke-static {p3}, Lcom/android/server/pm/ComputerEngine;->xenoidCallerCanSeeControlPackage(Ljava/lang/Object;)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_xenoid_ctrl_block
+
+    return v1
+
+    :cond_xenoid_ctrl_block
+    const/4 v3, 0x1
+
+    return v3
+
+    :cond_xenoid_ctrl_visible
+    if-ge v8, v2, :cond_2
+"""
+
+APPS_FILTER_ANCHOR_API35 = """    invoke-interface {p1}, Lcom/android/server/pm/pkg/PackageState;->isForceQueryableOverride()Z
+
+    move-result v2
+
+    if-nez v2, :cond_6
+
+    .line 602
+    invoke-interface {p1}, Lcom/android/server/pm/pkg/PackageState;->isSystem()Z
+"""
+
+APPS_FILTER_CONTROL_PATCHED_API35 = """    invoke-interface {p1}, Lcom/android/server/pm/pkg/PackageState;->isForceQueryableOverride()Z
+
+    move-result v2
+
+    if-nez v2, :cond_6
+
+    const v2, 0x1869f
+
+    invoke-static {p1, v2}, Lcom/android/server/pm/ComputerEngine;->xenoidShouldFilterControlPackage(Lcom/android/server/pm/pkg/PackageState;I)Z
+
+    move-result v2
+
+    if-eqz v2, :cond_xenoid_ctrl_not_fq
+
+    goto :cond_5
+
+    :cond_xenoid_ctrl_not_fq
+    .line 602
+    invoke-interface {p1}, Lcom/android/server/pm/pkg/PackageState;->isSystem()Z
+"""
+
+APPS_FILTER_PATCHED_API35 = """    invoke-interface {p1}, Lcom/android/server/pm/pkg/PackageState;->isForceQueryableOverride()Z
+
+    move-result v2
+
+    if-nez v2, :cond_6
+
+    const v2, 0x1869f
+
+    invoke-static {p1, v2}, Lcom/android/server/pm/ComputerEngine;->xenoidShouldFilterControlPackage(Lcom/android/server/pm/pkg/PackageState;I)Z
+
+    move-result v2
+
+    if-eqz v2, :cond_xenoid_ctrl_not_fq
+
+    goto :cond_5
+
+    :cond_xenoid_ctrl_not_fq
+    invoke-static {v0}, Lcom/android/server/pm/ComputerEngine;->xenoidIsMicrogGmsForceQueryable(Lcom/android/server/pm/pkg/AndroidPackage;)Z
+
+    move-result v2
+
+    if-nez v2, :cond_6
+
+    .line 602
+    invoke-interface {p1}, Lcom/android/server/pm/pkg/PackageState;->isSystem()Z
+"""
+
+APPS_FILTER_ANCHOR_API36 = APPS_FILTER_ANCHOR_API35.replace(".line 602", ".line 607")
+APPS_FILTER_CONTROL_PATCHED_API36 = APPS_FILTER_CONTROL_PATCHED_API35.replace(
+    ".line 602", ".line 607"
+)
+APPS_FILTER_PATCHED_API36 = APPS_FILTER_PATCHED_API35.replace(".line 602", ".line 607")
+
+GENERATE_PACKAGE_INFO_ANCHOR_API35 = """    .line 1537
+    invoke-virtual {v2, v0}, Landroid/content/pm/PackageInfo;->setApexPackageName(Ljava/lang/String;)V
+
+    :cond_a
+    return-object v2
+"""
+
+GENERATE_PACKAGE_INFO_PATCHED_API35 = """    .line 1537
+    invoke-virtual {v2, v0}, Landroid/content/pm/PackageInfo;->setApexPackageName(Ljava/lang/String;)V
+
+    :cond_a
+    invoke-interface {v13}, Lcom/android/server/pm/pkg/PackageStateInternal;->getPkg()Lcom/android/internal/pm/parsing/pkg/AndroidPackageInternal;
+
+    move-result-object v0
+
+    invoke-static {v0}, Lcom/android/server/pm/ComputerEngine;->xenoidFakeSignature(Lcom/android/server/pm/pkg/AndroidPackage;)Landroid/content/pm/Signature;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_xenoid_spoof_done
+
+    const/4 v1, 0x1
+
+    new-array v1, v1, [Landroid/content/pm/Signature;
+
+    const/4 v3, 0x0
+
+    aput-object v0, v1, v3
+
+    iput-object v1, v2, Landroid/content/pm/PackageInfo;->signatures:[Landroid/content/pm/Signature;
+
+    :try_start_xenoid
+    new-instance v3, Landroid/content/pm/SigningDetails;
+
+    const/4 v4, 0x3
+
+    invoke-static {v1}, Landroid/content/pm/SigningDetails;->toSigningKeys([Landroid/content/pm/Signature;)Landroid/util/ArraySet;
+
+    move-result-object v5
+
+    const/4 v6, 0x0
+
+    invoke-direct {v3, v1, v4, v5, v6}, Landroid/content/pm/SigningDetails;-><init>([Landroid/content/pm/Signature;ILandroid/util/ArraySet;[Landroid/content/pm/Signature;)V
+
+    new-instance v1, Landroid/content/pm/SigningInfo;
+
+    invoke-direct {v1, v3}, Landroid/content/pm/SigningInfo;-><init>(Landroid/content/pm/SigningDetails;)V
+
+    iput-object v1, v2, Landroid/content/pm/PackageInfo;->signingInfo:Landroid/content/pm/SigningInfo;
+    :try_end_xenoid
+    .catch Ljava/security/cert/CertificateException; {:try_start_xenoid .. :try_end_xenoid} :cond_xenoid_spoof_done
+
+    :cond_xenoid_spoof_done
+    return-object v2
+"""
+
+GENERATE_PACKAGE_INFO_ANCHOR_API36 = """    .line 1537
+    invoke-virtual {v1, p0}, Landroid/content/pm/PackageInfo;->setApexPackageName(Ljava/lang/String;)V
+
+    :cond_a
+    return-object v1
+"""
+
+GENERATE_PACKAGE_INFO_PATCHED_API36 = """    .line 1537
+    invoke-virtual {v1, p0}, Landroid/content/pm/PackageInfo;->setApexPackageName(Ljava/lang/String;)V
+
+    :cond_a
+    invoke-interface {v12}, Lcom/android/server/pm/pkg/PackageStateInternal;->getPkg()Lcom/android/internal/pm/parsing/pkg/AndroidPackageInternal;
+
+    move-result-object v0
+
+    invoke-static {v0}, Lcom/android/server/pm/ComputerEngine;->xenoidFakeSignature(Lcom/android/server/pm/pkg/AndroidPackage;)Landroid/content/pm/Signature;
+
+    move-result-object v0
+
+    if-eqz v0, :cond_xenoid_spoof_done
+
+    const/4 v2, 0x1
+
+    new-array v2, v2, [Landroid/content/pm/Signature;
+
+    const/4 v3, 0x0
+
+    aput-object v0, v2, v3
+
+    iput-object v2, v1, Landroid/content/pm/PackageInfo;->signatures:[Landroid/content/pm/Signature;
+
+    :try_start_xenoid
+    new-instance v3, Landroid/content/pm/SigningDetails;
+
+    const/4 v4, 0x3
+
+    invoke-static {v2}, Landroid/content/pm/SigningDetails;->toSigningKeys([Landroid/content/pm/Signature;)Landroid/util/ArraySet;
+
+    move-result-object v5
+
+    const/4 v6, 0x0
+
+    invoke-direct {v3, v2, v4, v5, v6}, Landroid/content/pm/SigningDetails;-><init>([Landroid/content/pm/Signature;ILandroid/util/ArraySet;[Landroid/content/pm/Signature;)V
+
+    new-instance v2, Landroid/content/pm/SigningInfo;
+
+    invoke-direct {v2, v3}, Landroid/content/pm/SigningInfo;-><init>(Landroid/content/pm/SigningDetails;)V
+
+    iput-object v2, v1, Landroid/content/pm/PackageInfo;->signingInfo:Landroid/content/pm/SigningInfo;
+    :try_end_xenoid
+    .catch Ljava/security/cert/CertificateException; {:try_start_xenoid .. :try_end_xenoid} :cond_xenoid_spoof_done
+
+    :cond_xenoid_spoof_done
+    return-object v1
+"""
+
+MICROG_HELPER_METHODS_API35 = f"""
+.method public static xenoidIsMicrogGms(Lcom/android/server/pm/pkg/AndroidPackage;)Z
+    .locals 4
+
+    const/4 v2, 0x0
+
+    if-nez p0, :cond_xenoid_nonnull
+
+    return v2
+
+    :cond_xenoid_nonnull
+    invoke-interface {{p0}}, Lcom/android/server/pm/pkg/AndroidPackage;->getPackageName()Ljava/lang/String;
+
+    move-result-object v0
+
+    const-string v1, "com.google.android.gms"
+
+    invoke-virtual {{v0, v1}}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v0
+
+    if-nez v0, :cond_xenoid_pkg_ok
+
+    return v2
+
+    :cond_xenoid_pkg_ok
+    invoke-interface {{p0}}, Lcom/android/server/pm/pkg/AndroidPackage;->getSigningDetails()Landroid/content/pm/SigningDetails;
+
+    move-result-object v0
+
+    invoke-virtual {{v0}}, Landroid/content/pm/SigningDetails;->getSignatures()[Landroid/content/pm/Signature;
+
+    move-result-object v0
+
+    if-nez v0, :cond_xenoid_signed
+
+    return v2
+
+    :cond_xenoid_signed
+    new-instance v1, Landroid/content/pm/Signature;
+
+    const-string v3, "{MICROG_REAL_HEX}"
+
+    invoke-direct {{v1, v3}}, Landroid/content/pm/Signature;-><init>(Ljava/lang/String;)V
+
+    const/4 v3, 0x1
+
+    new-array v3, v3, [Landroid/content/pm/Signature;
+
+    aput-object v1, v3, v2
+
+    invoke-static {{v0, v3}}, Ljava/util/Arrays;->equals([Ljava/lang/Object;[Ljava/lang/Object;)Z
+
+    move-result v0
+
+    return v0
+.end method
+
+.method public static xenoidIsMicrogGmsForceQueryable(Lcom/android/server/pm/pkg/AndroidPackage;)Z
+    .locals 1
+
+    if-nez p0, :cond_xenoid_fq_nonnull
+
+    const/4 v0, 0x0
+
+    return v0
+
+    :cond_xenoid_fq_nonnull
+    invoke-interface {{p0}}, Lcom/android/server/pm/pkg/AndroidPackage;->isForceQueryable()Z
+
+    move-result v0
+
+    if-nez v0, :cond_xenoid_fq
+
+    const/4 v0, 0x0
+
+    return v0
+
+    :cond_xenoid_fq
+    invoke-static {{p0}}, Lcom/android/server/pm/ComputerEngine;->xenoidIsMicrogGms(Lcom/android/server/pm/pkg/AndroidPackage;)Z
+
+    move-result v0
+
+    return v0
+.end method
+
+.method private static xenoidFakeSignature(Lcom/android/server/pm/pkg/AndroidPackage;)Landroid/content/pm/Signature;
+    .locals 4
+
+    invoke-static {{p0}}, Lcom/android/server/pm/ComputerEngine;->xenoidIsMicrogGms(Lcom/android/server/pm/pkg/AndroidPackage;)Z
+
+    move-result v0
+
+    const/4 v1, 0x0
+
+    if-nez v0, :cond_xenoid_microg
+
+    return-object v1
+
+    :cond_xenoid_microg
+    invoke-interface {{p0}}, Lcom/android/server/pm/pkg/AndroidPackage;->getMetaData()Landroid/os/Bundle;
+
+    move-result-object v0
+
+    if-nez v0, :cond_xenoid_metadata
+
+    return-object v1
+
+    :cond_xenoid_metadata
+    const-string v2, "fake-signature"
+
+    invoke-virtual {{v0, v2}}, Landroid/os/Bundle;->getString(Ljava/lang/String;)Ljava/lang/String;
+
+    move-result-object v0
+
+    invoke-static {{v0}}, Landroid/text/TextUtils;->isEmpty(Ljava/lang/CharSequence;)Z
+
+    move-result v2
+
+    if-eqz v2, :cond_xenoid_have_fake
+
+    return-object v1
+
+    :cond_xenoid_have_fake
+    new-instance v2, Landroid/content/pm/Signature;
+
+    invoke-direct {{v2, v0}}, Landroid/content/pm/Signature;-><init>(Ljava/lang/String;)V
+
+    new-instance v0, Landroid/content/pm/Signature;
+
+    const-string v3, "{GOOGLE_FAKE_HEX}"
+
+    invoke-direct {{v0, v3}}, Landroid/content/pm/Signature;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {{v2, v0}}, Landroid/content/pm/Signature;->equals(Ljava/lang/Object;)Z
+
+    move-result v0
+
+    if-nez v0, :cond_xenoid_fake_ok
+
+    return-object v1
+
+    :cond_xenoid_fake_ok
+    return-object v2
+.end method
+"""
+
+
+def _find_smali(decoded: Path, relative: str) -> Path:
+    matches = sorted(decoded.glob(f"smali*/{relative}"))
+    if len(matches) != 1:
+        raise SystemExit(
+            f"expected exactly one smali file for {relative}, found {len(matches)}: {matches}"
+        )
+    return matches[0]
+
+
 def _replace_once(path: Path, original: str, replacement: str, label: str) -> None:
     text = path.read_text()
     occurrences = text.count(original)
     if occurrences != 1:
         raise SystemExit(f"expected one {label} patch point in {path}, found {occurrences}")
     path.write_text(text.replace(original, replacement, 1))
+
+
+def _replace_variant(
+    path: Path,
+    variants: tuple[tuple[str, str, str], ...],
+    label: str,
+) -> str:
+    """Match exactly one (variant_id, original, replacement) across the file."""
+    text = path.read_text()
+    matched: list[tuple[str, str, str]] = []
+    for variant_id, original, replacement in variants:
+        count = text.count(original)
+        if count > 1:
+            raise SystemExit(
+                f"ambiguous {label} ({variant_id}) patch point in {path}: found {count}"
+            )
+        if count == 1:
+            matched.append((variant_id, original, replacement))
+    if len(matched) != 1:
+        raise SystemExit(
+            f"expected one {label} patch variant in {path}, matched {len(matched)}"
+        )
+    variant_id, original, replacement = matched[0]
+    path.write_text(text.replace(original, replacement, 1))
+    return variant_id
+
+
+def _dex_names(jar_path: Path) -> list[str]:
+    with zipfile.ZipFile(jar_path) as archive:
+        return sorted(
+            name
+            for name in archive.namelist()
+            if name.startswith("classes") and name.endswith(".dex")
+        )
 
 
 def main() -> int:
@@ -513,11 +1067,16 @@ def main() -> int:
 
     source = Path(args.source).resolve()
     output = Path(args.destination).resolve()
+    if not source.is_file():
+        raise SystemExit(f"missing input services.jar: {source}")
+    input_dex_names = _dex_names(source)
+    if not input_dex_names:
+        raise SystemExit(f"input archive has no classes*.dex entries: {source}")
     actual_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-    if actual_hash != EXPECTED_INPUT_SHA256:
-        raise SystemExit(
-            f"SHA256 mismatch for {source}: expected {EXPECTED_INPUT_SHA256}, got {actual_hash}"
-        )
+    matched_known = next(
+        (label for label, digest in KNOWN_INPUT_SHA256S.items() if digest == actual_hash),
+        None,
+    )
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="xenoid-services-") as temporary:
@@ -526,50 +1085,101 @@ def main() -> int:
         staged = work / "services.apktool.jar"
         canonical = work / "services.canonical.jar"
         run_apktool(["d", "-f", "-o", str(decoded), str(source)])
-        ownership_smali = decoded / "smali_classes2/com/android/server/pm/ComputerEngine.smali"
-        _replace_once(ownership_smali, ORIGINAL, REPLACEMENT, "isolated-UID")
 
-        data_smali = decoded / "smali_classes2/com/android/server/pm/Installer$Batch.smali"
-        _replace_once(data_smali, APP_DATA_ORIGINAL, APP_DATA_REPLACEMENT, "app-data recovery")
+        ownership_smali = _find_smali(decoded, "com/android/server/pm/ComputerEngine.smali")
+        _replace_variant(
+            ownership_smali,
+            (
+                ("api33", ORIGINAL, REPLACEMENT),
+                ("api35", ORIGINAL_API35, REPLACEMENT_API35),
+                ("api36", ORIGINAL_API36, REPLACEMENT_API36),
+            ),
+            "isolated-UID",
+        )
+
+        data_smali = _find_smali(decoded, "com/android/server/pm/Installer$Batch.smali")
+        data_variant = _replace_variant(
+            data_smali,
+            (
+                ("api33", APP_DATA_ORIGINAL, APP_DATA_REPLACEMENT),
+                ("api35+", APP_DATA_ORIGINAL_API35, APP_DATA_REPLACEMENT_API35),
+            ),
+            "app-data recovery",
+        )
+        if data_variant == "api35+":
+            data_smali.write_text(data_smali.read_text() + INSTALLER_BATCH_HELPER_API35)
 
         ownership_smali.write_text(
             ownership_smali.read_text() + CONTROL_PACKAGE_HELPER_METHODS
         )
-        _replace_once(
-            decoded / "smali_classes2/com/android/server/pm/AppsFilterBase.smali",
-            APPS_FILTER_BASE_ANCHOR,
-            APPS_FILTER_BASE_PATCHED,
+        apps_filter_base_smali = _find_smali(
+            decoded, "com/android/server/pm/AppsFilterBase.smali"
+        )
+        _replace_variant(
+            apps_filter_base_smali,
+            (
+                ("api33", APPS_FILTER_BASE_ANCHOR, APPS_FILTER_BASE_PATCHED),
+                ("api35+", APPS_FILTER_BASE_ANCHOR_API35, APPS_FILTER_BASE_PATCHED_API35),
+            ),
             "control-package visibility filter",
         )
 
+        apps_filter_impl_smali = _find_smali(
+            decoded, "com/android/server/pm/AppsFilterImpl.smali"
+        )
         if args.google_provider == "microg":
-            _replace_once(
+            spoof_variant = _replace_variant(
                 ownership_smali,
-                GENERATE_PACKAGE_INFO_ANCHOR,
-                GENERATE_PACKAGE_INFO_PATCHED,
+                (
+                    ("api33", GENERATE_PACKAGE_INFO_ANCHOR, GENERATE_PACKAGE_INFO_PATCHED),
+                    (
+                        "api35",
+                        GENERATE_PACKAGE_INFO_ANCHOR_API35,
+                        GENERATE_PACKAGE_INFO_PATCHED_API35,
+                    ),
+                    (
+                        "api36",
+                        GENERATE_PACKAGE_INFO_ANCHOR_API36,
+                        GENERATE_PACKAGE_INFO_PATCHED_API36,
+                    ),
+                ),
                 "restricted signature-spoofing",
             )
-            ownership_smali.write_text(ownership_smali.read_text() + MICROG_HELPER_METHODS)
-            _replace_once(
-                decoded / "smali_classes2/com/android/server/pm/AppsFilterImpl.smali",
-                APPS_FILTER_ANCHOR,
-                APPS_FILTER_PATCHED,
+            helper_block = (
+                MICROG_HELPER_METHODS if spoof_variant == "api33" else MICROG_HELPER_METHODS_API35
+            )
+            ownership_smali.write_text(ownership_smali.read_text() + helper_block)
+            _replace_variant(
+                apps_filter_impl_smali,
+                (
+                    ("api33", APPS_FILTER_ANCHOR, APPS_FILTER_PATCHED),
+                    ("api35", APPS_FILTER_ANCHOR_API35, APPS_FILTER_PATCHED_API35),
+                    ("api36", APPS_FILTER_ANCHOR_API36, APPS_FILTER_PATCHED_API36),
+                ),
                 "forceQueryable signature predicate",
             )
         else:
-            _replace_once(
-                decoded / "smali_classes2/com/android/server/pm/AppsFilterImpl.smali",
-                APPS_FILTER_ANCHOR,
-                APPS_FILTER_CONTROL_PATCHED,
+            _replace_variant(
+                apps_filter_impl_smali,
+                (
+                    ("api33", APPS_FILTER_ANCHOR, APPS_FILTER_CONTROL_PATCHED),
+                    ("api35", APPS_FILTER_ANCHOR_API35, APPS_FILTER_CONTROL_PATCHED_API35),
+                    ("api36", APPS_FILTER_ANCHOR_API36, APPS_FILTER_CONTROL_PATCHED_API36),
+                ),
                 "control-package forceQueryable exclusion",
             )
 
         run_apktool(["b", "-f", "-o", str(staged), str(decoded)])
         canonicalize_zip(staged, canonical)
         with zipfile.ZipFile(canonical) as archive:
-            if archive.namelist().count("classes2.dex") != 1:
+            output_dex_names = sorted(
+                name
+                for name in archive.namelist()
+                if name.startswith("classes") and name.endswith(".dex")
+            )
+            if not output_dex_names or len(output_dex_names) < len(input_dex_names):
                 raise SystemExit("patched_services_dex_layout_mismatch")
-            dex = archive.read("classes2.dex")
+            dex = b"".join(archive.read(name) for name in output_dex_names)
         checks = (
             b"getIsolatedOwner" in dex,
             b"Failed to restorecon /data/" in dex,
@@ -587,7 +1197,8 @@ def main() -> int:
         if not all(checks):
             raise SystemExit("patched_services_verification_failed")
         publish_file_atomic(canonical, output)
-    print(f"patched runtime PackageManager contracts in {output}")
+    label = matched_known or "structural"
+    print(f"patched runtime PackageManager contracts ({label}) in {output}")
     return 0
 
 

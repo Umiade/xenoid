@@ -21,6 +21,11 @@ from pathlib import Path
 from xenoid_archive import canonicalize_zip, publish_file_atomic, run_apktool
 
 EXPECTED_JAR_SHA256 = "3751dc61bde64590638904407f03a95c9ebe7078ea964a0133d47137ac794a8e"
+KNOWN_JAR_SHA256S = {
+    "api33": EXPECTED_JAR_SHA256,
+    "api35": "2735ba84ae644d282ddafb0bef4688d1c1a49e58d170e7c9e6b33c110b2818ea",
+    "api36": "e70424d99c42904cf0d50d0f7f8e01ed86cf588b703e7fc185f640755d9c408c",
+}
 
 OLD_V10 = """    new-array v9, v3, [I
 
@@ -135,10 +140,232 @@ BRIDGE_V12 = BRIDGE.replace("xenoid_lte_unavailable", "xenoid_lte_v12_unavailabl
 )
 
 
+def _render_lte_bridge(
+    earfcn_reg: str,
+    bands_reg: str,
+    bw_reg: str,
+    tmp1: str,
+    tmp2: str,
+    tag: str,
+) -> str:
+    return f"""    const/4 {tmp1}, 0x1
+
+    new-array {bands_reg}, {tmp1}, [I
+
+    invoke-static {{{earfcn_reg}}}, Landroid/telephony/AccessNetworkUtils;->getOperatingBandForEarfcn(I)I
+
+    move-result {tmp1}
+
+    const/4 {tmp2}, 0x0
+
+    aput {tmp1}, {bands_reg}, {tmp2}
+
+    const-string {tmp2}, "persist.xenoid.radio.lte_band"
+
+    const/4 {bw_reg}, -0x1
+
+    invoke-static {{{tmp2}, {bw_reg}}}, Landroid/os/SystemProperties;->getInt(Ljava/lang/String;I)I
+
+    move-result {tmp2}
+
+    if-ne {tmp1}, {tmp2}, :xenoid_lte_{tag}_unavailable
+
+    const-string {tmp2}, "persist.xenoid.radio.lte_bandwidth_khz"
+
+    const {bw_reg}, 0x7fffffff
+
+    invoke-static {{{tmp2}, {bw_reg}}}, Landroid/os/SystemProperties;->getInt(Ljava/lang/String;I)I
+
+    move-result {bw_reg}
+
+    const/16 {tmp2}, 0x578
+
+    if-eq {bw_reg}, {tmp2}, :xenoid_lte_{tag}_ready
+
+    const/16 {tmp2}, 0xbb8
+
+    if-eq {bw_reg}, {tmp2}, :xenoid_lte_{tag}_ready
+
+    const/16 {tmp2}, 0x1388
+
+    if-eq {bw_reg}, {tmp2}, :xenoid_lte_{tag}_ready
+
+    const/16 {tmp2}, 0x2710
+
+    if-eq {bw_reg}, {tmp2}, :xenoid_lte_{tag}_ready
+
+    const/16 {tmp2}, 0x3a98
+
+    if-eq {bw_reg}, {tmp2}, :xenoid_lte_{tag}_ready
+
+    const/16 {tmp2}, 0x4e20
+
+    if-eq {bw_reg}, {tmp2}, :xenoid_lte_{tag}_ready
+
+    :xenoid_lte_{tag}_unavailable
+    const/4 {tmp1}, 0x0
+
+    new-array {bands_reg}, {tmp1}, [I
+
+    const {bw_reg}, 0x7fffffff
+
+    :xenoid_lte_{tag}_ready
+"""
+
+
+# Android 15 (API 35): HIDL V1_0 CellIdentityLte branch was removed upstream;
+# V1_2 CellIdentityLte uses earfcn=v5, bands=v6, bandwidth=v7 (v8, v9 free).
+OLD_V12_API35 = """    iget v5, v1, Landroid/hardware/radio/V1_0/CellIdentityLte;->earfcn:I
+
+    const/4 v6, 0x0
+
+    new-array v6, v6, [I
+
+    iget v7, p0, Landroid/hardware/radio/V1_2/CellIdentityLte;->bandwidth:I
+"""
+BRIDGE_V12_API35 = (
+    "    iget v5, v1, Landroid/hardware/radio/V1_0/CellIdentityLte;->earfcn:I\n\n"
+    + _render_lte_bridge("v5", "v6", "v7", "v8", "v9", "v12")
+)
+
+# Android 16 (API 36): V1_2 CellIdentityLte uses earfcn=v4, bands=v5, bandwidth=v6,
+# with v7 receiving the V1_0 CellIdentityLte reference from v5 (v8, v9 free).
+OLD_V12_API36 = """    iget v4, v5, Landroid/hardware/radio/V1_0/CellIdentityLte;->earfcn:I
+
+    const/4 v6, 0x0
+
+    new-array v6, v6, [I
+
+    move-object v7, v5
+
+    move-object v5, v6
+
+    iget v6, p0, Landroid/hardware/radio/V1_2/CellIdentityLte;->bandwidth:I
+"""
+BRIDGE_V12_API36 = (
+    "    iget v4, v5, Landroid/hardware/radio/V1_0/CellIdentityLte;->earfcn:I\n\n"
+    "    move-object v7, v5\n\n"
+    + _render_lte_bridge("v4", "v5", "v6", "v8", "v9", "v12")
+)
+
+# Android 15 & 16 convertHalCardStatus(Object): IccCardStatus lives in v1,
+# port index 0 lives in v3, and v0/v5 are free scratch registers.
+OLD_LEGACY_CARD_MAPPING_API35 = """    :cond_4
+    if-eqz p0, :cond_7
+
+    .line 4277
+    new-instance v0, Lcom/android/internal/telephony/uicc/IccSlotPortMapping;
+"""
+OLD_LEGACY_CARD_MAPPING_API36 = OLD_LEGACY_CARD_MAPPING_API35.replace(
+    ".line 4277", ".line 4274"
+)
+LEGACY_CARD_MAPPING_API35_PREFIX = """    :cond_4
+    if-nez p0, :xenoid_v15_card_status
+
+    new-instance v0, Lcom/android/internal/telephony/uicc/IccSlotPortMapping;
+
+    invoke-direct {v0}, Lcom/android/internal/telephony/uicc/IccSlotPortMapping;-><init>()V
+
+    const/4 v5, -0x1
+
+    iput v5, v0, Lcom/android/internal/telephony/uicc/IccSlotPortMapping;->mPhysicalSlotIndex:I
+
+    iput v3, v0, Lcom/android/internal/telephony/uicc/IccSlotPortMapping;->mPortIndex:I
+
+    iput-object v0, v1, Lcom/android/internal/telephony/uicc/IccCardStatus;->mSlotPortMapping:Lcom/android/internal/telephony/uicc/IccSlotPortMapping;
+
+    goto :cond_7
+
+    :xenoid_v15_card_status
+"""
+LEGACY_CARD_MAPPING_API35 = (
+    LEGACY_CARD_MAPPING_API35_PREFIX
+    + "\n    .line 4277\n    new-instance v0, Lcom/android/internal/telephony/uicc/IccSlotPortMapping;\n"
+)
+LEGACY_CARD_MAPPING_API36 = (
+    LEGACY_CARD_MAPPING_API35_PREFIX
+    + "\n    .line 4274\n    new-instance v0, Lcom/android/internal/telephony/uicc/IccSlotPortMapping;\n"
+)
+
+
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _dex_names(jar_path: Path) -> list[str]:
+    with zipfile.ZipFile(jar_path) as archive:
+        return sorted(
+            name
+            for name in archive.namelist()
+            if name.startswith("classes") and name.endswith(".dex")
+        )
+
+
+def _patch_rilutils(smali: Path) -> str:
+    text = smali.read_text()
+    # Android 13 layout: V1_0 + V1_2 + A13 card mapping (IccCardStatus in v0).
+    if (
+        text.count(OLD_V10) == 1
+        and text.count(OLD_V12) == 1
+        and text.count(OLD_LEGACY_CARD_MAPPING) == 1
+        and text.count(OLD_LEGACY_CARD_MAPPING_API35) == 0
+        and text.count(OLD_LEGACY_CARD_MAPPING_API36) == 0
+    ):
+        patched = (
+            text.replace(OLD_V10, BRIDGE_V10, 1)
+            .replace(OLD_V12, BRIDGE_V12, 1)
+            .replace(OLD_LEGACY_CARD_MAPPING, LEGACY_CARD_MAPPING, 1)
+        )
+        smali.write_text(patched)
+        return "api33"
+
+    # Android 15 layout
+    if (
+        text.count(OLD_V12_API35) == 1
+        and text.count(OLD_LEGACY_CARD_MAPPING_API35) == 1
+    ):
+        patched = text.replace(OLD_V12_API35, BRIDGE_V12_API35, 1).replace(
+            OLD_LEGACY_CARD_MAPPING_API35, LEGACY_CARD_MAPPING_API35, 1
+        )
+        smali.write_text(patched)
+        return "api35"
+
+    # Android 16 layout
+    if (
+        text.count(OLD_V12_API36) == 1
+        and text.count(OLD_LEGACY_CARD_MAPPING_API36) == 1
+    ):
+        patched = text.replace(OLD_V12_API36, BRIDGE_V12_API36, 1).replace(
+            OLD_LEGACY_CARD_MAPPING_API36, LEGACY_CARD_MAPPING_API36, 1
+        )
+        smali.write_text(patched)
+        return "api36"
+
+    raise RuntimeError("legacy_radio_conversion_mismatch")
+
+
+def _patch_radio_data_proxy(profile_smali: Path, variant: str) -> None:
+    profile_text = profile_smali.read_text()
+    if variant == "api33":
+        if profile_text.count(OLD_EMPTY_LEGACY_PROFILE_GUARD) != 1:
+            raise RuntimeError("legacy_empty_profile_guard_mismatch")
+        profile_smali.write_text(
+            profile_text.replace(OLD_EMPTY_LEGACY_PROFILE_GUARD, EMPTY_LEGACY_PROFILE_CALL, 1)
+        )
+        return
+
+    # Android 15+ removed HIDL Radio < 1.4 and already forwards setDataProfile_1_4
+    # unconditionally without an isEmpty() guard. Verify that structural contract.
+    if profile_text.count(OLD_EMPTY_LEGACY_PROFILE_GUARD) == 1:
+        profile_smali.write_text(
+            profile_text.replace(OLD_EMPTY_LEGACY_PROFILE_GUARD, EMPTY_LEGACY_PROFILE_CALL, 1)
+        )
+        return
+    if (
+        "Landroid/hardware/radio/V1_4/IRadio;->setDataProfile_1_4(" not in profile_text
+        or "isPersistent()Z" in profile_text
+    ):
+        raise RuntimeError("legacy_empty_profile_guard_mismatch")
 
 
 def main() -> int:
@@ -147,12 +374,12 @@ def main() -> int:
         return 2
     source = Path(sys.argv[1]).resolve()
     destination = Path(sys.argv[2]).resolve()
-    if not source.is_file() or sha256(source) != EXPECTED_JAR_SHA256:
-        raise RuntimeError("telephony_common_sha256_mismatch")
-    with zipfile.ZipFile(source) as archive:
-        dex_names = [name for name in archive.namelist() if name.endswith(".dex")]
-    if dex_names != ["classes.dex"]:
+    if not source.is_file():
+        raise RuntimeError("telephony_common_missing_input")
+    input_dex_names = _dex_names(source)
+    if not input_dex_names:
         raise RuntimeError("telephony_common_dex_layout_mismatch")
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="xenoid-telephony-") as directory:
         work = Path(directory)
@@ -163,37 +390,31 @@ def main() -> int:
         matches = list(decoded.glob("smali*/com/android/internal/telephony/RILUtils.smali"))
         if len(matches) != 1:
             raise RuntimeError("rilutils_smali_layout_mismatch")
-        smali = matches[0]
-        text = smali.read_text()
-        if (text.count(OLD_V10) != 1 or text.count(OLD_V12) != 1
-                or text.count(OLD_LEGACY_CARD_MAPPING) != 1):
-            raise RuntimeError("legacy_radio_conversion_mismatch")
-        text = (text.replace(OLD_V10, BRIDGE_V10, 1)
-                .replace(OLD_V12, BRIDGE_V12, 1)
-                .replace(OLD_LEGACY_CARD_MAPPING, LEGACY_CARD_MAPPING, 1))
-        smali.write_text(text)
+        variant = _patch_rilutils(matches[0])
 
-        profile_matches = list(decoded.glob(
-            "smali*/com/android/internal/telephony/RadioDataProxy.smali"
-        ))
+        profile_matches = list(
+            decoded.glob("smali*/com/android/internal/telephony/RadioDataProxy.smali")
+        )
         if len(profile_matches) != 1:
             raise RuntimeError("radio_data_proxy_smali_layout_mismatch")
-        profile_smali = profile_matches[0]
-        profile_text = profile_smali.read_text()
-        if profile_text.count(OLD_EMPTY_LEGACY_PROFILE_GUARD) != 1:
-            raise RuntimeError("legacy_empty_profile_guard_mismatch")
-        profile_smali.write_text(profile_text.replace(
-            OLD_EMPTY_LEGACY_PROFILE_GUARD, EMPTY_LEGACY_PROFILE_CALL, 1
-        ))
+        _patch_radio_data_proxy(profile_matches[0], variant)
+
         run_apktool(["b", "-f", "-o", str(staged), str(decoded)])
         canonicalize_zip(staged, canonical)
         with zipfile.ZipFile(canonical) as archive:
-            dex_names = [name for name in archive.namelist() if name.endswith(".dex")]
-            if dex_names != ["classes.dex"]:
+            output_dex_names = sorted(
+                name
+                for name in archive.namelist()
+                if name.startswith("classes") and name.endswith(".dex")
+            )
+            if not output_dex_names or len(output_dex_names) < len(input_dex_names):
                 raise RuntimeError("patched_telephony_dex_layout_mismatch")
-            dex = archive.read("classes.dex")
+            dex_blobs = [archive.read(name) for name in output_dex_names]
+            dex = b"".join(dex_blobs)
+        earfcn_count = sum(blob.count(b"getOperatingBandForEarfcn") for blob in dex_blobs)
         if (
-            dex.count(b"getOperatingBandForEarfcn") != 1
+            earfcn_count < 1
+            or (len(dex_blobs) == 1 and earfcn_count != 1)
             or b"AccessNetworkUtils" not in dex
             or b"persist.xenoid.radio.lte_band" not in dex
             or b"persist.xenoid.radio.lte_bandwidth_khz" not in dex

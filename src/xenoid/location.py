@@ -913,10 +913,11 @@ def convergence_action(
                 return {"step": "recreate", "country": country}
             return {"step": "resume", "country": country, "runtimeEpoch": current_epoch}
         if phase == "restarted":
-            if current_epoch != pending.get("restartCompletedEpoch"):
-                # Unexpected epoch drift (external recreate); re-stage and finish.
-                return {"step": "stage", "country": country, "recreate": False}
             if (android_digest == digest and android_state in ("staged", "active")
+                    and (
+                        current_epoch == pending.get("restartCompletedEpoch")
+                        or android_epoch == current_epoch
+                    )
                     and isinstance(android, Mapping)
                     and android.get("gnssDigest") == gnss_digest(state["gnss"]["coordinates"])):
                 return {"step": "verify", "country": country, "promote": True}

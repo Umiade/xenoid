@@ -18,6 +18,7 @@ EXECUTABLES = {
     "payload/android.hardware.camera.provider-service-aidl",
     "payload/android.hardware.gnss-service.raven",
     "payload/android.hardware.biometrics.fingerprint-service.raven",
+    "payload/android.hardware.drm-service.widevine",
     "payload/android.hardware.radio.config-service.xenoid",
     "payload/android.hardware.security.keymint-service",
     "payload/app_process64",
@@ -257,7 +258,7 @@ if [[ ! -f "$ARCHETYPE_PROFILE" || -L "$ARCHETYPE_PROFILE" ]]; then
   echo "invalid archetype profile: $ARCHETYPE_PROFILE" >&2
   exit 1
 fi
-read -r ARCH_HW ARCH_PLATFORM ARCH_SKU ARCH_REFRESH <<EOF
+read -r ARCH_HW ARCH_PLATFORM ARCH_SKU ARCH_REFRESH ARCH_API <<EOF
 $(python3 - "$ARCHETYPE_PROFILE" <<'PYA'
 import json, re, sys
 from pathlib import Path
@@ -266,13 +267,15 @@ b = doc["build"]
 d = doc.get("display") or {}
 hw, plat, sku = str(b["hardware"]), str(b["platform"]), str(b["sku"])
 rr = str(int(d.get("defaultRefreshRateHz") or 120))
+api = str(int(b.get("sdk") or 33))
 for tok in (hw, plat, sku):
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", tok):
         raise SystemExit(f"unsafe archetype token: {tok}")
-print(hw, plat, sku, rr)
+print(hw, plat, sku, rr, api)
 PYA
 )
 EOF
+ARCH_API="${XENOID_ANDROID_API:-$ARCH_API}"
 GOOGLE_PAYLOAD="${XENOID_GOOGLE_PAYLOAD:-}"
 GOOGLE_PROVIDER="${XENOID_GOOGLE_PROVIDER:-}"
 GOOGLE_RELEASE="${XENOID_GOOGLE_RELEASE:-}"
@@ -335,12 +338,16 @@ GNSS_RC="$ARTIFACT_ROOT/native/xenoid-gnsshal/android.hardware.gnss-service.rave
 BIOMETRICSHAL="$ARTIFACT_ROOT/native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven"
 BIOMETRICS_VINTF="$ARTIFACT_ROOT/native/xenoid-biometricshal/android.hardware.biometrics.fingerprint.IFingerprint.xml"
 BIOMETRICS_RC="$ARTIFACT_ROOT/native/xenoid-biometricshal/android.hardware.biometrics.fingerprint-service.raven.rc"
+DRMHAL="$ARTIFACT_ROOT/native/xenoid-drmhal/android.hardware.drm-service.widevine"
+DRM_VINTF="$ARTIFACT_ROOT/native/xenoid-drmhal/android.hardware.drm.IDrmFactory.xml"
+DRM_RC="$ARTIFACT_ROOT/native/xenoid-drmhal/android.hardware.drm-service.widevine.rc"
 CAMERA_PROVIDER="$ARTIFACT_ROOT/native/xenoid-camerahal/android.hardware.camera.provider-service-aidl"
 GRALLOC="$ARTIFACT_ROOT/native/xenoid-gralloc/gralloc.redroid.so"
 HWCOMPOSER="$ARTIFACT_ROOT/native/xenoid-hwcomposer/hwcomposer.raven.so"
 MEDIA_PROFILES="$ARTIFACT_ROOT/native/xenoid-camerahal/media_profiles_V1_0.xml"
 RIL="$ARTIFACT_ROOT/native/xenoid-ril/libxenoid-ril.so"
 RADIO_CONFIG="$ARTIFACT_ROOT/native/xenoid-radio-config/android.hardware.radio.config-service.xenoid"
+RADIO_AIDL_VINTF="$ARTIFACT_ROOT/native/xenoid-radio-config/android.hardware.radio.aidl.xml"
 HARDWARE_FEATURES="$ROOT/runtime/redroid/xenoid-hardware-features.xml"
 TEESIM_KEYMINT="$ARTIFACT_ROOT/native/xenoid-keymint/xenoid-keymint"
 KEYMINT_VINTF="$ARTIFACT_ROOT/native/xenoid-keymint/android.hardware.security.keymint.IKeyMintDevice.xml"
@@ -358,10 +365,11 @@ for artifact in \
   "$PROP_AREA" "$PIVOT" "$ZYGOTE" "$SENSORSHAL" "$GRALLOC" \
   "$AUDIOHAL" "$AUDIO_POLICY" "$MEDIA_CODECS" "$GNSSHAL" "$GNSS_VINTF" "$GNSS_RC" \
   "$BIOMETRICSHAL" "$BIOMETRICS_VINTF" "$BIOMETRICS_RC" \
+  "$DRMHAL" "$DRM_VINTF" "$DRM_RC" \
   "$HWCOMPOSER" "$CAMERA_PROVIDER" "$MEDIA_PROFILES" "$RIL" \
   "$RADIO_CONFIG" "$TEESIM_KEYMINT" "$KEYMINT_VINTF" \
   "$SENSORS_VINTF" "$CAMERA_VINTF" "$RIL_VINTF" \
-  "$RADIO_CONFIG_VINTF"; do
+  "$RADIO_CONFIG_VINTF" "$RADIO_AIDL_VINTF"; do
   if [[ ! -f "$artifact" || -L "$artifact" ]]; then
     echo "artifact_snapshot_invalid: missing staged artifact" >&2
     exit 1
@@ -403,6 +411,9 @@ cp "$GNSS_RC" "$OUT/payload/android.hardware.gnss-service.raven.rc"
 cp "$BIOMETRICSHAL" "$OUT/payload/android.hardware.biometrics.fingerprint-service.raven"
 cp "$BIOMETRICS_VINTF" "$OUT/payload/android.hardware.biometrics.fingerprint.IFingerprint.xml"
 cp "$BIOMETRICS_RC" "$OUT/payload/android.hardware.biometrics.fingerprint-service.raven.rc"
+cp "$DRMHAL" "$OUT/payload/android.hardware.drm-service.widevine"
+cp "$DRM_VINTF" "$OUT/payload/android.hardware.drm.IDrmFactory.xml"
+cp "$DRM_RC" "$OUT/payload/android.hardware.drm-service.widevine.rc"
 cp "$SENSORS_VINTF" "$OUT/payload/android.hardware.sensors.ISensors.xml"
 cp "$CAMERA_PROVIDER" "$OUT/payload/android.hardware.camera.provider-service-aidl"
 cp "$GRALLOC" "$OUT/payload/gralloc.redroid.so"
@@ -410,7 +421,11 @@ cp "$HWCOMPOSER" "$OUT/payload/hwcomposer.raven.so"
 cp "$CAMERA_VINTF" "$OUT/payload/android.hardware.camera.provider.ICameraProvider.xml"
 cp "$MEDIA_PROFILES" "$OUT/payload/media_profiles_V1_0.xml"
 cp "$RIL" "$OUT/payload/libxenoid-ril.so"
-cp "$RIL_VINTF" "$OUT/payload/android.hardware.radio.IRadio.xml"
+if [[ "$ARCH_API" -ge 34 ]]; then
+  cp "$RADIO_AIDL_VINTF" "$OUT/payload/android.hardware.radio.IRadio.xml"
+else
+  cp "$RIL_VINTF" "$OUT/payload/android.hardware.radio.IRadio.xml"
+fi
 cp "$RADIO_CONFIG" "$OUT/payload/android.hardware.radio.config-service.xenoid"
 cp "$RADIO_CONFIG_VINTF" "$OUT/payload/android.hardware.radio.config.IRadioConfig.xml"
 cp "$ROOT/runtime/redroid/xenoid-cellular-overlay/system/etc/apns-conf.xml" "$OUT/payload/apns-conf.xml"
@@ -458,6 +473,7 @@ if command -v "${DOCKER[0]}" >/dev/null 2>&1; then
     "${DOCKER[@]}" cp "$_cid:/vendor/lib64/hw/gralloc.redroid.so" "$OUT/payload/gralloc.base.redroid.so" >/dev/null || _required_extract_ok=0
     "${DOCKER[@]}" cp "$_cid:/vendor/lib64/hw/hwcomposer.redroid.so" "$OUT/payload/hwcomposer.redroid.so" >/dev/null || _required_extract_ok=0
     "${DOCKER[@]}" cp "$_cid:/vendor/etc/init/android.hardware.audio.service.rc" "$OUT/payload/android.hardware.audio.service.rc" >/dev/null || _required_extract_ok=0
+    "${DOCKER[@]}" cp "$_cid:/system/etc/init/netd.rc" "$OUT/payload/netd.rc" >/dev/null || _required_extract_ok=0
     # This library is patched below only to report a locked, verified
     # SoftKeymaster RootOfTrust; it does not provide hardware-backed KeyMint.
     "${DOCKER[@]}" cp "$_cid:/system/framework/services.jar" "$OUT/payload/services.jar" >/dev/null || _required_extract_ok=0
@@ -477,6 +493,35 @@ if command -v "${DOCKER[0]}" >/dev/null 2>&1; then
       echo "failed to extract required Android 13 runtime payload from $IMAGE" >&2
       exit 1
     fi
+    if [[ "$ARCH_API" -ge 36 ]]; then
+      # Android 16 netd creates a BPF map during startup. Keep unprivileged BPF
+      # disabled on the host; grant only CAP_BPF to the existing netd service.
+      python3 - "$OUT/payload/netd.rc" <<'PY_NETD'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+in_netd = False
+services = 0
+capabilities = 0
+for index, line in enumerate(lines):
+    directive, separator, comment = line.rstrip("\n").partition("#")
+    fields = directive.split()
+    if fields and not line[0].isspace():
+        in_netd = fields[:3] == ["service", "netd", "/system/bin/netd"]
+        services += int(in_netd)
+    elif in_netd and fields and fields[0] == "capabilities":
+        capabilities += 1
+        if "BPF" not in fields[1:]:
+            lines[index] = directive.rstrip() + " BPF" + (
+                " " + separator + comment if separator else ""
+            ) + "\n"
+if services != 1 or capabilities != 1:
+    raise SystemExit("runtime_netd_capabilities_invalid")
+path.write_text("".join(lines), encoding="utf-8")
+PY_NETD
+    fi
     _props_args=("$ROOT/scripts/patch-runtime-props.py" "$_stock" "$OUT/payload/props" --profile "$ARCHETYPE_PROFILE")
     if [[ -n "${XENOID_EXPECT_BUILD_PRODUCT:-}" ]]; then
       _props_args+=(--expect-build-product "$XENOID_EXPECT_BUILD_PRODUCT")
@@ -493,8 +538,17 @@ if command -v "${DOCKER[0]}" >/dev/null 2>&1; then
     # in-segment padding, so the sibling patcher relocates it to end of file.
     python3 "$ROOT/scripts/patch-servicemanager-needed.py" "$OUT/payload/servicemanager" --library libxenoid_svcman.so
     python3 "$ROOT/scripts/patch-runtime-libselinux.py" "$OUT/payload/libselinux.so"
-    python3 "$ROOT/scripts/patch-telephony-legacy-lte-band.py"       "$OUT/payload/telephony-common.base.jar" "$OUT/payload/telephony-common.jar"
-    rm -f "$OUT/payload/telephony-common.base.jar"
+    if [[ "$ARCH_API" == "33" ]]; then
+      python3 "$ROOT/scripts/patch-telephony-legacy-lte-band.py" \
+        "$OUT/payload/telephony-common.base.jar" "$OUT/payload/telephony-common.jar"
+      rm -f "$OUT/payload/telephony-common.base.jar"
+    else
+      # Android 14+ uses our AIDL Radio HAL (which reports LTE bands/bandwidth
+      # natively). Keeping telephony-common.jar untouched preserves stock ART
+      # boot-telephony-common.oat checksums so zygote maps real on-disk boot.oat
+      # instead of falling back to anonymous /memfd:.../boot.oat.
+      mv "$OUT/payload/telephony-common.base.jar" "$OUT/payload/telephony-common.jar"
+    fi
     _services_provider="none"
     if [[ "$GOOGLE_PROVIDER" == "microg" ]]; then
       _services_provider="microg"
@@ -520,15 +574,28 @@ if command -v "${DOCKER[0]}" >/dev/null 2>&1; then
         echo "aapt2 35.0.0 is required for the microG product policy" >&2
         exit 1
       }
-      python3 "$ROOT/scripts/generate-microg-product-policy.py" \
-        --project-root "$ROOT" \
-        --framework-res "$OUT/.policy-framework-res.apk" \
-        --aapt2 "$_aapt2" \
-        --output-dir "$OUT/payload/google-services" \
-        --manifest "$OUT/.policy-manifest.json" || {
-        echo "microG product policy generation failed" >&2
-        exit 1
-      }
+      if [[ "$ARCH_API" == "33" ]]; then
+        python3 "$ROOT/scripts/generate-microg-product-policy.py" \
+          --project-root "$ROOT" \
+          --framework-res "$OUT/.policy-framework-res.apk" \
+          --aapt2 "$_aapt2" \
+          --output-dir "$OUT/payload/google-services" \
+          --manifest "$OUT/.policy-manifest.json" || {
+          echo "microG product policy generation failed" >&2
+          exit 1
+        }
+      else
+        python3 "$ROOT/scripts/generate-microg-policy-modern.py" \
+          --project-root "$ROOT" \
+          --framework-res "$OUT/.policy-framework-res.apk" \
+          --aapt2 "$_aapt2" \
+          --api-level "$ARCH_API" \
+          --output-dir "$OUT/payload/google-services" \
+          --manifest "$OUT/.policy-manifest.json" || {
+          echo "microG modern product policy generation failed" >&2
+          exit 1
+        }
+      fi
       python3 - "$OUT/.policy-manifest.json" <<'PY3'
 import json
 import sys
@@ -542,103 +609,26 @@ if len(manifest["outputs"]) != 4:
 PY3
       rm -f "$OUT/.policy-framework-res.apk" "$OUT/.policy-manifest.json"
     fi
-    python3 - \
-      "$OUT/payload/gralloc.base.redroid.so" \
-      "$OUT/payload/hwcomposer.redroid.so" \
-      "$OUT/payload/libpuresoftkeymasterdevice.so" <<'PY3'
+    if [[ "$ARCH_API" == "33" ]]; then
+      python3 - "$OUT/payload/gralloc.base.redroid.so" "$OUT/payload/hwcomposer.redroid.so" <<'PY3'
 from pathlib import Path
 import hashlib
 import sys
 
-paths = [Path(arg) for arg in sys.argv[1:]]
 expected_hashes = (
     "0ae2ffa900c5d3d4381f1eaad1c61da1e9a2b0a9cead697db44f20a4e02a9f50",
     "697be23ea4d82c4b60084b50a7eacce6b71ee03c67fb5104a69bbe6f84ac675d",
-    "0508e4b8921656285e3315d3aecf1ce0ae0127c3072d857310ec9abf6e61933d",
 )
-for path, expected in zip(paths, expected_hashes):
-    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+for arg, expected in zip(sys.argv[1:], expected_hashes):
+    actual = hashlib.sha256(Path(arg).read_bytes()).hexdigest()
     if actual != expected:
-        raise SystemExit(f"SHA256 mismatch for {path}: expected {expected}, got {actual}")
-
-keymaster = paths[2]
-data = bytearray(keymaster.read_bytes())
-patches = (
-    # SoftAttestationContext::GetVerifiedBootParams @ 0xb5c0
-    (0xb5ec, bytes.fromhex("4c008052"), bytes.fromhex("2c008052")),
-    (0xb60c, bytes.fromhex("0c2000b9"), bytes.fromhex("1f2000b9")),
-    (0xb610, bytes.fromhex("1f900039"), bytes.fromhex("0c900039")),
-    (0xb654, bytes.fromhex("e2031f2a"), bytes.fromhex("020b8052")),
-    # PureSoftKeymasterContext::GetVerifiedBootParams @ 0xe7e0 (the HAL path
-    # actually used by android.hardware.keymaster@4.1-service).
-    (0xe80c, bytes.fromhex("4c008052"), bytes.fromhex("2c008052")),
-    (0xe82c, bytes.fromhex("0c2000b9"), bytes.fromhex("1f2000b9")),
-    (0xe830, bytes.fromhex("1f900039"), bytes.fromhex("0c900039")),
-    (0xe874, bytes.fromhex("e2031f2a"), bytes.fromhex("020b8052")),
-)
-for offset, original, replacement in patches:
-    actual = bytes(data[offset:offset + len(original)])
-    assert actual == original, (
-        f"unexpected bytes at {offset:#x}: expected {original.hex()}, got {actual.hex()}"
-    )
-    data[offset:offset + len(original)] = replacement
-keymaster.write_bytes(data)
-print("verified graphics ABI and retained SoftKeymaster software security level")
+        raise SystemExit(f"SHA256 mismatch for {arg}: expected {expected}, got {actual}")
 PY3
+    fi
     rm -f "$OUT/payload/gralloc.base.redroid.so"
-    python3 - "$OUT/payload/libandroid_runtime.so" <<'PY2'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1])
-data = bytearray(p.read_bytes())
-OFF = 0x1c9cfc
-CSET_NE = bytes.fromhex('e9079f1a')  # csinc w9, wzr, wzr, eq  (CSET W9, NE)
-MOVZ_1  = bytes.fromhex('29008052')  # movz  w9, #1
-assert data[OFF:OFF+4] == CSET_NE, f'unexpected bytes at 0x1c9cfc: {data[OFF:OFF+4].hex()}'
-data[OFF:OFF+4] = MOVZ_1
-p.write_bytes(data)
-print('patched libandroid_runtime: security_getenforce gate -> always-true')
-PY2
-    python3 - "$OUT/payload/libui.so" <<'PY4'
-from pathlib import Path
-import hashlib
-import sys
-
-path = Path(sys.argv[1])
-data = bytearray(path.read_bytes())
-expected_hash = "709b80ed6f09f91bdb29f48138dc5e8a7dcbbdc72cdf73e16697576370a30c1e"
-actual_hash = hashlib.sha256(data).hexdigest()
-if actual_hash != expected_hash:
-    raise SystemExit(
-        f"SHA256 mismatch for {path}: expected {expected_hash}, got {actual_hash}"
-    )
-
-# Gralloc2Mapper owns every nonnegative acquire fence. Descriptor 0 is reserved
-# for stdin in zygote children and is also used as a legacy no-fence sentinel.
-# Close only positive fence descriptors in both RGB and YCbCr lock overloads.
-patches = (
-    (
-        0x2E2D0,
-        bytes.fromhex("7400f837e003142a"),
-        bytes.fromhex("800200714d000054"),
-    ),
-    (
-        0x2E4A8,
-        bytes.fromhex("9300f837e003132a"),
-        bytes.fromhex("600200716d000054"),
-    ),
-)
-for offset, original, replacement in patches:
-    actual = bytes(data[offset:offset + len(original)])
-    if actual != original:
-        raise SystemExit(
-            f"unexpected bytes at {offset:#x}: "
-            f"expected {original.hex()}, got {actual.hex()}"
-        )
-    data[offset:offset + len(original)] = replacement
-path.write_bytes(data)
-print("patched libui: Gralloc2Mapper preserves reserved descriptor 0")
-PY4
+    python3 "$ROOT/scripts/patch-native-runtime-so.py" keymaster "$OUT/payload/libpuresoftkeymasterdevice.so" >/dev/null
+    python3 "$ROOT/scripts/patch-native-runtime-so.py" android-runtime "$OUT/payload/libandroid_runtime.so" >/dev/null
+    python3 "$ROOT/scripts/patch-native-runtime-so.py" libui "$OUT/payload/libui.so" >/dev/null
     rm -rf "$_stock"
   else
     echo "failed to create extraction container from $IMAGE" >&2
@@ -692,9 +682,9 @@ on init
 # Guest-mode Mali symlinks are baked into the read-only rootfs; override them
 # via bind-mount only when a non-default DRM driver is active at boot.
 on property:ro.hardware.egl=*
-    exec -- /system/bin/sh -c 'set -eu; v="${ro.hardware.egl}"; [ "$v" != angle ] && [ "$v" != mali ] || exit 0; d=/vendor/lib64/egl; for n in EGL GLESv1_CM GLESv2; do [ -f "$d/lib${n}_${v}.so" ] && [ -e "$d/lib${n}_mali.so" ] && mount -o bind "$d/lib${n}_${v}.so" "$d/lib${n}_mali.so"; done'
+    exec -- /system/bin/sh -c 'set -eu; v="${ro.hardware.egl}"; [ "$v" != angle ] && [ "$v" != mali ] && [ "$v" != adreno ] || exit 0; d=/vendor/lib64/egl; for n in EGL GLESv1_CM GLESv2; do for alias in mali adreno; do [ -f "$d/lib${n}_${v}.so" ] && [ -e "$d/lib${n}_${alias}.so" ] && mount -o bind "$d/lib${n}_${v}.so" "$d/lib${n}_${alias}.so"; done; done'
 on property:ro.hardware.vulkan=*
-    exec -- /system/bin/sh -c 'set -eu; v="${ro.hardware.vulkan}"; [ "$v" != pastel ] && [ "$v" != mali ] || exit 0; [ -f "/vendor/lib64/hw/vulkan.${v}.so" ] && [ -e /vendor/lib64/hw/vulkan.mali.so ] && mount -o bind "/vendor/lib64/hw/vulkan.${v}.so" /vendor/lib64/hw/vulkan.mali.so'
+    exec -- /system/bin/sh -c 'set -eu; v="${ro.hardware.vulkan}"; [ "$v" != pastel ] && [ "$v" != mali ] && [ "$v" != adreno ] || exit 0; for alias in mali adreno; do [ -f "/vendor/lib64/hw/vulkan.${v}.so" ] && [ -e "/vendor/lib64/hw/vulkan.${alias}.so" ] && mount -o bind "/vendor/lib64/hw/vulkan.${v}.so" "/vendor/lib64/hw/vulkan.${alias}.so"; done'
 
 # Bind identity proc/sysfs files in init's mount namespace before zygote and
 # system_server fork. Post-boot docker/rootd mounts live in a different mount
@@ -740,8 +730,30 @@ service vendor.radio-config-aidl /vendor/bin/hw/android.hardware.radio.config-se
     user radio
     group radio system
     interface aidl android.hardware.radio.config.IRadioConfig/default
-
 RC
+if [[ "$ARCH_API" -ge 34 ]]; then
+  cat >> "$OUT/payload/init.gs101.rc" <<'RC_RADIO_AIDL'
+    interface aidl android.hardware.radio.modem.IRadioModem/slot1
+    interface aidl android.hardware.radio.sim.IRadioSim/slot1
+    interface aidl android.hardware.radio.network.IRadioNetwork/slot1
+    interface aidl android.hardware.radio.data.IRadioData/slot1
+    interface aidl android.hardware.radio.voice.IRadioVoice/slot1
+    interface aidl android.hardware.radio.messaging.IRadioMessaging/slot1
+
+RC_RADIO_AIDL
+fi
+if [[ "$ARCH_API" -ge 36 ]]; then
+  cat >> "$OUT/payload/init.gs101.rc" <<'RC_A16_MEMFD'
+# Android 16 system_server ApplicationSharedMemory uses libcutils ashmem API.
+# Host kernels >= 5.18 removed /dev/ashmem; libcutils natively uses memfd when
+# sys.use_memfd is true (backed by xenoid_kmod ASHMEM_GET_SIZE ioctl compat).
+# init.rc sets sys.use_memfd false in post-fs-data; vendor init post-fs-data
+# triggers run after init.rc and before zygote/system_server start.
+on post-fs-data
+    setprop sys.use_memfd true
+
+RC_A16_MEMFD
+fi
 cat > "$OUT/payload/android.hardware.camera.provider-service-aidl.rc" <<'RC'
 on init
     start vendor.camera-provider-aidl
@@ -783,6 +795,8 @@ assert_no_artifact_markers() {
 assert_no_artifact_markers "$OUT/payload/android.hardware.camera.provider-service-aidl" \
   xenoid mock replay /Users/ /home/
 assert_no_artifact_markers "$OUT/payload/android.hardware.security.keymint-service" \
+  xenoid mock replay /Users/ /home/
+assert_no_artifact_markers "$OUT/payload/android.hardware.drm-service.widevine" \
   xenoid mock replay /Users/ /home/
 assert_no_artifact_markers "$OUT/payload/gralloc.redroid.so" \
   mock replay inject /Users/ /home/
@@ -869,6 +883,9 @@ COPY --chmod=644 payload/android.hardware.biometrics.fingerprint.IFingerprint.xm
 COPY --chmod=644 payload/android.hardware.bluetooth@1.1-service.sim.rc /vendor/etc/init/android.hardware.bluetooth@1.1-service.sim.rc
 COPY --chmod=644 payload/android.hardware.bluetooth.disabled.xml /vendor/etc/vintf/manifest/android.hardware.bluetooth.disabled.xml
 COPY --chmod=644 payload/android.hardware.biometrics.fingerprint-service.raven.rc /vendor/etc/init/android.hardware.biometrics.fingerprint-service.raven.rc
+COPY --chmod=755 payload/android.hardware.drm-service.widevine /vendor/bin/hw/android.hardware.drm-service.widevine
+COPY --chmod=644 payload/android.hardware.drm.IDrmFactory.xml /vendor/etc/vintf/manifest/android.hardware.drm.IDrmFactory.xml
+COPY --chmod=644 payload/android.hardware.drm-service.widevine.rc /vendor/etc/init/android.hardware.drm-service.widevine.rc
 COPY --chmod=644 payload/libxenoid-ril.so /vendor/lib64/libril-gs101.so
 COPY --chmod=755 payload/android.hardware.radio.config-service.xenoid /vendor/bin/hw/android.hardware.radio.config-service.xenoid
 COPY payload/android.hardware.radio.IRadio.xml /vendor/etc/vintf/manifest/android.hardware.radio.IRadio.xml
@@ -910,6 +927,7 @@ COPY --chmod=755 payload/app_process64 /system/bin/app_process64
 COPY --chmod=755 payload/toybox /system/bin/toybox
 COPY --chmod=755 payload/toolbox /system/bin/toolbox
 COPY --chmod=755 payload/xenoid-app-process /system/bin/xenoid-app-process
+COPY --chmod=644 payload/netd.rc /system/etc/init/netd.rc
 COPY --chmod=644 payload/libpiex_shim.so /system/lib64/libpiex_shim.so
 # servicemanager gets a leading libxenoid_svcman.so dependency that restores
 # the stock isolated_app service find/add restriction (no kernel SELinux).
@@ -995,6 +1013,13 @@ if (hw, plat, sku) != ("raven", "gs101", "G8V0U"):
     for old, new in replacements:
         text = text.replace(old, new)
     df.write_text(text, encoding="utf-8")
+if plat != "gs101":
+    init_rc = out / "payload" / "init.gs101.rc"
+    if init_rc.exists():
+        rc_text = init_rc.read_text(encoding="utf-8")
+        rc_text = rc_text.replace("vendor.gs101-sysfs", f"vendor.{plat}-sysfs")
+        rc_text = rc_text.replace("vendor.gs101-props", f"vendor.{plat}-props")
+        init_rc.write_text(rc_text, encoding="utf-8")
 if hw != "raven":
     for rc_name in (
         "android.hardware.gnss-service.raven.rc",

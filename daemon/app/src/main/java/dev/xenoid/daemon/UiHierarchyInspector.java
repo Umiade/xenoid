@@ -249,6 +249,9 @@ public final class UiHierarchyInspector {
                 long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs);
                 Snapshot result;
                 try {
+                    // API 35+ AccessibilityInteractionClient creates a Handler on
+                    // the main Looper even when UiAutomation uses its own callbacks.
+                    if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
                     result = readAndroidWindow(deadline);
                 } catch (TimeoutException timeout) {
                     result = new Snapshot(new JSONObject(error("ui_hierarchy_timeout")), 0);

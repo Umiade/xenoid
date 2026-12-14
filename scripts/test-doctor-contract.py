@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import xenoid.doctor as doctor
 from xenoid.gates import PROFILE_TARGETS, catalog
+from xenoid.human_output import _render_doctor
 
 
 def require(value: bool, message: str) -> None:
@@ -184,16 +185,22 @@ def main() -> int:
             require(FakeAcceptance.calls == 0, "runtime-absent doctor invoked live adapters")
 
             require(absent["sections"]["gates"]["skipped"] is True, "missing local records were not observationally reported")
+            rendered = _render_doctor(absent)
+            require(rendered.startswith("Xenoid Doctor: INCOMPLETE\n"), "human output claimed complete evidence")
+            require(any(line.split() == ["[SKIP]", "gates", "gate-records-incomplete"] for line in rendered.splitlines()), "missing gate records displayed as passing")
+            require(any(line.split() == ["[SKIP]", "runtime", "runtime-absent"] for line in rendered.splitlines()), "absent runtime displayed as passing")
             FakeGateRunner.complete = True
             FakeManager.running = True
             FakeManager.status_ok = False
             unhealthy = doctor.build_doctor_report(context, object(), lease)
             require(unhealthy["ok"] is False, "running unhealthy status was treated as absent")
+            require(_render_doctor(unhealthy).startswith("Xenoid Doctor: FAIL\n"), "incomplete evidence masked a failed check")
             require(FakeAcceptance.calls == 1, "running unhealthy runtime skipped live observation")
             FakeManager.status_ok = True
             FakeManager.running = True
             online = doctor.build_doctor_report(context, object(), lease, full=True, require_runtime=True)
             require(online["ok"] is True and online["complete"] is True, "fresh live acceptance was not authoritative")
+            require(_render_doctor(online).startswith("Xenoid Doctor: PASS\n"), "complete successful check was not reported as passing")
             require(FakeAcceptance.calls == 2, "doctor did not invoke exactly one fresh observer per running report")
             require(online["sections"]["runtime"]["acceptance"]["fresh"] is True, "live evidence was cacheable")
             require(
