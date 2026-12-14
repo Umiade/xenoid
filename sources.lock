@@ -1,0 +1,213 @@
+{
+  "assets": {
+    "apktool": {
+      "license": "Apache-2.0",
+      "sha256": "c0350abbab5314248dfe2ee0c907def4edd14f6faef1f5d372d3d4abd28f0431",
+      "url": "https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar",
+      "version": "2.10.0"
+    },
+    "microg": {
+      "components": {
+        "gmscore": {
+          "basename": "com.google.android.gms-250932030.apk",
+          "commit": "352f2d72fa52c6c3c4fdd79d575a071a0da72ad1",
+          "fakeSignerSha256": "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83",
+          "id": "gmsCore",
+          "license": "Apache-2.0",
+          "package": "com.google.android.gms",
+          "releaseUrl": "https://github.com/microg/GmsCore/releases/tag/v0.3.15.250932",
+          "sha256": "52597e77fd25fdd347574d0457ed1936a4b9561cf4c8d34e7ac8dd8191dfd4b9",
+          "signerSha256": "9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165",
+          "size": 105948577,
+          "url": "https://github.com/microg/GmsCore/releases/download/v0.3.15.250932/com.google.android.gms-250932030.apk",
+          "version": "v0.3.15.250932",
+          "versionCode": 250932030
+        },
+        "gsfproxy": {
+          "basename": "com.google.android.gsf-8.apk",
+          "commit": "2fb4385a04d73f66385b325e97ac6cc40339db48",
+          "id": "gsfProxy",
+          "license": "Apache-2.0",
+          "package": "com.google.android.gsf",
+          "releaseUrl": "https://github.com/microg/GsfProxy/releases/tag/v0.1.0",
+          "sha256": "86891b174301f06a1c84187b545a0a2a57044c6b768f3e84e865908743349692",
+          "signerSha256": "9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165",
+          "size": 21872,
+          "url": "https://github.com/microg/GsfProxy/releases/download/v0.1.0/GsfProxy.apk",
+          "version": "v0.1.0",
+          "versionCode": 8
+        },
+        "phonesky": {
+          "basename": "Phonesky.apk",
+          "id": "playStoreSeed",
+          "license": "proprietary-upstream",
+          "package": "com.android.vending",
+          "sha256": "a2eba7f37baf3d50fd373c8436cd99acd7589835c9d2b0c9ec4c3dca830d337b",
+          "signerSha256": "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83",
+          "size": 62447827,
+          "sourceArchivePath": "system/product/priv-app/Phonesky/Phonesky.apk",
+          "sourceMetadataFile": "data/google-services/mindthegapps-13.0.0-arm64-20231025_200931.json",
+          "sourceMetadataSha256": "7ce33b19c10d2aa7f4c8a9ece164765fd0ceddfcfb479457b5fcf07aa4244eab",
+          "sourceRelease": "MindTheGapps-13.0.0-arm64-20231025_200931",
+          "sourceUrl": "https://github.com/MindTheGapps/13.0.0-arm64/releases/tag/MindTheGapps-13.0.0-arm64-20231025_200931",
+          "version": "30.4.17",
+          "versionCode": 83041710,
+          "versionName": "30.4.17-21 [0] [PR] 445549118"
+        }
+      },
+      "fakeSignerSha256": "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83",
+      "metadataFile": "data/google-services/microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0.json",
+      "metadataSha256": "f21706e7152c480239b569b353a87a8ff2869d0e368e9e317d0c4eb8b41dd656",
+      "realSignerSha256": "9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165",
+      "release": "microg-0.3.15.250932-phonesky-30.4.17-gsfproxy-0.1.0"
+    },
+    "mihomo": {
+      "arch": "arm64",
+      "binarySha256": "8e02308f672e89c076bfc2fa1b03379bd54e58b0bafa81ffb01113fcf6da348d",
+      "compressedSha256": "9a868b5e4e0ad91d9d71e1b41b0cfce78aaba44360c30df74a723f8e3926a86c",
+      "license": "GPL-3.0-only",
+      "os": "linux",
+      "sourceUrl": "https://github.com/MetaCubeX/mihomo/tree/v1.19.29",
+      "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.29/mihomo-linux-arm64-v1.19.29.gz",
+      "version": "v1.19.29"
+    }
+  },
+  "containers": {
+    "redroid_a13": {
+      "api": 33,
+      "arch": "linux/arm64",
+      "default": true,
+      "imageId": "sha256:5a42a569ee1d7c71796c0385e906cbaa4c3e0a162a56d9f26b29bdb1befac13b",
+      "ref": "redroid/redroid:13.0.0_64only-latest"
+    },
+    "redroid_a14": {
+      "api": 34,
+      "arch": "linux/arm64",
+      "ref": "redroid/redroid:14.0.0_64only-latest"
+    },
+    "redroid_a15": {
+      "api": 35,
+      "arch": "linux/arm64",
+      "ref": "redroid/redroid:15.0.0_64only-latest"
+    },
+    "redroid_a16": {
+      "api": 36,
+      "arch": "linux/arm64",
+      "ref": "redroid/redroid:16.0.0_64only-latest"
+    }
+  },
+  "git": {
+    "android_vendor_partner_gms": {
+      "license": "undeclared-upstream",
+      "noticeFile": "runtime/redroid/microg-policy/upstream/NOTICE.md",
+      "rev": "bd95ffe12653c1e8e695c841efa847af06d32a15",
+      "sparsePaths": [
+        "GmsCore"
+      ],
+      "url": "https://github.com/lineageos4microg/android_vendor_partner_gms",
+      "vendoredFiles": [
+        "runtime/redroid/microg-policy/upstream/default-permissions-com.google.android.gms.xml",
+        "runtime/redroid/microg-policy/upstream/microg.xml",
+        "runtime/redroid/microg-policy/upstream/privapp-permissions-com.google.android.gms.xml",
+        "runtime/redroid/microg-policy/upstream/sysconfig-com.google.android.gms.xml"
+      ]
+    },
+    "boringssl": {
+      "license": "Apache-2.0",
+      "requiredFile": "include/openssl/base.h",
+      "rev": "423b1aa3b1dc62f01e46bbd51affee5f5e021db0",
+      "sparsePaths": [
+        "include"
+      ],
+      "url": "https://boringssl.googlesource.com/boringssl"
+    },
+    "frameworks-native": {
+      "license": "Apache-2.0",
+      "requiredFile": "libs/binder/ndk/include_ndk/android/binder_ibinder.h",
+      "rev": "ae266dcb706d083868578cfedce381ef44488a07",
+      "sparsePaths": [
+        "libs/binder/ndk/include_cpp",
+        "libs/binder/ndk/include_ndk",
+        "libs/binder/ndk/include_platform"
+      ],
+      "url": "https://android.googlesource.com/platform/frameworks/native"
+    },
+    "interfaces": {
+      "license": "Apache-2.0",
+      "requiredFile": "security/keymint/aidl/android/hardware/security/keymint/IKeyMintDevice.aidl",
+      "rev": "0162af698935100a590b7359581ac8b1b80693e5",
+      "sparsePaths": [
+        "security/keymint/aidl",
+        "security/secureclock/aidl",
+        "security/sharedsecret/aidl"
+      ],
+      "url": "https://android.googlesource.com/platform/hardware/interfaces"
+    },
+    "keymint": {
+      "license": "Apache-2.0",
+      "patchesDir": "native/xenoid-keymint/rust/patches",
+      "requiredFile": "ta/src/lib.rs",
+      "rev": "cfeefc94bf8c4f19d19dca193d376a1fc05e8e3e",
+      "sparsePaths": [
+        "boringssl",
+        "common",
+        "derive",
+        "ta",
+        "tests",
+        "wire"
+      ],
+      "url": "https://android.googlesource.com/platform/system/keymint"
+    },
+    "lineageos_signature_spoofing": {
+      "license": "Apache-2.0",
+      "note": "Restricted signature-spoofing reference commits ported to PackageManager for com.google.android.gms only.",
+      "referenceCommits": {
+        "base": "6d2955f0bd55e9938d5d49415182c27b50900b95",
+        "signingInfo": "53e2f4b85ce836360dd58bdb2f0d7f42dc796443"
+      },
+      "url": "https://github.com/LineageOS/android_frameworks_base"
+    }
+  },
+  "patchSeries": [
+    {
+      "file": "native/xenoid-keymint/rust/patches/kmr-crypto-boring-ec-group.patch",
+      "strip": 1,
+      "target": "keymint"
+    },
+    {
+      "file": "native/xenoid-keymint/rust/patches/kmr-crypto-boring.patch",
+      "strip": 1,
+      "target": "keymint"
+    },
+    {
+      "file": "native/xenoid-keymint/rust/patches/kmr-ta-authtoken.patch",
+      "strip": 1,
+      "target": "keymint"
+    },
+    {
+      "file": "native/xenoid-keymint/rust/patches/kmr-ta-seclevel.patch",
+      "strip": 1,
+      "target": "keymint"
+    }
+  ],
+  "schema": "dev.xenoid.sources-lock/v1",
+  "toolchains": {
+    "android_build_tools": {
+      "sdkPackage": "build-tools;35.0.0",
+      "version": "35.0.0"
+    },
+    "android_cmake": {
+      "sdkPackage": "cmake;3.22.1",
+      "version": "3.22.1"
+    },
+    "android_ndk": {
+      "note": "NDK 28+ removed android/binder_enums.h required by stable AIDL HAL builds.",
+      "sdkPackage": "ndk;27.2.12479018",
+      "version": "27.2.12479018"
+    },
+    "android_sdk_platform": {
+      "sdkPackage": "platforms;android-35",
+      "version": "android-35"
+    }
+  }
+}
