@@ -1577,15 +1577,20 @@ class ConvergenceExecutor:
             return self._success_result(reporter, result_context)
         if selected_plan.resolution == "requires-artifacts":
             if retained is not None:
-                raise ConvergenceError("journal_artifact_unavailable", phase="artifacts")
+                # Obsolete journal from before an artifact edit/cache clear:
+                # discard and resolve cleanly unless holding an active seed/regen lock.
+                if retained.get("bootSeedAction") in {"initialize_fresh", "initialize_replace"} or retained.get("regenerationId"):
+                    raise ConvergenceError("journal_artifact_unavailable", phase="artifacts")
+                self.journal.clear()
+                retained = None
+                result_context["resumed"] = False
             if skip_build:
                 raise ConvergenceError("artifact_records_stale", phase="artifacts")
-            selected_plan = self._resolve_artifacts_once(
+            selected_plan, current_observation = self._resolve_artifacts_once(
                 selected_plan, reporter=reporter, deadline=deadline
             )
             result_context["resolvedPlanDigest"] = selected_plan.plan_digest
             result_context["plan"] = selected_plan.to_dict()
-            current_observation = self._observe(skip_build=True)
         if selected_plan.resolution != "complete":
             raise ConvergenceError("artifact_resolution_incomplete", phase="artifacts")
         migrate_tokens = getattr(self.manager, "migrate_legacy_token_state", None)
@@ -1631,11 +1636,12 @@ class ConvergenceExecutor:
             if follow_up.resolution == "requires-artifacts":
                 if skip_build:
                     raise ConvergenceError("convergence_inputs_changed", phase="artifacts")
-                follow_up = self._resolve_artifacts_once(
+                follow_up, follow_observation = self._resolve_artifacts_once(
                     follow_up, reporter=reporter, deadline=deadline
                 )
+            else:
+                follow_observation = self._observe(skip_build=True)
             result_context["followUpPlanDigest"] = follow_up.plan_digest
-            follow_observation = self._observe(skip_build=True)
             accepted_observation = self._execute_plan(
                 follow_up,
                 retained=None,
@@ -1661,7 +1667,7 @@ class ConvergenceExecutor:
         *,
         reporter: _Progress,
         deadline: float | None,
-    ) -> ConvergencePlan:
+    ) -> tuple[ConvergencePlan, Mapping[str, Any]]:
         if self.artifact_builder is None:
             raise ConvergenceError("artifact_builder_unavailable", phase="artifacts")
         started = time.monotonic()
@@ -1677,12 +1683,13 @@ class ConvergenceExecutor:
             reporter.finish("artifacts", "failed", started, "artifact_ensure_failed")
             raise ConvergenceError("artifact_ensure_failed", phase="artifacts")
         self._check_deadline(deadline, "artifacts")
-        resolved = self.planner.inspect(skip_build=True)
+        observation = self._observe(skip_build=True)
+        resolved = self.planner.inspect(skip_build=True, observation=observation)
         if resolved.resolution != "complete" or resolved.artifact_targets:
             reporter.finish("artifacts", "failed", started, "artifact_resolution_incomplete")
             raise ConvergenceError("artifact_resolution_incomplete", phase="artifacts")
         reporter.finish("artifacts", "passed", started, "artifacts_ready")
-        return resolved
+        return resolved, observation
 
 
     def _execute_plan(

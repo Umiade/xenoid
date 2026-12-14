@@ -555,8 +555,29 @@ def test_earfcn_band_roundtrip_matches_aosp_bridge() -> None:
             require(cell["bandwidthKhz"] == 10000)
 
 
+def test_stale_unreferenced_cached_profile_is_evicted_on_load() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        store = LocationStateStore(Path(tmp))
+        store.ensure(INSTANCE)
+        store.set_desired("US")
+        store.mark_staged(EPOCH_1)
+        store.arm_restart()
+        store.mark_restarted(EPOCH_2)
+        store.promote(EPOCH_2)
+        # Switch to SG and back to US so SG remains an unreferenced cached profile
+        store.set_desired("SG")
+        store.set_desired("US")
+        raw = json.loads(store.path.read_text(encoding="utf-8"))
+        require("SG" in raw["profiles"] and "US" in raw["profiles"])
+        raw["profiles"]["SG"]["datasetVersion"] = "0"
+        store.path.write_text(json.dumps(raw), encoding="utf-8")
+        loaded = store.load()
+        require(loaded is not None and "US" in loaded["profiles"] and "SG" not in loaded["profiles"])
+
+
 def main() -> int:
     test_supported_countries_and_normalization()
+    test_stale_unreferenced_cached_profile_is_evicted_on_load()
     test_profile_invariants_all_countries()
     test_msisdn_templates_match_frozen_patterns()
     test_earfcn_band_roundtrip_matches_aosp_bridge()

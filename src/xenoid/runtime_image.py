@@ -816,6 +816,7 @@ class RuntimeImageBuilder:
         runner: Callable[..., Any] | None = None,
         engine_lock: Any = None,
         archetype: str = "pixel-6-pro",
+        read_only: bool = False,
     ) -> None:
         try:
             root = Path(project_root).expanduser().resolve(strict=True)
@@ -838,8 +839,10 @@ class RuntimeImageBuilder:
         self.archetype = normalize_archetype_id(archetype)
         self._cache_root = root / ".xenoid" / "cache" / "runtime-images"
         self._local_lock_root = root / ".xenoid" / "locks" / "runtime-images"
-        self._ensure_private_directory(self._cache_root)
-        self._ensure_private_directory(self._local_lock_root)
+        self._read_only = bool(read_only)
+        if not self._read_only:
+            self._ensure_private_directory(self._cache_root)
+            self._ensure_private_directory(self._local_lock_root)
         self._deadline = time.monotonic() + 3600.0
         self._cancelled: Event | Callable[[], bool] | None = None
 
@@ -892,6 +895,51 @@ class RuntimeImageBuilder:
         if record["inputSha256"] != input_sha:
             raise RuntimeImageError("runtime_image_record_invalid")
         return record
+
+    def lookup_boot_compatible(
+        self,
+        boot_input_sha256: str,
+        *,
+        base_image_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the newest validated image record matching bootInputSha256.
+
+        Daemon-only / version-bump updates intentionally reuse boot-compatible
+        runtime images without minting a new image record for the bumped
+        inputSha256. Centralizing boot-compatible lookup here keeps every
+        caller (up, start, rootfs actions, google status) on the same standard.
+        """
+        boot_sha = _require_sha256(boot_input_sha256, "runtime_image_record_invalid")
+        if base_image_id is not None and _IMAGE_ID_RE.fullmatch(base_image_id) is None:
+            raise RuntimeImageError("runtime_image_base_identity_invalid")
+        if not self._cache_root.is_dir():
+            return None
+        candidates: list[tuple[int, dict[str, Any]]] = []
+        try:
+            entries = sorted(self._cache_root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return None
+        for path in entries:
+            name = path.name
+            if not name.endswith(".json"):
+                continue
+            stem = name[:-5]
+            if _SHA256_RE.fullmatch(stem) is None:
+                continue
+            try:
+                mtime_ns = path.lstat().st_mtime_ns
+                record = self.lookup(stem)
+            except (OSError, RuntimeImageError):
+                continue
+            if record is None or record.get("bootInputSha256") != boot_sha:
+                continue
+            if base_image_id is not None and record.get("baseImageId") != base_image_id:
+                continue
+            candidates.append((mtime_ns, record))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[1]["inputSha256"]), reverse=True)
+        return candidates[0][1]
 
     def materialize_context(
         self,
@@ -1392,20 +1440,19 @@ class RuntimeImageBuilder:
         match = _BUILDX_VERSION_RE.search(buildx_text)
         if match is None or tuple(int(group) for group in match.groups()) < (0, 10, 0):
             raise RuntimeImageError("runtime_image_builder_unsupported")
+        java_text = (java.stdout + b"\n" + java.stderr).decode("utf-8", "replace")
+        java_major_match = re.search(r'"(\d+)(?:\.\d+)*', java_text)
         python_identity = {
             "implementation": platform.python_implementation(),
-            "version": platform.python_version(),
-            "zlibVersion": zlib.ZLIB_VERSION,
-            "zlibRuntimeVersion": zlib.ZLIB_RUNTIME_VERSION,
+            "majorMinor": ".".join(platform.python_version_tuple()[:2]),
         }
         tools = {
             "apktoolSha256": self._pinned_apktool_digest(),
             "pythonIdentitySha256": _digest(python_identity),
-            "javaIdentitySha256": hashlib.sha256(java.stdout + b"\x00" + java.stderr).hexdigest(),
+            "javaMajor": java_major_match.group(1) if java_major_match else "unknown",
         }
         builder = {
-            "dockerIdentitySha256": hashlib.sha256(docker.stdout + b"\x00" + docker.stderr).hexdigest(),
-            "buildxIdentitySha256": hashlib.sha256(buildx.stdout + b"\x00" + buildx.stderr).hexdigest(),
+            "buildxFloor": "0.10",
             "platform": "linux/arm64",
             "sourceDateEpoch": 0,
             "provenance": False,

@@ -309,6 +309,13 @@ class LocationStateStore:
         profiles_raw = raw.get("profiles")
         if not isinstance(profiles_raw, dict):
             raise LocationError("location_state_invalid")
+        active_raw = raw.get("active")
+        pending_raw = raw.get("pending")
+        referenced_countries = {desired}
+        if isinstance(active_raw, dict) and isinstance(active_raw.get("country"), str):
+            referenced_countries.add(active_raw["country"])
+        if isinstance(pending_raw, dict) and isinstance(pending_raw.get("country"), str):
+            referenced_countries.add(pending_raw["country"])
         profiles: dict[str, Any] = {}
         for country_code, entry in profiles_raw.items():
             country = normalize_country(country_code)
@@ -327,7 +334,11 @@ class LocationStateStore:
             if _digest_text(entry.get("profileDigest")) != profile["identityDigest"]:
                 raise LocationError("location_state_invalid")
             if _text(entry.get("datasetVersion"), 32) != dataset_version():
-                raise LocationError("location_dataset_version_changed")
+                if country in referenced_countries:
+                    raise LocationError("location_dataset_version_changed")
+                # Lazily evict stale, unreferenced cached country profiles
+                # instead of bricking existing instances on dataset updates.
+                continue
             _timestamp(entry.get("createdAt"))
             profiles[country] = dict(entry, profile=profile)
         pending = self._validate_pending(raw.get("pending"), profiles)

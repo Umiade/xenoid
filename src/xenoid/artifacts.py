@@ -237,9 +237,19 @@ _BASE_ENV = (
     *_ANDROID_ENV,
 )
 _DOCKER_ENV = ("DOCKER_HOST", "DOCKER_CONTEXT", "COLIMA_PROFILE", "SSH_AUTH_SOCK")
-# Transient session socket paths must be forwarded to build subprocesses without
-# invalidating deterministic build identities across logins or host reboots.
-_NON_IDENTITY_ENV = frozenset({"SSH_AUTH_SOCK"})
+# Transient session and Docker-engine selection variables must be forwarded to
+# build subprocesses without invalidating deterministic build identities across
+# shells, IDE sandboxes, or Colima/Docker context changes.
+_NON_IDENTITY_ENV = frozenset(
+    {
+        "SSH_AUTH_SOCK",
+        "TMPDIR",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "COLIMA_PROFILE",
+        "XENOID_DOCKER_CONTEXT",
+    }
+)
 # scripts/platform-libs.sh pins extracted bytes by SHA-256, so the Docker engine
 # is not a tool identity input; its selection environment is still forwarded for
 # the cold-cache extraction path.
@@ -791,6 +801,7 @@ class ArtifactBuilder:
         runner: Callable[..., Any] | None = None,
         max_workers: int = 4,
         cpu_slots: int | None = None,
+        read_only: bool = False,
     ) -> None:
         root = Path(project_root).expanduser()
         try:
@@ -822,7 +833,9 @@ class ArtifactBuilder:
         self._record_root = self._cache_root / "v1"
         self._object_root = self._cache_root / "objects" / "sha256"
         self._lock_root = self.project_root / ".xenoid" / "locks" / "artifacts"
-        self._initialize_private_trees()
+        self._read_only = bool(read_only)
+        if not self._read_only:
+            self._initialize_private_trees()
         self._deadline = time.monotonic() + 3600.0
         self._cancelled: threading.Event | Callable[[], bool] | None = None
         self._internal_cancel = threading.Event()
@@ -2482,11 +2495,6 @@ def _read_digest_store_full(
             if valid:
                 versions_loaded[vkey] = (fps, value[1])
     return loaded, versions_loaded
-
-
-def _read_digest_store(path: Path) -> dict[tuple[Any, ...], str]:
-    entries, _ = _read_digest_store_full(path)
-    return entries
 
 
 def _atomic_write(path: Path, payload: bytes, mode: int) -> None:

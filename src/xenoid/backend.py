@@ -2213,19 +2213,28 @@ class RuntimeManager:
         if self._selected_runtime_image is not None and not refresh:
             return dict(self._selected_runtime_image)
         desired = self.runtime_image_input_record(spec=spec)
+        builder = self._runtime_image_builder()
         input_sha256 = str(desired.get("inputSha256") or "")
-        record = self._runtime_image_builder().lookup(input_sha256)
+        boot_input_sha256 = str(desired.get("bootInputSha256") or "")
+        base_image_id = str(desired.get("baseImageId") or "")
+        record = builder.lookup(input_sha256)
+        exact_match = record is not None
+        if record is None and boot_input_sha256:
+            record = builder.lookup_boot_compatible(
+                boot_input_sha256,
+                base_image_id=base_image_id or None,
+            )
         if record is None:
             raise InstanceError(
                 "runtime_image_required",
                 "verified content-addressed runtime image is unavailable",
             )
-        for key in (
-            "inputSha256",
-            "bootInputSha256",
-            "derivedTag",
-            "baseImageId",
-        ):
+        required_keys = (
+            ("inputSha256", "bootInputSha256", "derivedTag", "baseImageId")
+            if exact_match
+            else ("bootInputSha256", "baseImageId")
+        )
+        for key in required_keys:
             if record.get(key) != desired.get(key):
                 raise InstanceError(
                     "runtime_image_record_invalid",
@@ -2332,34 +2341,7 @@ class RuntimeManager:
                 "message": "runtime image inputs changed before publication",
             }
         if base_image is None and configured_tag is None:
-            self._selected_runtime_image = None
-            try:
-                selected = self.selected_runtime_image(
-                    refresh=True,
-                    spec=selected_spec,
-                )
-            except (
-                GoogleServicesError,
-                InstanceError,
-                OSError,
-                RuntimeError,
-                ValueError,
-            ) as exc:
-                return {
-                    "ok": False,
-                    "error": getattr(
-                        exc,
-                        "code",
-                        "runtime_image_record_invalid",
-                    ),
-                    "message": str(exc),
-                }
-            if selected.get("imageId") != record.get("imageId"):
-                return {
-                    "ok": False,
-                    "error": "runtime_image_record_invalid",
-                    "message": "published runtime image record is inconsistent",
-                }
+            self._selected_runtime_image = dict(record)
         return {"ok": True, **record}
 
     def effective_image(self) -> str:
@@ -9214,30 +9196,12 @@ cat >/dev/null
     def _observe_artifact_records(
         self,
     ) -> tuple[list[str], list[dict[str, Any]], Optional[ArtifactSnapshot]]:
-        cache = (
-            self.context.project_root
-            / ".xenoid"
-            / "cache"
-            / "artifacts"
+        builder = ArtifactBuilder(
+            self.context.project_root,
+            environment=self.docker_env(),
+            read_only=True,
         )
-        builder = object.__new__(ArtifactBuilder)
-        builder.project_root = self.context.project_root.resolve()
-        builder.catalog = TARGETS
-        builder._requested_environment = dict(self.docker_env())
         builder._deadline = time.monotonic() + 60.0
-        builder._cancelled = None
-        builder._internal_cancel = threading.Event()
-        builder._cache_root = cache
-        builder._record_root = cache / "v1"
-        builder._object_root = cache / "objects" / "sha256"
-        builder._lock_root = self.context.project_root / ".xenoid" / "locks" / "artifacts"
-        builder._file_digest_cache = {}
-        builder._digest_store_path = cache / "digests-v1.json"
-        builder._digest_store_loaded = False
-        builder._digest_store_mutex = threading.Lock()
-        builder._version_digest_cache = {}
-        builder._persistent_version_digests = {}
-        builder._tool_identity_cache = {}
         builder._load_digest_store()
         unique_tools = sorted(
             {
@@ -9385,23 +9349,23 @@ cat >/dev/null
         if snapshot is None:
             return None, None, "artifact_record_unavailable"
 
-        builder = object.__new__(RuntimeImageBuilder)
-        builder.project_root = self.context.project_root.resolve()
-        builder.docker_argv = tuple(self.docker_base_cmd())
-        builder.docker_env = self.docker_env()
-        builder.artifact_builder = (
-            self._last_artifact_builder
-            if self._last_artifact_builder is not None
-            else ArtifactBuilder(self.context.project_root, environment=self.docker_env())
-        )
-        builder._runner = self._run_runtime_image_command
-        builder._engine_lock = self._runtime_image_engine_lock
-        builder.archetype = _runtime_archetype(self).archetype_id
-        builder._cache_root = (
-            self.context.project_root / ".xenoid" / "cache" / "runtime-images"
-        )
-        builder._local_lock_root = (
-            self.context.project_root / ".xenoid" / "locks" / "runtime-images"
+        builder = RuntimeImageBuilder(
+            self.context.project_root,
+            self.docker_base_cmd(),
+            self.docker_env(),
+            artifact_builder=(
+                self._last_artifact_builder
+                if self._last_artifact_builder is not None
+                else ArtifactBuilder(
+                    self.context.project_root,
+                    environment=self.docker_env(),
+                    read_only=True,
+                )
+            ),
+            runner=self._run_runtime_image_command,
+            engine_lock=self._runtime_image_engine_lock,
+            archetype=_runtime_archetype(self).archetype_id,
+            read_only=True,
         )
         try:
             spec = self.google_runtime_spec(
@@ -9767,14 +9731,30 @@ cat >/dev/null
             )
 
             store = LocationStateStore(self.context.state_root, self.cfg.network_dns_servers)
-            location_host = public_summary(store.sync_data_call_dns()[0])
-            location_state = (
-                "pending"
-                if isinstance(location_host.get("pending"), Mapping)
-                else "matching"
-                if location_host.get("state") == "active"
-                else "unknown"
-            )
+            loc_loaded = store.load()
+            if loc_loaded is None:
+                location_host = {"state": "absent"}
+                location_state = "unknown"
+            else:
+                location_host = public_summary(loc_loaded)
+                desired_c = str(loc_loaded.get("desiredCountry") or "")
+                desired_entry = (loc_loaded.get("profiles") or {}).get(desired_c)
+                profile_dns = (
+                    (desired_entry.get("profile") or {}).get("dataCall", {}).get("dnses")
+                    if isinstance(desired_entry, Mapping)
+                    else None
+                )
+                dns_drift = (
+                    isinstance(desired_entry, Mapping)
+                    and profile_dns != list(self.cfg.network_dns_servers)
+                )
+                location_state = (
+                    "pending"
+                    if isinstance(location_host.get("pending"), Mapping) or dns_drift
+                    else "matching"
+                    if location_host.get("state") == "active"
+                    else "unknown"
+                )
         except Exception:
             location_host = {"state": "invalid"}
             location_state = "incompatible"
@@ -9993,16 +9973,7 @@ cat >/dev/null
             if location_runtime_status.get("ok") is True and android_dnses != list(
                 self.cfg.network_dns_servers
             ):
-                try:
-                    from .location import LocationStateStore, public_summary
-
-                    reopened = LocationStateStore(
-                        self.context.state_root, self.cfg.network_dns_servers
-                    ).reopen_active_transaction()
-                    location_host = public_summary(reopened)
-                    location_state = "pending"
-                except Exception:
-                    location_state = "incompatible"
+                location_state = "pending"
         proxy_daemon = (
             components.get("proxy")
             if isinstance(components.get("proxy"), Mapping)
@@ -14389,7 +14360,7 @@ cat >/dev/null
             )
 
             store = LocationStateStore(self.context.state_root, self.cfg.network_dns_servers)
-            state = store.load()
+            state, _ = store.sync_data_call_dns()
             if state is None:
                 return {"ok": False, "error": "location_state_missing"}
             if state.get("active") is None and state.get("pending") is None:
@@ -14542,13 +14513,15 @@ cat >/dev/null
                 binding = self._begin_google_binding(spec, preflight)
             except GoogleServicesError as exc:
                 if (
-                    not fresh_bootstrap
-                    or spec is None
+                    spec is None
                     or exc.code != "google_services_new_instance_required"
                 ):
                     raise
                 binding_store = GoogleBindingStore(self.context, self.lease)
                 storage = StorageStateStore(self.context, self.lease).load()
+                # If storage was freshly initialized and Google binding was never
+                # created yet (e.g. first up interrupted before google_converged),
+                # complete the fresh binding cleanly instead of permanently wedging.
                 if (
                     binding_store.load() is not None
                     or not isinstance(storage, Mapping)

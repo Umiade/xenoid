@@ -842,7 +842,23 @@ class GateRunner:
         self.cache_root = private_path(selected_cache)
         self.lock_root = private_path(selected_locks)
         self.max_workers = max(1, min(4, max_workers))
+        self._file_digest_cache: dict[tuple[str, int, int, int, int], str] = {}
+        self._file_digest_lock = Lock()
         self._validate_specs()
+
+    @staticmethod
+    def _relevant_environment_keys(spec: GateSpec) -> tuple[str, ...]:
+        tools = set(spec.tools)
+        keys: list[str] = []
+        if "cc" in tools:
+            keys.append("CC")
+        if "c++" in tools:
+            keys.append("CXX")
+        if tools - {"python3", "cc", "c++"} or not spec.runtime_free:
+            for k in ("ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME", "XENOID_NDK_VERSION", "JAVA_HOME"):
+                if k not in keys:
+                    keys.append(k)
+        return tuple(keys)
 
     def _validate_specs(self) -> None:
         if not self.specs:
@@ -928,7 +944,7 @@ class GateRunner:
         self._validate_path_ancestry(self.lock_root)
         self._validate_path_ancestry(pycache_root)
 
-    def _expand_inputs(self, spec: GateSpec, deadline: float) -> list[tuple[str, bytes, int]]:
+    def _expand_inputs(self, spec: GateSpec, deadline: float) -> list[tuple[str, str, int, int]]:
         paths: dict[str, Path | None] = {}
         for pattern in spec.inputs:
             matches = sorted(
@@ -964,11 +980,29 @@ class GateRunner:
             ):
                 raise GateInputError("gate_inventory_invalid")
             paths["@prospective-inventory"] = None
-        result: list[tuple[str, bytes, int]] = []
+        result: list[tuple[str, str, int, int]] = []
         for relative in sorted(paths, key=lambda item: item.encode()):
             path = paths[relative]
             if path is None:
-                result.append((relative, bytes.fromhex(digest), count))
+                result.append((relative, hashlib.sha256(bytes.fromhex(digest)).hexdigest(), count, 32))
+                continue
+            try:
+                current = path.lstat()
+            except OSError as exc:
+                raise GateInputError("gate_input_unreadable") from exc
+            if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
+                raise GateInputError("gate_input_unsafe")
+            cache_key = (
+                relative,
+                current.st_dev,
+                current.st_ino,
+                current.st_size,
+                current.st_mtime_ns,
+            )
+            with self._file_digest_lock:
+                cached = self._file_digest_cache.get(cache_key)
+            if cached is not None:
+                result.append((relative, cached, stat.S_IMODE(current.st_mode), current.st_size))
                 continue
             try:
                 descriptor = os.open(
@@ -979,19 +1013,21 @@ class GateRunner:
                     before = os.fstat(descriptor)
                     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                         raise GateInputError("gate_input_unsafe")
-                    chunks: list[bytes] = []
+                    hasher = hashlib.sha256()
+                    total = 0
                     while True:
                         chunk = os.read(descriptor, 1024 * 1024)
                         if not chunk:
                             break
-                        chunks.append(chunk)
+                        hasher.update(chunk)
+                        total += len(chunk)
                     after = os.fstat(descriptor)
                 finally:
                     os.close(descriptor)
             except OSError as exc:
                 raise GateInputError("gate_input_unreadable") from exc
             try:
-                current = path.lstat()
+                latest = path.lstat()
             except OSError as exc:
                 raise GateInputError("gate_input_changed") from exc
             identity = (
@@ -1006,16 +1042,18 @@ class GateRunner:
                 after.st_size,
                 after.st_mtime_ns,
             ) or identity != (
-                current.st_dev,
-                current.st_ino,
-                current.st_size,
-                current.st_mtime_ns,
-            ):
+                latest.st_dev,
+                latest.st_ino,
+                latest.st_size,
+                latest.st_mtime_ns,
+            ) or total != after.st_size:
                 raise GateInputError("gate_input_changed")
-            data = b"".join(chunks)
-            if len(data) != after.st_size:
-                raise GateInputError("gate_input_changed")
-            result.append((relative, data, stat.S_IMODE(after.st_mode)))
+            file_digest = hasher.hexdigest()
+            with self._file_digest_lock:
+                self._file_digest_cache[
+                    (relative, after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+                ] = file_digest
+            result.append((relative, file_digest, stat.S_IMODE(after.st_mode), total))
         return result
 
     def _tool_identity(self, spec: GateSpec) -> list[dict[str, str]]:
@@ -1056,9 +1094,9 @@ class GateRunner:
                 "identity": hashlib.sha256(
                     json.dumps(
                         {
-                            "version": sys.version,
+                            "majorMinor": ".".join(str(x) for x in sys.version_info[:2]),
                             "implementation": platform.python_implementation(),
-                            "platform": platform.platform(),
+                            "system": platform.system(),
                             "machine": platform.machine(),
                         },
                         sort_keys=True,
@@ -1126,17 +1164,17 @@ class GateRunner:
             "privileged": spec.privileged,
             "environment": {
                 key: hashlib.sha256(os.environ.get(key, "").encode("utf-8")).hexdigest()
-                for key in _ENVIRONMENT_KEYS
+                for key in self._relevant_environment_keys(spec)
             },
             "outputs": spec.outputs,
             "inputs": [
                 {
                     "path": relative,
                     "mode": mode,
-                    "sha256": hashlib.sha256(data).hexdigest(),
-                    "size": len(data),
+                    "sha256": file_sha256,
+                    "size": file_size,
                 }
-                for relative, data, mode in self._expand_inputs(spec, deadline)
+                for relative, file_sha256, mode, file_size in self._expand_inputs(spec, deadline)
             ],
             "tools": self._tool_identity(spec),
             "artifactRecords": [

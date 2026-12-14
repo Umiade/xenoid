@@ -195,9 +195,11 @@ def test_runtime_image_context_hash_distinct_per_archetype() -> None:
     }
     require(len(digests) == 4, "runtime image context hashes must be distinct per archetype")
 
-    # Ensure object.__new__ fast path in backend._observe_desired_runtime_image carries archetype
+    # Ensure _observe_desired_runtime_image passes archetype via RuntimeImageBuilder(..., read_only=True)
     backend_src = (ROOT / "src/xenoid/backend.py").read_text(encoding="utf-8")
-    require("builder.archetype = _runtime_archetype(self).archetype_id" in backend_src, "missing archetype on fast-path builder")
+    require("archetype=_runtime_archetype(self).archetype_id" in backend_src, "missing archetype on read-only RuntimeImageBuilder")
+    require("object.__new__(RuntimeImageBuilder)" not in backend_src, "legacy object.__new__(RuntimeImageBuilder) should be removed")
+    require("object.__new__(ArtifactBuilder)" not in backend_src, "legacy object.__new__(ArtifactBuilder) should be removed")
 
     # Ensure gzipped seed leaves stay tiny (< 4 KiB base64) so colima ssh argv never hits MAX_ARG_STRLEN
     import base64, io, tarfile

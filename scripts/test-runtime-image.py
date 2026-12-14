@@ -2153,6 +2153,27 @@ def stale_local_source_cache_recovers_once_and_fails_closed_otherwise() -> None:
         require(docker.prune_local_source_calls == 1, "expected exactly one source.local prune")
 
 
+@contract_case("lookupBootCompatibleResolvesAfterDaemonOnlyVersionBump")
+def lookup_boot_compatible_resolves_after_daemon_only_version_bump() -> None:
+    with temporary_builder() as (_root, builder, _docker, artifacts, _lock):
+        first = builder.ensure("example/base:observed", "example/derived:tag")
+        # Simulate a daemon-only version bump: inputSha256 changes, bootInputSha256 does not.
+        artifacts.daemon_bytes = b"daemon fixture v0.9.6"
+        bumped = builder.input_record("example/base:observed", configured_tag="example/derived:tag")
+        require(bumped["inputSha256"] != first["inputSha256"], "daemon bump must change full inputSha256")
+        require(bumped["bootInputSha256"] == first["bootInputSha256"], "daemon bump must preserve bootInputSha256")
+        require(builder.lookup(bumped["inputSha256"]) is None, "new inputSha256 should have no exact record")
+        reused = builder.lookup_boot_compatible(
+            bumped["bootInputSha256"],
+            base_image_id=bumped["baseImageId"],
+        )
+        require(reused is not None and reused["imageId"] == first["imageId"], "expected boot-compatible reuse")
+        require(
+            builder.lookup_boot_compatible(bumped["bootInputSha256"], base_image_id="sha256:" + "0" * 64) is None,
+            "mismatched baseImageId must not match",
+        )
+
+
 def main() -> int:
     completed: list[str] = []
     started = time.monotonic()

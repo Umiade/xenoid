@@ -3197,10 +3197,6 @@ fi
                         "shared_protection_inputs_changed"
                     )
                 self._publish_build(inputs, artifacts)
-                if self.inputs() != inputs:
-                    raise SharedProtectionError(
-                        "shared_protection_inputs_changed"
-                    )
                 return {
                     "ok": True,
                     "scope": "engine-host",
@@ -3326,11 +3322,7 @@ fi
             binder = self.runtime.ensure_binder()
             if binder.get("ok") is not True:
                 raise SharedProtectionError("shared_protection_binder_unavailable")
-            inputs = self.inputs()
-            if expected_digest is not None and (
-                _SHA256.fullmatch(expected_digest) is None
-                or expected_digest != inputs.expected_digest
-            ):
+            if expected_digest is not None and _SHA256.fullmatch(expected_digest) is None:
                 raise SharedProtectionError("shared_protection_inputs_changed")
             with self.runtime._shared_protection_engine_lock():
                 inputs = self.inputs()
@@ -3455,10 +3447,6 @@ fi
                         "shared_protection_inputs_changed"
                     )
                 self._publish_build(inputs, artifacts)
-                if self.inputs() != inputs:
-                    raise SharedProtectionError(
-                        "shared_protection_inputs_changed"
-                    )
                 kmod_changed = (
                     kmod.get("ok") is not True
                     or kmod.get("digest") != inputs.kmod_input_digest

@@ -2125,10 +2125,6 @@ def resolve_google_runtime_spec(
     return spec
 
 
-def effective_google_image(base: str, spec: Optional[ReleaseSpec]) -> str:
-    return base if spec is None else f"{base}-google-{spec.fingerprint[:12]}"
-
-
 def _open_directory_chain(root_descriptor: int, components: tuple[str, ...], create: bool) -> int:
     current = os.dup(root_descriptor)
     try:

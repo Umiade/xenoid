@@ -257,11 +257,15 @@ class LiveAcceptance:
             "expectedContainer",
             "expectedDataUuid",
             "expectedRootfsUuid",
-            "expectedImageInput",
             "expectedImageBootInput",
+        )
+        image_input_ok = checks.ok("expectedImageInput") or (
+            checks.values.get("expectedImageBootInput") is True
+            and checks.values.get("imageIdentity") is True
         )
         return (
             checks.ok(*structural)
+            and image_input_ok
             and checks.values.get("deadline") is None
             and checks.values.get("observer") is None
         )
@@ -379,7 +383,7 @@ class LiveAcceptance:
         )
         if image_ok is None:
             match = _at(image_identity, "match")
-            image_ok = match in {"exact", "daemon-live-compatible", "boot-compatible"}
+            image_ok = match in {"exact", "daemon-only", "live-image"}
         identifiers["selectedImageInputSha256"] = _first(
             _at(
                 image_identity,

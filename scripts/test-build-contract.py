@@ -1003,6 +1003,36 @@ output.chmod(0o755)
                 "concurrent publication record is incomplete")
 
 
+@contract_case("transientEnvAndReadOnlyBuilderPreserveIdentity")
+def test_transient_env_and_read_only_builder_preserve_identity() -> None:
+    with tempfile.TemporaryDirectory(prefix="xenoid-env-id-") as tmp:
+        root = Path(tmp)
+        (root / "src.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+        target = artifacts.BuildTarget(
+            name="demo",
+            command=("true",),
+            sources=("src.c",),
+            outputs=(artifacts.OutputSpec("out.bin", 0o644),),
+            output_directory=".",
+            tools=(),
+            environment=artifacts._PLATFORM_LIB_ENV,
+        )
+        cat = {"demo": target}
+        ro = artifacts.ArtifactBuilder(
+            root,
+            environment={"TMPDIR": "/tmp/a", "DOCKER_HOST": "unix:///a.sock", "DOCKER_CONTEXT": "default", "COLIMA_PROFILE": "a", "XENOID_DOCKER_CONTEXT": "a"},
+            catalog=cat,
+            read_only=True,
+        )
+        require(not (root / ".xenoid").exists(), "read_only ArtifactBuilder must not create .xenoid tree")
+        rw = artifacts.ArtifactBuilder(
+            root,
+            environment={"TMPDIR": "/tmp/b", "DOCKER_HOST": "unix:///b.sock", "DOCKER_CONTEXT": "colima", "COLIMA_PROFILE": "b", "XENOID_DOCKER_CONTEXT": "b"},
+            catalog=cat,
+        )
+        require(ro._identity(target) == rw._identity(target), "transient session/docker env drifted artifact identity")
+
+
 def main() -> int:
     selected = sys.argv[1:]
     unknown = [name for name in selected if name not in CASES]
