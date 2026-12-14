@@ -7,6 +7,38 @@ All notable changes to Xenoid are documented here. The format follows
 `xenoid-<version>` and the daemon `versionCode` is
 `major * 10000 + minor * 100 + patch`.
 
+## [0.9.6] - 2026-12-14
+
+### Changed
+
+- Unified runtime-image resolution across `up`, `start`, rootfs actions, and
+  Google status via `RuntimeImageBuilder.lookup_boot_compatible()`, removing
+  split-brain failures between `inputSha256` and `bootInputSha256` on version
+  bumps and daemon-only upgrades.
+- Replaced `object.__new__(ArtifactBuilder)` and
+  `object.__new__(RuntimeImageBuilder)` observation shortcuts in `backend.py`
+  with explicit `read_only=True` constructors, and removed transient
+  session/Docker selection variables (`TMPDIR`, `DOCKER_HOST`,
+  `DOCKER_CONTEXT`, `COLIMA_PROFILE`, `XENOID_DOCKER_CONTEXT`) from artifact
+  identity digests.
+- Stabilized runtime-image tool/builder inputs and static gate identities
+  against routine host OS/Docker/Python patch updates, added stat-keyed file
+  digest caching in `GateRunner`, and removed redundant post-ensure image
+  re-scans, duplicate `SharedProtectionManager.ensure()` `inputs()` checks,
+  double `observe_convergence()` calls after artifact resolution, and dead
+  helpers.
+
+### Fixed
+
+- Passed preobserved `desired_runtime` from `google_services_status()` into
+  `_container_effective_image_identity()`, preventing `google_binding_not_ready`
+  live-acceptance failures after in-place daemon version upgrades.
+- Kept `observe_convergence()` strictly read-only for `location-identity.json`,
+  allowed fresh Google binding recovery after interrupted first-boot runs when
+  `storage.source == "fresh"`, cleared obsolete non-locked convergence journals
+  when artifact caches are rebuilt, and lazily evicted stale unreferenced cached
+  location profiles on dataset version updates.
+
 ## [0.9.5] - 2026-12-14
 
 ### Added

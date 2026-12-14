@@ -7,6 +7,32 @@ Xenoid 的所有重要变更都记录在此。格式遵循
 `xenoid-<版本号>`，daemon 的 `versionCode` 计算规则为
 `major * 10000 + minor * 100 + patch`。
 
+## [0.9.6] - 2026-12-14
+
+### 变更
+
+- 通过 `RuntimeImageBuilder.lookup_boot_compatible()` 统一 `up`、`start`、
+  rootfs 操作与 Google 状态校验的镜像复用判据，消除版本号递增或仅更新
+  `daemon` 时 `inputSha256` 与 `bootInputSha256` 分裂导致的故障。
+- 移除 `backend.py` 中绕过构造器的 `object.__new__(ArtifactBuilder)` /
+  `object.__new__(RuntimeImageBuilder)` 捷径，改为显式 `read_only=True`
+  构造，并将 `TMPDIR`、`DOCKER_HOST`、`DOCKER_CONTEXT`、`COLIMA_PROFILE`、
+  `XENOID_DOCKER_CONTEXT` 移出构建产物身份哈希。
+- 收敛镜像构建与静态门禁对宿主 OS/Docker/Python 小版本补丁的过度绑定，在
+  `GateRunner` 增加基于文件 stat 的摘要缓存，并删除 `ensure_runtime_image`
+  重复反查、`SharedProtectionManager.ensure()` 重复 `inputs()` 探测、产物
+  解析后重复 `observe_convergence()` 与死代码。
+
+### 修复
+
+- 修复 `google_services_status()` 未将已观测 `desired_runtime` 透传给
+  `_container_effective_image_identity()` 导致的版本就地热升后
+  `google_binding_not_ready` 失败。
+- 确保 `observe_convergence()` 对 `location-identity.json` 严格只读；首启
+  中断但 `storage.source == "fresh"` 时允许平滑补建 Google 绑定；产物缓存
+  变更时自动清理无破坏性锁定的过期收敛日志；数据集升级时按需淘汰未引用的
+  历史缓存国家画像而非直接锁死读取。
+
 ## [0.9.5] - 2026-12-14
 
 ### 新增
