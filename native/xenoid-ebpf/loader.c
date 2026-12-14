@@ -51,6 +51,7 @@
 #define XENOID_CGROUP_PATH_MAX 256
 #define XENOID_SCOPE_COOKIE_MATCH 1ULL
 #define XENOID_SCOPE_CGROUP_MATCH 2ULL
+#define XENOID_SCOPE_QCOM_SM      4ULL
 #define XENOID_SCOPE_REQUIRED (XENOID_SCOPE_COOKIE_MATCH | XENOID_SCOPE_CGROUP_MATCH)
 
 #ifndef SO_NETNS_COOKIE
@@ -575,6 +576,7 @@ static int register_scope_in_maps(int scopes_fd, int cgroups_fd,
 				  const char *cgroup_path,
 				  const char *uname_release,
 				  const char *uname_version,
+				  const char *soc_family,
 				  uint32_t *out_slot,
 				  const char **out_error)
 {
@@ -655,7 +657,8 @@ static int register_scope_in_maps(int scopes_fd, int cgroups_fd,
 	}
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	val.flags = XENOID_SCOPE_REQUIRED;
+	val.flags = XENOID_SCOPE_REQUIRED |
+		((soc_family && !strcmp(soc_family, "qcom_sm")) ? XENOID_SCOPE_QCOM_SM : 0ULL);
 	val.registered_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 	memcpy(val.container_id, container_id, 64);
 	val.cgroup_slot = slot;
@@ -674,7 +677,7 @@ static int register_scope_in_maps(int scopes_fd, int cgroups_fd,
 		return err;
 	}
 	if (bpf_map_lookup_elem(scopes_fd, &net_cookie, &verify) < 0 ||
-	    verify.flags != XENOID_SCOPE_REQUIRED ||
+	    verify.flags != val.flags ||
 	    verify.cgroup_slot != slot ||
 	    memcmp(verify.container_id, container_id, 64) != 0 ||
 	    strcmp(verify.cgroup_path, val.cgroup_path) != 0) {
@@ -789,6 +792,7 @@ static void copy_active_scopes_if_present(int dst_scopes_fd, int dst_cgroups_fd)
 								     val.cgroup_path,
 								     val.uname_release,
 								     val.uname_version,
+								     (val.flags & XENOID_SCOPE_QCOM_SM) ? "qcom_sm" : NULL,
 								     NULL, &err_code);
 				}
 				key = next_key;
@@ -2260,7 +2264,7 @@ static int run_scope_proofs(const char *dir)
 		const char *reg_err = NULL;
 		uint32_t proof_slot = UINT32_MAX;
 		if (register_scope_in_maps(scopes_fd, cgroups_fd, proof_cookie,
-					   proof_cid, proof_cg_path, NULL, NULL,
+					   proof_cid, proof_cg_path, NULL, NULL, NULL,
 					   &proof_slot, &reg_err) < 0) {
 			fprintf(stderr, "xenoid-ebpf: proof scope register failed: %s\n",
 				reg_err ? reg_err : "unknown");
@@ -2567,7 +2571,8 @@ static int cmd_discard(const char *transaction)
 static int cmd_register_scope(const char *cookie_text, const char *container_id,
 			      const char *cgroup_path,
 			      const char *uname_release,
-			      const char *uname_version)
+			      const char *uname_version,
+			      const char *soc_family)
 {
 	char digest[65] = {};
 	char artifact[65] = {};
@@ -2619,7 +2624,7 @@ static int cmd_register_scope(const char *cookie_text, const char *container_id,
 
 	if (register_scope_in_maps(scopes_fd, cgroups_fd, net_cookie,
 				   container_id, cgroup_path,
-				   uname_release, uname_version, &slot,
+				   uname_release, uname_version, soc_family, &slot,
 				   &err_code) < 0) {
 		close(cgroups_fd);
 		close(scopes_fd);
@@ -2792,13 +2797,15 @@ int main(int argc, char **argv)
 	else if (argc == 3 && !strcmp(argv[1], "unregister-scope"))
 		result = cmd_unregister_scope(argv[2]);
 	else if (argc == 4 && !strcmp(argv[1], "register-scope"))
-		result = cmd_register_scope(argv[2], argv[3], NULL, NULL, NULL);
+		result = cmd_register_scope(argv[2], argv[3], NULL, NULL, NULL, NULL);
 	else if (argc == 5 && !strcmp(argv[1], "register-scope"))
-		result = cmd_register_scope(argv[2], argv[3], argv[4], NULL, NULL);
+		result = cmd_register_scope(argv[2], argv[3], argv[4], NULL, NULL, NULL);
 	else if (argc == 6 && !strcmp(argv[1], "register-scope"))
-		result = cmd_register_scope(argv[2], argv[3], argv[4], argv[5], NULL);
+		result = cmd_register_scope(argv[2], argv[3], argv[4], argv[5], NULL, NULL);
 	else if (argc == 7 && !strcmp(argv[1], "register-scope"))
-		result = cmd_register_scope(argv[2], argv[3], argv[4], argv[5], argv[6]);
+		result = cmd_register_scope(argv[2], argv[3], argv[4], argv[5], argv[6], NULL);
+	else if (argc == 8 && !strcmp(argv[1], "register-scope"))
+		result = cmd_register_scope(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
 	else if (argc == 4 && !strcmp(argv[1], "load"))
 		result = cmd_load(argv[2], argv[3]);
 	else if (argc == 5 && !strcmp(argv[1], "stage"))

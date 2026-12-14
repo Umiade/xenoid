@@ -63,12 +63,94 @@ static void make_block_alias(const char *alias, int fd) {
     if (mknod(alias, S_IFBLK | 0600, st.st_rdev) < 0) die("mknod %s", alias);
 }
 
+static int valid_userdata_mount_source(const char *s, size_t len) {
+    static const char prefix[] = "/dev/block/platform/";
+    static const char suffix[] = "/by-name/userdata";
+    const size_t prefix_len = sizeof(prefix) - 1;
+    const size_t suffix_len = sizeof(suffix) - 1;
+
+    if (!s || len >= 96 || len <= prefix_len + suffix_len)
+        return 0;
+    if (strncmp(s, prefix, prefix_len) != 0)
+        return 0;
+    if (strncmp(s + len - suffix_len, suffix, suffix_len) != 0)
+        return 0;
+    if (s[prefix_len] == '/' || s[prefix_len] == '.' ||
+        s[len - suffix_len - 1] == '/')
+        return 0;
+    for (size_t i = prefix_len; i < len - suffix_len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                 c == '-' || c == ':' || c == '@' || c == '/';
+        if (!ok)
+            return 0;
+        if (c == '.' && i + 1 < len - suffix_len && s[i + 1] == '.')
+            return 0;
+        if (c == '/' && i + 1 < len - suffix_len &&
+            (s[i + 1] == '/' || s[i + 1] == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+static int read_userdata_mount_source(char out[96]) {
+    static const char *const candidates[] = {
+        "/data/local/tmp/xenoid-profile/storage_mount_source",
+        "/data/local/tmp/xenoid-profile/storage_mountSource",
+        NULL,
+    };
+    for (int i = 0; candidates[i]; i++) {
+        int fd = open(candidates[i], O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        char buf[128];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        buf[strcspn(buf, "\r\n")] = '\0';
+        size_t len = strlen(buf);
+        if (valid_userdata_mount_source(buf, len)) {
+            memcpy(out, buf, len + 1);
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static void make_userdata_alias(void) {
-    const char *directory = "/dev/block/platform/14700000.ufs/by-name";
-    const char *alias = "/dev/block/platform/14700000.ufs/by-name/userdata";
+    char alias[96];
+    char directory[96];
+    char rel_target[256];
+    if (read_userdata_mount_source(alias) != 0) {
+        snprintf(alias, sizeof(alias), "%s",
+                 "/dev/block/platform/14700000.ufs/by-name/userdata");
+    }
+    const char *last_slash = strrchr(alias, '/');
+    if (!last_slash || (size_t)(last_slash - alias) >= sizeof(directory))
+        die("invalid userdata alias %s", alias);
+    memcpy(directory, alias, (size_t)(last_slash - alias));
+    directory[last_slash - alias] = '\0';
+
+    /* Compute exact relative path back to /dev/block/sda:
+     * each '/' after "/dev/block/" corresponds to one directory level. */
+    size_t depth = 0;
+    const char *after_block = alias + strlen("/dev/block/");
+    for (const char *p = after_block; *p; p++) {
+        if (*p == '/') depth++;
+    }
+    size_t off = 0;
+    for (size_t i = 0; i < depth; i++) {
+        if (off + 3 + 4 >= sizeof(rel_target))
+            die("userdata symlink target overflow");
+        memcpy(rel_target + off, "../", 3);
+        off += 3;
+    }
+    memcpy(rel_target + off, "sda", 4);
+
     xmkdir_p(directory);
     if (unlink(alias) < 0 && errno != ENOENT) die("unlink %s", alias);
-    if (symlink("../../../sda", alias) < 0) die("symlink %s", alias);
+    if (symlink(rel_target, alias) < 0) die("symlink %s", alias);
 }
 
 /* minimal loop setup without lib: find free loop, attach image */
@@ -331,10 +413,10 @@ int main(int argc, char **argv) {
         int dlfd = loop_attach_rw(dpath, dloop, sizeof(dloop), 1);
         const char *datadev = "/dev/block/sda";
         make_block_alias(datadev, dlfd);
-        make_userdata_alias();
         if (mount(datadev, "/data", "ext4", MS_NOSUID | MS_NODEV | MS_NOATIME, NULL) < 0)
             die("mount data %s", datadev);
         close(dlfd);
+        make_userdata_alias();
     } else {
         if (mount("/oldroot/data", "/data", NULL, MS_MOVE, NULL) < 0)
             fprintf(stderr, "warn: move data: %s\n", strerror(errno));

@@ -24,6 +24,7 @@
 #error "xenoid_kmod requires Linux >= 5.12 (argument register layout assumption)"
 #endif
 #include <linux/kernel.h>
+#include <linux/limits.h>
 #include <linux/init.h>
 #include <linux/kprobes.h>
 #include <linux/ptrace.h>
@@ -50,7 +51,7 @@
 #include <linux/utsname.h>
 #include <linux/mm.h>
 #include <linux/un.h>
-#include <linux/magic.h>
+#include <uapi/linux/magic.h>
 #include <linux/net.h>
 #include <linux/netdevice.h>
 #include <linux/netlink.h>
@@ -100,12 +101,14 @@ static bool current_is_android_app(void)
 struct xenoid_statfs_net {
 	u64 fsid __aligned(8);
 	bool scope_registered;
+	u8 soc_family;
 	u32 data_dev_major;
 	u32 data_dev_minor;
 	spinlock_t telemetry_lock;
 	u64 total_bytes;
 	u64 swap_bytes;
 	u32 boot_seed;
+	char data_mount_source[XENOID_DATA_MOUNT_SOURCE_MAX];
 	struct xenoid_memory_history memory;
 	struct xenoid_battery_sample battery;
 };
@@ -145,11 +148,13 @@ static int __net_init xenoid_statfs_net_init(struct net *net)
 
 	WRITE_ONCE(xnet->fsid, 0);
 	WRITE_ONCE(xnet->scope_registered, false);
+	WRITE_ONCE(xnet->soc_family, XENOID_SOC_GOOGLE_GS);
 	WRITE_ONCE(xnet->data_dev_major, 0);
 	WRITE_ONCE(xnet->data_dev_minor, 0);
 	spin_lock_init(&xnet->telemetry_lock);
 	xnet->total_bytes = XENOID_MEMORY_TOTAL_BYTES;
 	xnet->boot_seed = xenoid_boot_seed(XENOID_DEFAULT_BOOT_ID);
+	memset(xnet->data_mount_source, 0, sizeof(xnet->data_mount_source));
 	xnet->battery = (struct xenoid_battery_sample) {
 		.level = 83, .voltage_mv = 4180, .temperature_deci_c = 310,
 		.status = 3, .health = 2, .present = 1,
@@ -358,18 +363,105 @@ MODULE_PARM_DESC(statfs_fsid_reset,
 static int runtime_scope_set(const char *value, const struct kernel_param *kp)
 {
 	struct xenoid_statfs_net *xnet;
+	const char *p;
+	char first[16];
+	size_t tok_len;
 	bool enabled;
+	bool has_soc = false;
+	bool has_mount = false;
+	u8 soc_family = XENOID_SOC_GOOGLE_GS;
+	char mount_source[XENOID_DATA_MOUNT_SOURCE_MAX];
+	unsigned long flags;
 
 	(void)kp;
-	if (!value || kstrtobool(value, &enabled))
+	if (!value)
 		return -EINVAL;
 	if (!current->nsproxy || !current->nsproxy->net_ns ||
 	    current->nsproxy->net_ns == &init_net)
 		return -EPERM;
+
+	p = value;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	tok_len = 0;
+	while (p[tok_len] && p[tok_len] != ' ' && p[tok_len] != '\t' &&
+	       p[tok_len] != '\n' && p[tok_len] != '\r')
+		tok_len++;
+	if (!tok_len || tok_len >= sizeof(first))
+		return -EINVAL;
+	memcpy(first, p, tok_len);
+	first[tok_len] = '\0';
+	if (kstrtobool(first, &enabled))
+		return -EINVAL;
+	p += tok_len;
+
+	memset(mount_source, 0, sizeof(mount_source));
+	while (*p) {
+		const char *tok;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == '\n' || *p == '\r') {
+			while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')
+				p++;
+			if (*p)
+				return -EINVAL;
+			break;
+		}
+		if (!*p)
+			break;
+		tok = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+			p++;
+		tok_len = (size_t)(p - tok);
+
+		if (tok_len > 11 && !memcmp(tok, "soc_family=", 11)) {
+			const char *val = tok + 11;
+			size_t val_len = tok_len - 11;
+
+			if (val_len == 9 && !memcmp(val, "google_gs", 9)) {
+				soc_family = XENOID_SOC_GOOGLE_GS;
+			} else if (val_len == 7 && !memcmp(val, "qcom_sm", 7)) {
+				soc_family = XENOID_SOC_QCOM_SM;
+			} else {
+				return -EINVAL;
+			}
+			has_soc = true;
+		} else if (tok_len > 18 && !memcmp(tok, "data_mount_source=", 18)) {
+			const char *val = tok + 18;
+			size_t val_len = tok_len - 18;
+
+			if (!xenoid_data_mount_source_valid(val, val_len))
+				return -EINVAL;
+			memcpy(mount_source, val, val_len);
+			mount_source[val_len] = '\0';
+			has_mount = true;
+		} else {
+			return -EINVAL;
+		}
+	}
+
+	if (!enabled && (has_soc || has_mount))
+		return -EINVAL;
+
 	xnet = xenoid_statfs_net_state();
 	if (!xnet)
 		return -ENODEV;
-	WRITE_ONCE(xnet->scope_registered, enabled);
+
+	spin_lock_irqsave(&xnet->telemetry_lock, flags);
+	if (!enabled) {
+		WRITE_ONCE(xnet->scope_registered, false);
+		WRITE_ONCE(xnet->soc_family, XENOID_SOC_GOOGLE_GS);
+		xnet->data_mount_source[0] = '\0';
+	} else {
+		if (has_soc)
+			WRITE_ONCE(xnet->soc_family, soc_family);
+		if (has_mount)
+			memcpy(xnet->data_mount_source, mount_source,
+			       sizeof(xnet->data_mount_source));
+		WRITE_ONCE(xnet->scope_registered, true);
+	}
+	spin_unlock_irqrestore(&xnet->telemetry_lock, flags);
 	return 0;
 }
 
@@ -735,34 +827,82 @@ static struct kretprobe statfs_kp = {
 	.maxactive = 256,
 };
 
+static bool dentry_name_matches(const struct dentry *dentry, const char *name);
+
+struct xenoid_soc_dir_context {
+    struct xenoid_dir_context base;
+    bool hide_gs101_power_supply;
+};
+
+static bool xenoid_is_gs101_charger(const char *name, int length)
+{
+    return (length == 8 && !memcmp(name, "gs101-ac", 8)) ||
+           (length == 9 && !memcmp(name, "gs101-usb", 9)) ||
+           (length == 14 && !memcmp(name, "gs101-wireless", 14));
+}
+
+static XENOID_DIRENT_RESULT xenoid_soc_filtered_actor(struct dir_context *context,
+        const char *name, int length, loff_t offset, u64 inode, unsigned int type)
+{
+    struct xenoid_dir_context *base =
+        container_of(context, struct xenoid_dir_context, filtered);
+    struct xenoid_soc_dir_context *wrapper =
+        container_of(base, struct xenoid_soc_dir_context, base);
+    struct dir_context *original = base->original;
+    filldir_t actor = original->actor;
+    XENOID_DIRENT_RESULT result;
+
+    if (xenoid_dirent_hidden(name, length))
+        return XENOID_DIRENT_CONTINUE;
+    if (wrapper->hide_gs101_power_supply &&
+        xenoid_is_gs101_charger(name, length))
+        return XENOID_DIRENT_CONTINUE;
+    *original = *context;
+    original->actor = actor;
+    result = actor(original, name, length, offset, inode, type);
+    *context = *original;
+    context->actor = xenoid_soc_filtered_actor;
+    return result;
+}
+
 /* Wrap directory production, never the filled user buffer. The callback is
  * synchronous within iterate_dir; kretprobe storage remains owned until post.
  * Root/system and unrelated Linux namespaces retain the native directory view.
  */
 static int directory_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-    struct xenoid_dir_context *wrapper = (void *)ri->data;
+    struct xenoid_soc_dir_context *wrapper = (void *)ri->data;
+    struct file *file = (struct file *)regs->regs[0];
     struct dir_context *original = (struct dir_context *)regs->regs[1];
+    struct xenoid_statfs_net *xnet;
 
     if (!current_is_android_app() || !current_net_is_xenoid_android_runtime() || !original)
         return 1;
-    xenoid_dir_context_init(wrapper, original);
-    regs->regs[1] = (unsigned long)&wrapper->filtered;
+    xnet = xenoid_statfs_net_state();
+    wrapper->hide_gs101_power_supply =
+        xnet &&
+        READ_ONCE(xnet->soc_family) == XENOID_SOC_QCOM_SM &&
+        file && file->f_path.dentry &&
+        dentry_name_matches(file->f_path.dentry, "power_supply");
+    xenoid_dir_context_init(&wrapper->base, original);
+    if (wrapper->hide_gs101_power_supply)
+        wrapper->base.filtered.actor = xenoid_soc_filtered_actor;
+    regs->regs[1] = (unsigned long)&wrapper->base.filtered;
     return 0;
 }
 
 static int directory_post(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-    struct xenoid_dir_context *wrapper = (void *)ri->data;
+    struct xenoid_soc_dir_context *wrapper = (void *)ri->data;
 
-    xenoid_dir_context_finish(wrapper);
+    xenoid_dir_context_finish(&wrapper->base);
     return 0;
 }
 
 static struct kretprobe directory_kp = {
     .handler = directory_post,
     .entry_handler = directory_pre,
-    .data_size = sizeof(struct xenoid_dir_context),
+    .data_size = sizeof(struct xenoid_soc_dir_context),
     .kp = { .symbol_name = "iterate_dir" },
     .maxactive = 512,
 };
@@ -833,8 +973,16 @@ static int interrupts_seq_post(struct kretprobe_instance *ri, struct pt_regs *re
 	struct maps_seq_ctx *ctx = (void *)ri->data;
 
 	ctx->seq->count = ctx->count;
-	if (!ctx->seq->index)
-		emit_irq_table(ctx->seq, xenoid_gs101_irqs, ARRAY_SIZE(xenoid_gs101_irqs), false);
+	if (!ctx->seq->index) {
+		struct xenoid_statfs_net *xnet = xenoid_statfs_net_state();
+
+		if (xnet && READ_ONCE(xnet->soc_family) == XENOID_SOC_QCOM_SM)
+			emit_irq_table(ctx->seq, xenoid_qcom_sm_irqs,
+				       ARRAY_SIZE(xenoid_qcom_sm_irqs), false);
+		else
+			emit_irq_table(ctx->seq, xenoid_gs101_irqs,
+				       ARRAY_SIZE(xenoid_gs101_irqs), false);
+	}
 	return 0;
 }
 
@@ -1012,7 +1160,23 @@ static struct kretprobe smaps_seq_kp = {
 #define XENOID_DATA_SUPER_OPTIONS \
     "rw," XENOID_DATA_F2FS_OPTIONS
 
-static bool dentry_name_matches(const struct dentry *dentry, const char *name);
+static void xenoid_get_data_mount_source(char out[XENOID_DATA_MOUNT_SOURCE_MAX])
+{
+    struct xenoid_statfs_net *xnet = xenoid_statfs_net_state();
+    unsigned long flags;
+
+    if (xnet) {
+        spin_lock_irqsave(&xnet->telemetry_lock, flags);
+        if (xnet->data_mount_source[0]) {
+            memcpy(out, xnet->data_mount_source, XENOID_DATA_MOUNT_SOURCE_MAX);
+            out[XENOID_DATA_MOUNT_SOURCE_MAX - 1] = '\0';
+            spin_unlock_irqrestore(&xnet->telemetry_lock, flags);
+            return;
+        }
+        spin_unlock_irqrestore(&xnet->telemetry_lock, flags);
+    }
+    memcpy(out, XENOID_DATA_MOUNT_SOURCE, sizeof(XENOID_DATA_MOUNT_SOURCE));
+}
 
 struct mount_seq_ctx {
     struct seq_file *seq;
@@ -1163,6 +1327,7 @@ static int mountinfo_seq_post(struct kretprobe_instance *ri,
     u32 parent_id;
     u32 dev_major;
     u32 dev_minor;
+    char mount_source[XENOID_DATA_MOUNT_SOURCE_MAX];
 
     if (!mount_seq_record(ctx, regs, &seq, &record, &record_len))
         return 0;
@@ -1170,12 +1335,13 @@ static int mountinfo_seq_post(struct kretprobe_instance *ri,
         !parse_mountinfo_identity(record, record_len, &mount_id, &parent_id,
                                   &dev_major, &dev_minor))
         return 0;
+    xenoid_get_data_mount_source(mount_source);
     seq->count = ctx->count;
     seq_printf(seq,
         "%u %u %u:%u / /data " XENOID_DATA_MOUNT_OPTIONS
-        " - f2fs " XENOID_DATA_MOUNT_SOURCE " "
+        " - f2fs %s "
         XENOID_DATA_SUPER_OPTIONS "\n",
-        mount_id, parent_id, dev_major, dev_minor);
+        mount_id, parent_id, dev_major, dev_minor, mount_source);
     return 0;
 }
 
@@ -1185,14 +1351,17 @@ static int mounts_seq_post(struct kretprobe_instance *ri, struct pt_regs *regs)
     struct seq_file *seq;
     char *record;
     size_t record_len;
+    char mount_source[XENOID_DATA_MOUNT_SOURCE_MAX];
 
     if (!mount_seq_record(ctx, regs, &seq, &record, &record_len) ||
         !ctx->is_data || !vfsmnt_record_is_data(record, record_len))
         return 0;
+    xenoid_get_data_mount_source(mount_source);
     seq->count = ctx->count;
-    seq_printf(seq, XENOID_DATA_MOUNT_SOURCE " /data f2fs "
+    seq_printf(seq, "%s /data f2fs "
                XENOID_DATA_MOUNT_OPTIONS ","
-               XENOID_DATA_F2FS_OPTIONS " 0 0\n");
+               XENOID_DATA_F2FS_OPTIONS " 0 0\n",
+               mount_source);
     return 0;
 }
 
@@ -1203,13 +1372,16 @@ static int mountstats_seq_post(struct kretprobe_instance *ri,
     struct seq_file *seq;
     char *record;
     size_t record_len;
+    char mount_source[XENOID_DATA_MOUNT_SOURCE_MAX];
 
     if (!mount_seq_record(ctx, regs, &seq, &record, &record_len) ||
         !ctx->is_data || !bounded_has(record, record_len, " mounted on /data "))
         return 0;
+    xenoid_get_data_mount_source(mount_source);
     seq->count = ctx->count;
-    seq_printf(seq, "device " XENOID_DATA_MOUNT_SOURCE
-               " mounted on /data with fstype f2fs\n");
+    seq_printf(seq, "device %s"
+               " mounted on /data with fstype f2fs\n",
+               mount_source);
     return 0;
 }
 
@@ -1718,15 +1890,13 @@ static const char *data_label_for_dentry(struct dentry *dentry,
 		return NULL;
 	if (!strncmp(path, "/user/", 6) || !strncmp(path, "/user_de/", 9)) {
 		p = strchr(path + 1, '/') + 1;
-		if (*p < '0' || *p > '9')
-			return NULL;
-		while (*p >= '0' && *p <= '9')
-			p++;
-		if (*p != '/')
-			return NULL;
-		if (path_has_component_then_boundary(p + 1))
-			return "u:object_r:app_data_file:s0";
-		return NULL;
+		if (*p >= '0' && *p <= '9') {
+			while (*p >= '0' && *p <= '9')
+				p++;
+			if (*p == '/' && path_has_component_then_boundary(p + 1))
+				return "u:object_r:app_data_file:s0";
+		}
+		return "u:object_r:system_data_file:s0";
 	}
 	if (!strncmp(path, "/data/", 6) &&
 	    path_has_component_then_boundary(path + 6))
@@ -1735,8 +1905,14 @@ static const char *data_label_for_dentry(struct dentry *dentry,
 		p = strchr(path + 5, '/');
 		if (p && path_has_component_then_boundary(p + 1))
 			return "u:object_r:apk_data_file:s0";
+		return "u:object_r:apk_data_file:s0";
 	}
-	return NULL;
+	if (!strcmp(path, "/app"))
+		return "u:object_r:apk_data_file:s0";
+	/* Stock AOSP file_contexts defaults /data(/.*)? to system_data_file.
+	 * Android 15/16 Zygote IsolateAppData calls getfilecon() on /data/user,
+	 * /data/user_de, /data/data, and /data/misc/profiles and aborts on ENODATA. */
+	return "u:object_r:system_data_file:s0";
 }
 
 static struct kretprobe vfs_xattr_kp = {
@@ -1859,6 +2035,65 @@ static struct kretprobe tiocsti_kp = {
 	.entry_handler = tiocsti_pre,
 	.data_size = sizeof(struct tiocsti_ctx),
 	.kp = { .symbol_name = "tty_ioctl" },
+	.maxactive = 256,
+};
+
+/* Android 16 libcutils may issue ASHMEM_GET_SIZE (0x7704) on memfd-backed
+ * shared buffers when probing ashmem compatibility. Linux memfd inodes live on
+ * tmpfs (TMPFS_MAGIC) and return -ENOTTY for ashmem ioctls; return the inode's
+ * byte size for Xenoid Android runtime namespaces only, keeping all other
+ * ioctls on a single register-compare fast path. */
+#define XENOID_ASHMEM_GET_SIZE 0x7704U
+struct ashmem_ioctl_ctx { long size; };
+static int ashmem_ioctl_pre(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct ashmem_ioctl_ctx *ctx;
+	struct file *filp;
+	struct inode *inode;
+	loff_t sz;
+
+	if ((u32)regs->regs[2] != XENOID_ASHMEM_GET_SIZE)
+		return 1;
+	if (!current_net_is_xenoid_android_runtime())
+		return 1;
+	filp = (struct file *)regs->regs[0];
+	if (!filp)
+		return 1;
+	inode = filp->f_inode;
+	if (!inode || !inode->i_sb ||
+	    READ_ONCE(inode->i_sb->s_magic) != TMPFS_MAGIC)
+		return 1;
+	/* Restrict strictly to kernel memfd_create anonymous buffers on the
+	 * internal shm_mnt (SB_KERNMOUNT), never regular files on /dev or /mnt
+	 * tmpfs mounts. On Linux 6.x memfd dentries are children of shm_mnt's
+	 * root dentry (so d_parent == s_root, not dentry itself). */
+	if (!filp->f_path.dentry ||
+	    !(READ_ONCE(inode->i_sb->s_flags) & SB_KERNMOUNT) ||
+	    strncmp(filp->f_path.dentry->d_name.name, "memfd:", 6) != 0)
+		return 1;
+	sz = i_size_read(inode);
+	if (sz < 0 || sz > INT_MAX)
+		return 1;
+	ctx = (struct ashmem_ioctl_ctx *)ri->data;
+	ctx->size = (long)sz;
+	return 0;
+}
+static int ashmem_ioctl_post(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct ashmem_ioctl_ctx *ctx = (struct ashmem_ioctl_ctx *)ri->data;
+	/* do_vfs_ioctl returns 32-bit int (w0 on arm64, zero-extended into x0),
+	 * so sign-extend via (int) before comparing against -ENOIOCTLCMD. */
+	int ret = (int)regs_return_value(regs);
+
+	if (ret == -ENOIOCTLCMD || ret == -ENOTTY)
+		regs_set_return_value(regs, ctx->size);
+	return 0;
+}
+static struct kretprobe ashmem_ioctl_kp = {
+	.handler = ashmem_ioctl_post,
+	.entry_handler = ashmem_ioctl_pre,
+	.data_size = sizeof(struct ashmem_ioctl_ctx),
+	.kp = { .symbol_name = "do_vfs_ioctl" },
 	.maxactive = 256,
 };
 
@@ -2456,7 +2691,7 @@ static struct kretprobe *rprobes[] = {
 };
 static struct kretprobe *seclabel_rprobes[] = {
     &igs_kp, &vfs_xattr_kp, &aa_gpa_kp, &tiocsti_kp,
-    &netlink_send_kp,
+    &ashmem_ioctl_kp, &netlink_send_kp,
 };
 static unsigned int rprobes_registered;
 static unsigned int seclabel_rprobes_registered;

@@ -13,10 +13,70 @@
 #define XENOID_MEMORY_MAX_BYTES (1ULL << 50)
 #define XENOID_DEFAULT_BOOT_ID "b9b36666-6eb6-4613-9ad6-edc7bb5630f9"
 
+enum xenoid_soc_family {
+    XENOID_SOC_GOOGLE_GS = 0,
+    XENOID_SOC_QCOM_SM = 1,
+};
+
+#define XENOID_DATA_MOUNT_SOURCE_MAX 96
+
+#if defined(__GNUC__) || defined(__clang__)
+#define XENOID_MAYBE_UNUSED __attribute__((unused))
+#else
+#define XENOID_MAYBE_UNUSED
+#endif
+
+static inline int xenoid_data_mount_source_valid(const char *s, unsigned long len)
+{
+    static const char prefix[] = "/dev/block/platform/";
+    static const char suffix[] = "/by-name/userdata";
+    const unsigned long prefix_len = sizeof(prefix) - 1;
+    const unsigned long suffix_len = sizeof(suffix) - 1;
+    unsigned long i;
+
+    if (!s || len >= XENOID_DATA_MOUNT_SOURCE_MAX ||
+        len <= prefix_len + suffix_len)
+        return 0;
+    for (i = 0; i < prefix_len; i++) {
+        if (s[i] != prefix[i])
+            return 0;
+    }
+    for (i = 0; i < suffix_len; i++) {
+        if (s[len - suffix_len + i] != suffix[i])
+            return 0;
+    }
+    if (s[prefix_len] == '/' || s[prefix_len] == '.' ||
+        s[len - suffix_len - 1] == '/')
+        return 0;
+    for (i = prefix_len; i < len - suffix_len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                 c == '-' || c == ':' || c == '@' || c == '/';
+        if (!ok)
+            return 0;
+        if (c == '.' && i + 1 < len - suffix_len && s[i + 1] == '.')
+            return 0;
+        if (c == '/' && i + 1 < len - suffix_len &&
+            (s[i + 1] == '/' || s[i + 1] == '.'))
+            return 0;
+    }
+    return 1;
+}
+
 #define XENOID_GS101_IOMEM \
     "00000000-00000000 : exynos4210-uart\n" \
     "00000000-00000000 : 14700000.ufs\n" \
     "00000000-00000000 : 1c500000.mali\n" \
+    "00000000-00000000 : System RAM\n" \
+    "  00000000-00000000 : Kernel code\n" \
+    "  00000000-00000000 : reserved\n" \
+    "  00000000-00000000 : Kernel data\n"
+
+#define XENOID_QCOM_SM_IOMEM \
+    "00000000-00000000 : msm_serial_hs\n" \
+    "00000000-00000000 : 1d84000.ufshc\n" \
+    "00000000-00000000 : 3d00000.qcom,kgsl-3d0\n" \
     "00000000-00000000 : System RAM\n" \
     "  00000000-00000000 : Kernel code\n" \
     "  00000000-00000000 : reserved\n" \
@@ -82,6 +142,23 @@ static const struct xenoid_irq_row xenoid_gs101_irqs[] = {
     {" 71", "GICv3 152 Level  14700000.ufs", 512, 72},
     {" 88", "GICv3 204 Level  1c500000.mali", 4096, 61},
     {" 96", "GICv3 212 Edge   sec_ts", 256, 12},
+    {"IPI0", "Rescheduling interrupts", 350, 86},
+    {"IPI1", "Function call interrupts", 220, 49},
+    {"IPI2", "CPU stop interrupts", 0, 0},
+    {"IPI3", "CPU stop (for crash dump) interrupts", 0, 0},
+    {"IPI4", "Timer broadcast interrupts", 96, 16},
+    {"IPI5", "IRQ work interrupts", 110, 33},
+};
+
+static const struct xenoid_irq_row xenoid_qcom_sm_irqs[] XENOID_MAYBE_UNUSED = {
+    {" 11", "GICv3  30 Level  arch_timer", 1024, 270},
+    {" 42", "GICv3 114 Level  msm_serial_hs", 128, 8},
+    {" 68", "GICv3 297 Level  1d84000.ufshc", 512, 74},
+    {" 79", "GICv3 332 Level  kgsl-3d0", 4096, 63},
+    {" 91", "GICv3 546 Edge   glink-native-cdsp", 384, 19},
+    {"104", "GICv3 686 Edge   ipa", 768, 41},
+    {"118", "GICv3 165 Level  dwc3", 256, 11},
+    {"129", "GICv3 386 Level  qup_se", 320, 15},
     {"IPI0", "Rescheduling interrupts", 350, 86},
     {"IPI1", "Function call interrupts", 220, 49},
     {"IPI2", "CPU stop interrupts", 0, 0},

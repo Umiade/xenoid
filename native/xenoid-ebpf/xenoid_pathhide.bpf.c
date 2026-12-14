@@ -82,6 +82,7 @@ enum xenoid_path_class {
 #define XENOID_CGROUP_PATH_MAX 256
 #define XENOID_SCOPE_COOKIE_MATCH 1ULL
 #define XENOID_SCOPE_CGROUP_MATCH 2ULL
+#define XENOID_SCOPE_QCOM_SM      4ULL
 #define XENOID_SCOPE_REQUIRED (XENOID_SCOPE_COOKIE_MATCH | XENOID_SCOPE_CGROUP_MATCH)
 
 struct {
@@ -140,6 +141,7 @@ struct path_scratch_buf {
 	char comp[COMP_BUF_MAX + COMP_BUF_PAD];
 	__u32 comp_len;
 	bool comp_hidden;
+	bool qcom_sm;
 };
 
 struct {
@@ -196,6 +198,13 @@ static __noinline int current_app_role(void)
 		return ROLE_PRIVILEGED;
 	if (bpf_current_task_under_cgroup(&runtime_cgroups, slot) != 1)
 		return ROLE_PRIVILEGED;
+
+	{
+		__u32 skey = 0;
+		struct path_scratch_buf *s = bpf_map_lookup_elem(&path_scratch, &skey);
+		if (s)
+			s->qcom_sm = (scope->flags & XENOID_SCOPE_QCOM_SM) != 0;
+	}
 
 	return appid >= ISOLATED_UID_MIN ? ROLE_ISOLATED_APP : ROLE_ORDINARY_APP;
 }
@@ -296,7 +305,8 @@ static long path_scan_cb(__u32 idx, void *data)
 		break;
 	case 'g':
 		if (has_prefix(p, "gum-js-loop", 11) ||
-		    has_prefix(p, "gum_js_loop", 11)) {
+		    has_prefix(p, "gum_js_loop", 11) ||
+		    (ctx->qcom_sm && has_prefix(p, "gs101-", 6))) {
 			ctx->hidden = true;
 			return 1;
 		}
@@ -449,7 +459,8 @@ static long comp_scan_cb(__u32 idx, void *data)
 		if (has_prefix(p, "frida", 5)) { ctx->comp_hidden = true; return 1; }
 		break;
 	case 'g':
-		if (has_prefix(p, "gum-js-loop", 11) || has_prefix(p, "gum_js_loop", 11)) {
+		if (has_prefix(p, "gum-js-loop", 11) || has_prefix(p, "gum_js_loop", 11) ||
+		    (ctx->qcom_sm && has_prefix(p, "gs101-", 6))) {
 			ctx->comp_hidden = true;
 			return 1;
 		}

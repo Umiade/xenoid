@@ -666,8 +666,53 @@ static int overlay_usb_identity(void) {
   return fail ? -1 : 0;
 }
 
+static void read_profile_token(const char *leaf, const char *fallback, char *out, size_t out_size) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), PROFILE_DIR "/%s", leaf);
+  char *value = first_or_default(path, fallback);
+  value[strcspn(value, "\r\n")] = 0;
+  snprintf(out, out_size, "%s", value[0] ? value : fallback);
+  free(value);
+}
+
+static int starts_with_ci(const char *s, const char *prefix) {
+  for (; *prefix; s++, prefix++) {
+    char a = *s;
+    char b = *prefix;
+    if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+    if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+    if (a != b) return 0;
+  }
+  return 1;
+}
+
+static int is_qcom_platform(const char *platform) {
+  return starts_with_ci(platform, "sm") ||
+         starts_with_ci(platform, "qcm") ||
+         starts_with_ci(platform, "sdm") ||
+         starts_with_ci(platform, "lahaina") ||
+         starts_with_ci(platform, "taro") ||
+         starts_with_ci(platform, "kalama") ||
+         starts_with_ci(platform, "parrot") ||
+         starts_with_ci(platform, "holi") ||
+         starts_with_ci(platform, "blair");
+}
+
 static int overlay_kernel_device_tables(void) {
   int fail = 0;
+  char tty[32];
+  read_profile_token("kernel_tty", "ttySAC0", tty, sizeof(tty));
+  const char *tty_drivers = !strncmp(tty, "ttyMSM", 6)
+    ? "/dev/tty             /dev/tty        5       0 system:/dev/tty\n"
+      "/dev/console         /dev/console    5       1 system:console\n"
+      "msm_serial_hs        /dev/ttyMSM     240 0-3 serial\n"
+      "pty_slave            /dev/pts      136 0-1048575 pty:slave\n"
+      "pty_master           /dev/ptm      128 0-1048575 pty:master\n"
+    : "/dev/tty             /dev/tty        5       0 system:/dev/tty\n"
+      "/dev/console         /dev/console    5       1 system:console\n"
+      "exynos4210-uart      /dev/ttySAC     204 64-67 serial\n"
+      "pty_slave            /dev/pts      136 0-1048575 pty:slave\n"
+      "pty_master           /dev/ptm      128 0-1048575 pty:master\n";
   fail += overlay_text_optional("proc_devices", "/proc/devices",
     "Character devices:\n"
     "  1 mem\n"
@@ -688,12 +733,7 @@ static int overlay_kernel_device_tables(void) {
     " 55 vndbinder\n"
     " 54 ashmem\n"
     " 53 uinput\n") != 0;
-  fail += overlay_text_optional("proc_tty_drivers", "/proc/tty/drivers",
-    "/dev/tty             /dev/tty        5       0 system:/dev/tty\n"
-    "/dev/console         /dev/console    5       1 system:console\n"
-    "exynos4210-uart      /dev/ttySAC     204 64-67 serial\n"
-    "pty_slave            /dev/pts      136 0-1048575 pty:slave\n"
-    "pty_master           /dev/ptm      128 0-1048575 pty:master\n") != 0;
+  fail += overlay_text_optional("proc_tty_drivers", "/proc/tty/drivers", tty_drivers) != 0;
   return fail ? -1 : 0;
 }
 
@@ -727,18 +767,16 @@ static int overlay_kallsyms_tracing(void) {
 
 static int overlay_kernel_virtualization_texts(void) {
   int fail = 0;
+  char tty[32], platform[64];
+  read_profile_token("kernel_tty", "ttySAC0", tty, sizeof(tty));
+  read_profile_token("device_platform", "gs101", platform, sizeof(platform));
+  const char *iomem = (!strncmp(tty, "ttyMSM", 6) || is_qcom_platform(platform))
+    ? XENOID_QCOM_SM_IOMEM
+    : XENOID_GS101_IOMEM;
   fail += overlay_text_optional("proc_modules", "/proc/modules", "");
-  fail += overlay_text_optional("proc_iomem", "/proc/iomem", XENOID_GS101_IOMEM);
+  fail += overlay_text_optional("proc_iomem", "/proc/iomem", iomem);
   fail += overlay_text_optional("proc_ioports", "/proc/ioports", "");
   return fail ? -1 : 0;
-}
-static void read_profile_token(const char *leaf, const char *fallback, char *out, size_t out_size) {
-  char path[PATH_MAX];
-  snprintf(path, sizeof(path), PROFILE_DIR "/%s", leaf);
-  char *value = first_or_default(path, fallback);
-  value[strcspn(value, "\r\n")] = 0;
-  snprintf(out, out_size, "%s", value[0] ? value : fallback);
-  free(value);
 }
 
 static int overlay_devicetree_identity(void) {
@@ -834,8 +872,12 @@ static int load_storage_profile(struct storage_profile_view *view) {
   char *block_device = first_or_default(
       PROFILE_DIR "/storage_blockDevice", "sda\n");
   block_device[strcspn(block_device, "\r\n")] = 0;
+  const char *mount_source_leaf =
+      access(PROFILE_DIR "/storage_mountSource", R_OK) == 0
+          ? PROFILE_DIR "/storage_mountSource"
+          : PROFILE_DIR "/storage_mount_source";
   char *mount_source = first_or_default(
-      PROFILE_DIR "/storage_mountSource",
+      mount_source_leaf,
       "/dev/block/platform/14700000.ufs/by-name/userdata\n");
   mount_source[strcspn(mount_source, "\r\n")] = 0;
   char *filesystem = first_or_default(
@@ -1196,10 +1238,12 @@ static int overlay_kernel_proc_misc(void) {
     "nodev\tselinuxfs\n"
     "nodev\tbinder\n") != 0;
   fail += overlay_text_optional("kernel_ostype", "/proc/sys/kernel/ostype", "Linux\n") != 0;
-  char release[100];
+  char release[100], date_str[64], kver[128];
   snprintf(release, sizeof(release), "%s\n", xenoid_kernel_release());
+  read_profile_token("kernel_version_date", "Wed Oct 5 04:00:00 UTC 2022", date_str, sizeof(date_str));
+  snprintf(kver, sizeof(kver), "#1 SMP PREEMPT %s\n", date_str);
   fail += overlay_text_optional("kernel_osrelease", "/proc/sys/kernel/osrelease", release) != 0;
-  fail += overlay_text_optional("kernel_version", "/proc/sys/kernel/version", "#1 SMP PREEMPT Wed Oct 5 04:00:00 UTC 2022\n") != 0;
+  fail += overlay_text_optional("kernel_version", "/proc/sys/kernel/version", kver) != 0;
   return fail ? -1 : 0;
 }
 
@@ -1224,19 +1268,21 @@ static int overlay_proc_identity_tables(void) {
   return fail ? -1 : 0;
 }
 
+#define XENOID_MAX_CPUS 9u
 #define XENOID_DEFAULT_ARMV82_FEATURES \
   "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp"
 
 struct cpu_profile_view {
+  unsigned int count;
   char implementer[16];
   char hardware[64];
-  char allowed_features[512];
-  char part[8][16];
-  char model[8][65];
-  unsigned int variant[8];
-  unsigned int revision[8];
-  unsigned int capacity[8];
-  unsigned int cluster[8];
+  char allowed_features[768];
+  char part[XENOID_MAX_CPUS][16];
+  char model[XENOID_MAX_CPUS][65];
+  unsigned int variant[XENOID_MAX_CPUS];
+  unsigned int revision[XENOID_MAX_CPUS];
+  unsigned int capacity[XENOID_MAX_CPUS];
+  unsigned int cluster[XENOID_MAX_CPUS];
 };
 
 static void profile_line_value(const char *leaf, const char *fallback, char *out, size_t out_size) {
@@ -1252,8 +1298,12 @@ static void default_core_geometry(const char *part, int cpu,
     *variant = 4u; *revision = 0u; *capacity = 561u; *cluster = 1u;
   } else if (!strcasecmp(part, "0xd41")) {
     *variant = 1u; *revision = 1u; *capacity = 632u; *cluster = 1u;
-  } else if (!strcasecmp(part, "0xd44")) {
+  } else if (!strcasecmp(part, "0xd44") || !strcasecmp(part, "0xd4e") || !strcasecmp(part, "0xd82")) {
     *variant = 1u; *revision = 0u; *capacity = 1024u; *cluster = 2u;
+  } else if (!strcasecmp(part, "0xd46") || !strcasecmp(part, "0xd80")) {
+    *variant = 1u; *revision = 1u; *capacity = 193u; *cluster = 0u;
+  } else if (!strcasecmp(part, "0xd4d") || !strcasecmp(part, "0xd81")) {
+    *variant = 1u; *revision = 0u; *capacity = 927u; *cluster = 1u;
   } else {
     *variant = 1u; *revision = 0u;
     *capacity = cpu < 4 ? 159u : (cpu < 6 ? 561u : 1024u);
@@ -1276,11 +1326,15 @@ static void load_cpu_profile(struct cpu_profile_view *view) {
   profile_line_value("device_hardware", "raven", view->hardware, sizeof(view->hardware));
   profile_line_value("cpu_allowed_features", XENOID_DEFAULT_ARMV82_FEATURES,
                      view->allowed_features, sizeof(view->allowed_features));
-  for (int cpu = 0; cpu < 8; cpu++) {
-    snprintf(leaf, sizeof(leaf), "cpu_%d_part", cpu);
-    profile_line_value(leaf, fallback_parts[cpu], view->part[cpu], sizeof(view->part[cpu]));
-    snprintf(leaf, sizeof(leaf), "cpu_%d_model", cpu);
-    profile_line_value(leaf, fallback_models[cpu], view->model[cpu], sizeof(view->model[cpu]));
+  long cnt = read_long_default(PROFILE_DIR "/cpu_count", 8);
+  view->count = (cnt == 9) ? 9u : 8u;
+  for (unsigned int cpu = 0; cpu < view->count; cpu++) {
+    const char *fb_part = cpu < 8u ? fallback_parts[cpu] : "0xd4e";
+    const char *fb_model = cpu < 8u ? fallback_models[cpu] : "Cortex-X3";
+    snprintf(leaf, sizeof(leaf), "cpu_%u_part", cpu);
+    profile_line_value(leaf, fb_part, view->part[cpu], sizeof(view->part[cpu]));
+    snprintf(leaf, sizeof(leaf), "cpu_%u_model", cpu);
+    profile_line_value(leaf, fb_model, view->model[cpu], sizeof(view->model[cpu]));
     unsigned int dv = 0, dr = 0, dc = 0, dcl = 0;
     default_core_geometry(view->part[cpu], cpu, &dv, &dr, &dc, &dcl);
     snprintf(path, sizeof(path), PROFILE_DIR "/cpu_%d_variant", cpu);
@@ -1418,7 +1472,7 @@ static int write_cpuinfo(FILE *out, const char *online, const char *features,
     if (errno || first > last || last > UINT_MAX) goto invalid;
     for (unsigned long cpu = first; cpu <= last; cpu++) {
       /* The profile labels cores; the online set comes from the scheduler. */
-      size_t slot = cpu % (sizeof(view->part) / sizeof(view->part[0]));
+      size_t slot = cpu % (view->count ? view->count : 8u);
       fprintf(out, "processor\t: %lu\nmodel name\t: %s\n", cpu, view->model[slot]);
       if (features && *features) fprintf(out, "Features\t: %s\n", features);
       fprintf(out,
@@ -1447,11 +1501,12 @@ invalid:
 static int overlay_cpu_sysfs_identity(const char *online, const struct cpu_profile_view *view) {
   unsigned int online_mask = parse_online_mask(online);
   int fail = 0;
-  for (unsigned int cpu = 0; cpu < 8; cpu++) {
+  unsigned int limit = view->count <= XENOID_MAX_CPUS ? view->count : 8u;
+  for (unsigned int cpu = 0; cpu < limit; cpu++) {
     if (!(online_mask & (1u << cpu))) continue;
     unsigned int cl = view->cluster[cpu];
     unsigned int cl_mask = 0u;
-    for (unsigned int other = 0; other < 8; other++) {
+    for (unsigned int other = 0; other < limit; other++) {
       if ((online_mask & (1u << other)) && view->cluster[other] == cl)
         cl_mask |= (1u << other);
     }

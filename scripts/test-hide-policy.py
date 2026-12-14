@@ -1109,6 +1109,64 @@ int main(void)
         }
     }
 
+    /* 9c. Qualcomm SoC scope (XENOID_SCOPE_QCOM_SM) hides gs101-* charger nodes across
+     *     open, getattr, permission, and readlink while keeping battery and google_gs intact. */
+    {
+        struct super_block sfs_qcom_sb = { .s_type = &g_sysfs_type };
+        struct dentry sfs_q_root, sfs_q_mp, cls_d, psy_d, gs_usb_d, bat_d;
+        struct inode q_root_i = {}, q_mp_i = {}, cls_i = {}, psy_i = {}, gs_usb_i = {}, bat_i = {};
+        struct kernfs_node kn_q_root = { .parent = NULL, .name = "/" };
+        struct kernfs_node kn_cls = { .parent = &kn_q_root, .name = "class" };
+        struct kernfs_node kn_psy = { .parent = &kn_cls, .name = "power_supply" };
+        struct kernfs_node kn_gs_usb = { .parent = &kn_psy, .name = "gs101-usb" };
+        struct kernfs_node kn_bat = { .parent = &kn_psy, .name = "battery" };
+        struct mount sfs_q_m;
+
+        gs_usb_i.i_private = &kn_gs_usb;
+        bat_i.i_private = &kn_bat;
+        init_dentry(&sfs_q_root, NULL, &sfs_qcom_sb, "/", &q_root_i);
+        sfs_qcom_sb.s_root = &sfs_q_root;
+        init_dentry(&sfs_q_mp, &root_d, &root_sb, "sys", &q_mp_i);
+        init_mount(&sfs_q_m, &root_m, &sfs_q_mp, &sfs_q_root, &sfs_qcom_sb);
+        init_dentry(&cls_d, &sfs_q_root, &sfs_qcom_sb, "class", &cls_i);
+        init_dentry(&psy_d, &cls_d, &sfs_qcom_sb, "power_supply", &psy_i);
+        init_dentry(&gs_usb_d, &psy_d, &sfs_qcom_sb, "gs101-usb", &gs_usb_i);
+        init_dentry(&bat_d, &psy_d, &sfs_qcom_sb, "battery", &bat_i);
+        struct file f_gs_usb = { .f_path = { &sfs_q_m.mnt, &gs_usb_d }, .f_inode = &gs_usb_i };
+        struct file f_bat = { .f_path = { &sfs_q_m.mnt, &bat_d }, .f_inode = &bat_i };
+
+        /* Default google_gs scope: gs101-usb is visible to apps. */
+        g_cred.euid.val = 10000;
+        g_scope.flags = XENOID_SCOPE_REQUIRED;
+        g_d_path_str = "/sys/class/power_supply/gs101-usb";
+        g_d_path_ret = (long)strlen(g_d_path_str) + 1;
+        assert(xenoid_lsm_file_open(&f_gs_usb, 0) == 0);
+        assert(xenoid_lsm_inode_getattr(&f_gs_usb.f_path, 0) == 0);
+        assert(xenoid_lsm_inode_permission(&gs_usb_i, MAY_READ, 0) == 0);
+        assert(xenoid_lsm_inode_readlink(&gs_usb_d, 0) == 0);
+
+        /* Qualcomm qcom_sm scope: gs101-usb returns -ENOENT on both bpf_d_path and VFS walk. */
+        g_scope.flags = XENOID_SCOPE_REQUIRED | XENOID_SCOPE_QCOM_SM;
+        assert(xenoid_lsm_file_open(&f_gs_usb, 0) == -ENOENT);
+        assert(xenoid_lsm_inode_getattr(&f_gs_usb.f_path, 0) == -ENOENT);
+        assert(xenoid_lsm_inode_permission(&gs_usb_i, MAY_READ, 0) == -ENOENT);
+        assert(xenoid_lsm_inode_readlink(&gs_usb_d, 0) == -ENOENT);
+
+        g_d_path_str = NULL;
+        g_d_path_ret = -36;
+        assert(xenoid_lsm_file_open(&f_gs_usb, 0) == -ENOENT);
+        assert(xenoid_lsm_inode_getattr(&f_gs_usb.f_path, 0) == -ENOENT);
+
+        /* battery remains allowed for qcom_sm apps; privileged UIDs still see gs101-usb. */
+        assert(xenoid_lsm_file_open(&f_bat, 0) == 0);
+        assert(xenoid_lsm_inode_getattr(&f_bat.f_path, 0) == 0);
+        assert(xenoid_lsm_inode_permission(&bat_i, MAY_READ, 0) == 0);
+        g_cred.euid.val = 1000;
+        assert(xenoid_lsm_file_open(&f_gs_usb, 0) == 0);
+        g_cred.euid.val = 10000;
+        g_scope.flags = XENOID_SCOPE_REQUIRED;
+    }
+
     /* 9. Privileged UID / unregistered scope always allowed even on unresolved/hidden paths. */
     {
         struct dentry bad_d;
@@ -1242,6 +1300,39 @@ int hidden(const char *line) { return xenoid_policy_line_hidden(&g_policy, line)
         path.chmod(0o666)
         assert native.load(os.fsencode(path)) != 0
         path.chmod(0o644)
+        # Verify xenoid_zygote.c hides cross-SoC vendor.<plat>-{sysfs,props} properties from app UIDs only
+        zygote_src = (ROOT / "native/xenoid-zygote/xenoid_zygote.c").read_text(encoding="utf-8")
+        start_idx = zygote_src.index("static int xenoid_property_hidden_uid(")
+        end_idx = zygote_src.index("static int xenoid_property_hidden(", start_idx)
+        zyg_probe = work / "zyg_prop_probe.c"
+        zyg_probe.write_text(
+            "#include <stddef.h>\n#include <string.h>\n"
+            + zygote_src[start_idx:end_idx]
+            + "\nint probe_hidden(const char *name, int is_app) { return xenoid_property_hidden_uid(name, is_app); }\n",
+            encoding="utf-8",
+        )
+        zyg_so = work / "zyg_prop_probe.so"
+        subprocess.run([compiler, "-shared", "-fPIC", "-O2", str(zyg_probe), "-o", str(zyg_so)], check=True)
+        zyg = ctypes.CDLL(str(zyg_so))
+        zyg.probe_hidden.argtypes = (ctypes.c_char_p, ctypes.c_int)
+        for hidden_prop in (
+            b"init.svc.vendor.gs101-sysfs",
+            b"init.svc.vendor.lahaina-sysfs",
+            b"init.svc.vendor.parrot-props",
+            b"init.svc_debug_pid.vendor.zuma-sysfs",
+            b"init.svc_debug_pid.vendor.zumapro-props",
+            b"ro.boottime.vendor.gs101-sysfs",
+            b"ro.boottime.vendor.lahaina-props",
+            b"ro.boottime.vendor.xenoid-sysfs",
+        ):
+            assert zyg.probe_hidden(hidden_prop, 1) == 1, f"expected hidden for app: {hidden_prop!r}"
+            assert zyg.probe_hidden(hidden_prop, 0) == 0, f"expected visible for root/system: {hidden_prop!r}"
+        for visible_prop in (
+            b"init.svc.vendor.audio-hal",
+            b"ro.boottime.vendor.audio-hal",
+            b"ro.product.model",
+        ):
+            assert zyg.probe_hidden(visible_prop, 1) == 0, f"unexpectedly hid legitimate prop: {visible_prop!r}"
         os.link(path, work / "hardlink.json")
         assert native.load(os.fsencode(path)) != 0
     print(json.dumps({"ok": True, "invalidCases": len(invalid), "propertyOverrides": True,

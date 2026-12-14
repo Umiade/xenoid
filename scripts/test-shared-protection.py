@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from unittest.mock import patch
 from typing import Any, Mapping, Optional
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -2366,7 +2367,49 @@ def check_preflight_privileged_transport_contracts() -> None:
         assert bpf["ok"] is False and "shared_protection_engine_unreachable" in bpf["detail"], bpf
 
 
+def check_multi_instance_ownership() -> None:
+    ids = [f"{i:064x}" for i in range(12)]
+    rows = {cid: {
+        "Id": cid, "Image": A, "Running": i in (0, 11), "Mounts": [], "Networks": {},
+        "Labels": {"dev.xenoid.owner": "xenoid", "dev.xenoid.schema": "1",
+                   "dev.xenoid.instance_name": f"test-{i}", "dev.xenoid.resource_tag": cid[-12:],
+                   "dev.xenoid.instance_id": f"00000000-0000-4000-8000-{i:012x}"},
+    } for i, cid in enumerate(ids)}
+    runtime = FakeRuntime(rows[ids[0]]["Labels"]["dev.xenoid.instance_id"])
+    runtime.docker_base_cmd = lambda: ["docker"]
+    runtime.docker_env = lambda: {}
+    manager = SharedProtectionManager(runtime)
+
+    def docker(argv, **kwargs):
+        if "ps" in argv:
+            output = "\n".join(ids)
+        else:
+            output = "\n".join(json.dumps(rows[cid]) for cid in argv if cid in rows)
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    def reject() -> None:
+        try:
+            manager._runtime_inventory()
+        except SharedProtectionError as exc:
+            assert exc.code == "shared_protection_ownership_ambiguous"
+        else:
+            raise AssertionError("incomplete or conflicting engine inventory was accepted")
+
+    with patch("xenoid.protection.run", side_effect=docker):
+        inv = manager._runtime_inventory()
+        assert inv.inventory_count == 12 and inv.active_count == 2 and inv.sibling_active
+        last = rows[ids[-1]]
+        last["Labels"]["dev.xenoid.instance_id"] = runtime.context.instance_id
+        reject()
+        last["Labels"]["dev.xenoid.instance_id"] = "00000000-0000-4000-8000-00000000000b"
+        last["Id"] = ids[0]
+        reject()
+        del rows[ids[-1]]
+        reject()
+
+
 def main() -> int:
+    check_multi_instance_ownership()
     check_statfs_fsid_contracts()
     check_legacy_ebpf_migration()
     check_fresh_ebpf_transition()

@@ -890,7 +890,9 @@ def check_path_and_mount_hiding() -> dict[str, Any]:
         _require(removed not in kmod_src, f"xenoid_kmod.c still retains removed post-open/stash hook {removed}")
     for removed in ("getauxval", "sched_getaffinity", "dl_iterate_phdr", "pthread_getname_np", "is_auxv_file", "is_environ_file", "is_limits_file"):
         _require(removed not in shim_src, f"xenoid_shim.c still retains diverging userspace hook {removed}")
-    for token in ('"su"', '"magisk"', '"zygisk"', '"frida"', '"xenoid"', '"redroid"', '".fs64"', '".inputd"', '"persist_staging"'):
+    _require("name[0] == 's' && name[1] == 'u'" in dirent_src or '"su"' in dirent_src, "xenoid_dirent.h missing dirent marker \"su\"")
+    _require("p[1] == 'e' && p[2] == 'n'" in dirent_src or '"xenoid"' in dirent_src, "xenoid_dirent.h missing dirent marker \"xenoid\"/\"xen\"")
+    for token in ('"magisk"', '"zygisk"', '"frida"', '"redroid"', '".fs64"', '".inputd"', '"persist_staging"'):
         _require(token in dirent_src, f"xenoid_dirent.h missing dirent marker {token}")
 
     return {
@@ -914,13 +916,16 @@ def check_dynamic_telemetry_contracts() -> dict[str, Any]:
     overlay_src = (ROOT / "native/xenoid-hide/xenoid_overlay.c").read_text(encoding="utf-8")
     shim_src = (ROOT / "native/xenoid-shim/xenoid_shim.c").read_text(encoding="utf-8")
 
-    for name, src in (
-        ("xenoid_telemetry.h", telemetry_hdr),
-        ("xenoid_overlay.c", overlay_src),
-        ("xenoid_shim.c", shim_src),
-    ):
-        for forbidden in ("msm_serial", "kgsl-3d0"):
-            _require(forbidden not in src, f"{name} retains Qualcomm marker {forbidden!r}")
+    for forbidden in ("msm_serial", "kgsl-3d0"):
+        _require(forbidden not in shim_src, f"xenoid_shim.c retains Qualcomm marker {forbidden!r}")
+    _require(
+        'strncmp(tty, "ttyMSM", 6)' in overlay_src,
+        "xenoid_overlay.c must gate Qualcomm serial/iomem markers behind ttyMSM/qcom",
+    )
+    _require(
+        "XENOID_SOC_QCOM_SM" in telemetry_hdr,
+        "xenoid_telemetry.h must gate Qualcomm telemetry markers behind XENOID_SOC_QCOM_SM",
+    )
 
     for required in (
         "XENOID_RAVEN_CPUS 8",

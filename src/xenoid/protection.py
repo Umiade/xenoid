@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 import stat
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from .process import run_bounded
 from .util import bounded_timeout, run
@@ -1041,44 +1041,52 @@ base64 < "$p"
         )
 
     def _runtime_inventory(self) -> RuntimeInventory:
-        list_command = [
-            *self.runtime.docker_base_cmd(),
-            "ps",
-            "-aq",
-            "--filter",
-            "label=dev.xenoid.owner=xenoid",
-        ]
-        proc = run(list_command, timeout=30, env=self.runtime.docker_env())
+        docker = self.runtime.docker_base_cmd()
+        env = self.runtime.docker_env()
+        list_command = [*docker, "ps", "-aq", "--no-trunc", "--filter", "label=dev.xenoid.owner=xenoid"]
+        proc = run(list_command, timeout=30, env=env)
         if proc.returncode != 0:
             raise SharedProtectionError("shared_protection_ownership_ambiguous")
         ids = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
-        if any(re.fullmatch(r"[0-9a-f]{12,64}", value) is None for value in ids):
+        if any(_SHA256.fullmatch(value) is None for value in ids):
             raise SharedProtectionError("shared_protection_ownership_ambiguous")
         if not ids:
             return RuntimeInventory(0, False, self._digest([]), 0)
-        inspected = run(
-            [*self.runtime.docker_base_cmd(), "inspect", *ids],
-            timeout=30,
-            env=self.runtime.docker_env(),
+        # A full inspect includes argv, environment, and unrelated engine state.
+        # Read only inventory fields, in bounded groups; never accept a partial
+        # result when a container disappears or command output is truncated.
+        projection = (
+            '{"Id":{{json .Id}},"Image":{{json .Image}},"Running":{{json .State.Running}},'
+            '"Labels":{{json .Config.Labels}},"Mounts":{{json .Mounts}},'
+            '"Networks":{{json .NetworkSettings.Networks}}}'
         )
-        if inspected.returncode != 0:
-            raise SharedProtectionError("shared_protection_ownership_ambiguous")
-        try:
-            rows = json.loads(inspected.stdout or "")
-        except json.JSONDecodeError as exc:
-            raise SharedProtectionError("shared_protection_ownership_ambiguous") from exc
-        if not isinstance(rows, list) or len(rows) != len(ids):
-            raise SharedProtectionError("shared_protection_ownership_ambiguous")
+
+        def inspect_rows() -> Iterator[dict[str, Any]]:
+            for start in range(0, len(ids), 8):
+                batch = ids[start:start + 8]
+                result = run([*docker, "inspect", "--type", "container", "--format", projection, *batch],
+                             timeout=30, env=env)
+                lines = (result.stdout or "").splitlines()
+                if result.returncode != 0 or len(lines) != len(batch):
+                    raise SharedProtectionError("shared_protection_ownership_ambiguous")
+                for expected, line in zip(batch, lines):
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise SharedProtectionError("shared_protection_ownership_ambiguous") from exc
+                    if not isinstance(row, dict) or row.get("Id") != expected:
+                        raise SharedProtectionError("shared_protection_ownership_ambiguous")
+                    yield row
+
         seen_instances: set[str] = set()
         seen_tags: set[str] = set()
         active = 0
         sibling_active = False
         inventory_rows: list[dict[str, Any]] = []
-        for row in rows:
-            config = row.get("Config") if isinstance(row, dict) else None
-            labels = config.get("Labels") if isinstance(config, dict) else None
-            state = row.get("State") if isinstance(row, dict) else None
-            if not isinstance(labels, dict) or not isinstance(state, dict):
+        for row in inspect_rows():
+            labels = row.get("Labels")
+            running = row.get("Running")
+            if not isinstance(labels, dict) or not isinstance(running, bool):
                 raise SharedProtectionError("shared_protection_ownership_ambiguous")
             instance_id = labels.get("dev.xenoid.instance_id")
             resource_tag = labels.get("dev.xenoid.resource_tag")
@@ -1095,7 +1103,7 @@ base64 < "$p"
                 raise SharedProtectionError("shared_protection_ownership_ambiguous")
             seen_instances.add(instance_id)
             seen_tags.add(resource_tag)
-            networks = row.get("NetworkSettings", {}).get("Networks", {})
+            networks = row.get("Networks")
             mounts = row.get("Mounts")
             inventory_rows.append({
                 "instanceId": instance_id,
@@ -1104,7 +1112,7 @@ base64 < "$p"
                 "containerId": row.get("Id"),
                 "imageId": row.get("Image"),
                 "runtimeEpoch": labels.get("dev.xenoid.runtime_epoch"),
-                "running": state.get("Running") is True,
+                "running": running,
                 "volumes": sorted(
                     str(item.get("Name"))
                     for item in mounts
@@ -1123,7 +1131,7 @@ base64 < "$p"
                     key=lambda item: item["name"],
                 ) if isinstance(networks, Mapping) else [],
             })
-            if state.get("Running") is True:
+            if running:
                 active += 1
                 if instance_id != self.runtime.context.instance_id:
                     sibling_active = True
@@ -2749,18 +2757,46 @@ done
         rt_ctx = getattr(self.runtime, "context", None)
         arch_id = getattr(rt_cfg, "device_archetype", DEFAULT_ARCHETYPE) if rt_cfg is not None else DEFAULT_ARCHETYPE
         project_root = getattr(rt_ctx, "project_root", None) if rt_ctx is not None else None
+        default_mount_source = "/dev/block/platform/14700000.ufs/by-name/userdata"
+        soc_family = "google_gs"
+        data_mount_source = default_mount_source
         try:
             arch = load_archetype(
                 arch_id,
-                project_root if isinstance(project_root, Path) else Path(__file__).resolve().parents[2],
+                Path(project_root)
+                if isinstance(project_root, (Path, str))
+                else Path(__file__).resolve().parents[2],
             )
             uname_release = arch.kernel_release
             uname_version = arch.kernel_version
-        except ArchetypeError:
+            if arch.soc_family in ("google_gs", "qcom_sm"):
+                soc_family = arch.soc_family
+            storage = arch.profile.get("storage")
+            raw_mount_source = (
+                storage.get("mountSource") if isinstance(storage, Mapping) else None
+            )
+            if (
+                isinstance(raw_mount_source, str)
+                and len(raw_mount_source) < 96
+                and raw_mount_source.startswith("/dev/block/platform/")
+                and raw_mount_source.endswith("/by-name/userdata")
+                and len(raw_mount_source)
+                > len("/dev/block/platform/") + len("/by-name/userdata")
+                and ".." not in raw_mount_source
+                and "//" not in raw_mount_source
+                and "/." not in raw_mount_source
+                and not any(ch.isspace() for ch in raw_mount_source)
+            ):
+                data_mount_source = raw_mount_source
+        except (ArchetypeError, OSError, ValueError):
             uname_release = "5.10.107-android13-4-00001-g6f2c7c7f0f0e-ab9012097"
             uname_version = "#1 SMP PREEMPT Wed Oct 5 04:00:00 UTC 2022"
         quoted_release = shlex.quote(uname_release)
         quoted_version = shlex.quote(uname_version)
+        quoted_soc = shlex.quote(soc_family)
+        quoted_scope_payload = shlex.quote(
+            f"1 soc_family={soc_family} data_mount_source={data_mount_source}"
+        )
         script = rf'''
 set -eu
 pid={pid}
@@ -2790,12 +2826,12 @@ for other in $(docker ps -q --no-trunc); do
     case "$other_pid" in ''|*[!0-9]*|0) continue;; esac
     if [ -e "/proc/$other_pid/ns/net" ] && [ "$(readlink "/proc/$other_pid/ns/net")" = "$net_link" ]; then exit 4; fi
 done
-"$loader" register-scope "$net_cookie" "$cid" "$cgroup_path" {quoted_release} {quoted_version} >/dev/null
+"$loader" register-scope "$net_cookie" "$cid" "$cgroup_path" {quoted_release} {quoted_version} {quoted_soc} >/dev/null
 nsenter --net=/proc/self/fd/9 -- sh -c '
 set -eu
-printf %s 1 > {RUNTIME_SCOPE_PARAM}
+printf %s "$1" > {RUNTIME_SCOPE_PARAM}
 [ "$(cat {RUNTIME_SCOPE_PARAM})" = 1 ]
-'
+' _ {quoted_scope_payload}
 if ! {{ [ -d "/proc/$pid" ] && grep -q "$cid" "/proc/$pid/cgroup" && [ "$(awk '{{print $22}}' "/proc/$pid/stat")" = "$pid_start" ] && [ "$(readlink "/proc/$pid/ns/net")" = "$net_link" ]; }}; then
     "$loader" unregister-scope "$cid" >/dev/null 2>&1 || true
     nsenter --net=/proc/self/fd/9 -- sh -c 'printf %s 0 > {RUNTIME_SCOPE_PARAM}' 2>/dev/null || true

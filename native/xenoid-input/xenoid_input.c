@@ -463,7 +463,12 @@ static int create_device(void) {
         return -1;
     }
 #ifdef UI_SET_PHYS
-    (void)ioctl(fd, UI_SET_PHYS, "i2c/sec_touchscreen/input0");
+    {
+        char phys[128];
+        snprintf(phys, sizeof(phys), "%s/%s/input0",
+                 g_profile.bustype == 28 ? "spi" : "i2c", g_profile.name);
+        (void)ioctl(fd, UI_SET_PHYS, phys);
+    }
 #endif
 
     struct uinput_setup usetup;

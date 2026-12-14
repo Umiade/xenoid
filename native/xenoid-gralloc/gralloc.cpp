@@ -24,18 +24,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/memfd.h>
 #include <new>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "gr.h"
 #include "gralloc_priv.h"
-
-extern "C" int ashmem_create_region(const char* name, size_t size);
 
 struct gralloc_context_t {
     alloc_device_t device;
@@ -101,10 +101,19 @@ static int allocateSharedMemory(size_t requestedSize) {
     if (requestedSize == 0 || requestedSize > INT_MAX) {
         return -EINVAL;
     }
-    const int fd = ashmem_create_region("gralloc-buffer", requestedSize);
+    // Mapper clients use mmap, not the ashmem ioctls probed by libcutils.
+    const int fd = static_cast<int>(syscall(SYS_memfd_create, "gralloc-buffer",
+                                            MFD_CLOEXEC | MFD_ALLOW_SEALING));
     if (fd < 0) {
-        const int error = errno != 0 ? errno : ENOMEM;
+        const int error = errno;
         ALOGE("couldn't create shared memory: %s", strerror(error));
+        return -error;
+    }
+    if (ftruncate(fd, static_cast<off_t>(requestedSize)) < 0 ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK) < 0) {
+        const int error = errno;
+        close(fd);
+        ALOGE("couldn't size or seal shared memory: %s", strerror(error));
         return -error;
     }
     return fd;
